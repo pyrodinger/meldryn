@@ -1,0 +1,67 @@
+<img src="brand/icon/app-icon-1024.png" width="128" alt="">
+
+# Meldryn
+
+A fast, native Mac app for working with Claude, GPT and Grok in one chat.
+
+It drives the official tools you already use and sign in to: Claude Code, Codex and Grok Build. Your subscriptions stay yours, and everything runs from your Mac.
+
+![Three models working through a plan in one chat](docs/meldryn.png)
+
+## Features
+
+- Chat with one model, or invite several into the same chat with roles: Lead, Builder and Reviewer
+- Ask for something bigger and the Lead proposes a plan; each step goes to the model that owns it, and you get one report at the end
+- Tag a model with `@` to ask it directly
+- Have another model review a change, then send back the findings you pick
+- A checkpoint before each agent turn, so you can put your files back; or try another approach in its own git worktree
+- A browser and terminal beside each chat, shared by you and the models
+- Scheduled tasks, and check-ins that speak up only when something is new
+- Shared memory across models
+- Math, diagrams and clickable file paths in replies
+- See what's left on each plan, as each tool reports it
+- Tells you when an update is out, and installs it from inside the app
+- Light and dark mode
+
+## Install
+
+You need a Mac on macOS 14 (Sonoma) or later, and at least one of [Claude Code](https://docs.anthropic.com/claude-code), [Codex](https://github.com/openai/codex) or Grok Build, signed in once in Terminal.
+
+1. Download `Meldryn-….zip` from the [latest release](https://github.com/pyrodinger/meldryn/releases/latest) and open it to unzip.
+2. Move Meldryn to Applications.
+3. Open it. The app isn't notarized by Apple, so macOS stops it the first time. Go to System Settings › Privacy & Security, scroll down and click **Open Anyway**. You only do this once.
+
+## Updates
+
+Meldryn checks for a new version once a day. When there is one, a notice appears at the bottom of the sidebar: click **Update**, then **Restart**. Your chats are kept.
+
+Every update is signed, and the app refuses one that doesn't match. To check yourself, choose Meldryn › Check for Updates. To turn the daily check off, go to Settings › Updates.
+
+## Your data
+
+Chats and settings stay on your Mac, in `~/Library/Application Support/Harness`. Messages go to the models through their own tools, under the accounts you signed in with. Meldryn has no server and no analytics. The update check asks GitHub for the latest release and sends nothing about you.
+
+## Build it yourself
+
+The Swift toolchain from the Command Line Tools is enough; Xcode isn't needed.
+
+```bash
+git clone https://github.com/pyrodinger/meldryn.git
+cd meldryn/app
+./scripts/build-app.sh
+open build/Meldryn.app
+```
+
+Run the checks with `./scripts/parity.sh`. They send no messages. Adding `--spend` also runs the ones that message the real models, which uses your plans.
+
+## Status
+
+Early version. Expect rough edges.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
+
+Meldryn includes [Geist and Geist Mono](https://github.com/vercel/geist-font) (OFL), [SwiftTerm](https://github.com/migueldeicaza/SwiftTerm) (MIT), [KaTeX](https://katex.org) (MIT), [Mermaid](https://mermaid.js.org) (MIT), and logos from [Simple Icons](https://simpleicons.org) (CC0) and [LobeHub Icons](https://github.com/lobehub/lobe-icons) (MIT). Their licenses are in `app/Resources`.
+
+Meldryn is an independent project. It isn't affiliated with or endorsed by Anthropic, OpenAI or xAI. All logos and names are trademarks of their owners.

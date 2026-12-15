@@ -1,0 +1,689 @@
+import SwiftUI
+
+// The team's plan: the Lead turns your goal into steps, each owned by one member. Nothing runs until
+// you press Start; then each step goes to its owner in turn, and the team reports back to you in one card
+// when it needs you and when it's done. The reports are built from each step's own summary: no extra
+// model calls.
+
+struct TeamPlan: Codable, Equatable {
+    struct Step: Codable, Equatable, Identifiable {
+        enum State: String, Codable { case todo, working, done }
+        var id = UUID()
+        var text: String
+        var owner: UUID              // a member
+        var state: State = .todo
+        var started: Date? = nil
+        var ended: Date? = nil
+        var done: String? = nil      // what the owner said it did
+        var decided: [String]? = nil
+        var needs: [Int]? = nil      // steps (by index) it waits for; nil = every step before it
+    }
+    enum Phase: String, Codable { case proposed, running, paused, finished, dropped }
+    var goal: String
+    var steps: [Step]
+    var phase: Phase = .proposed
+    var proposedIn: UUID? = nil      // the Lead's message with the plan
+    var started: Date? = nil
+    var reported = 0                 // finished steps already in a report
+    var doneCount: Int { steps.filter { $0.state == .done }.count }
+    var live: Bool { phase == .running || phase == .paused }
+    var working: Int { steps.filter { $0.state == .working }.count }
+
+    /// The steps a step waits for: what it says, else every step before it.
+    func needs(_ i: Int) -> [Int] { steps[i].needs ?? Array(0..<i) }
+    /// Ready: not started, and everything it waits for is done.
+    func ready(_ i: Int) -> Bool { steps[i].state == .todo && needs(i).allSatisfy { steps.indices.contains($0) ? steps[$0].state == .done : true } }
+    /// "At once" (starts with the step above) or "After 1, 3", for steps that don't simply follow the one before.
+    func tag(_ i: Int) -> String? {
+        guard i > 0 else { return nil }
+        let n = needs(i)
+        if n == Array(0..<i) { return nil }
+        if n == needs(i - 1) { return "At once" }
+        return n.isEmpty ? "At once" : "After " + n.map { String($0 + 1) }.joined(separator: ", ")
+    }
+}
+
+/// "Claude handed GPT 'Write tests'": a step starting.
+struct PlanPass: Codable, Equatable { var from: String; var to: String; var step: String }
+
+/// One card from the team: what was done, what was decided, and what needs you.
+struct TeamReport: Codable, Equatable {
+    struct Line: Codable, Equatable, Hashable { var model: String; var text: String }
+    var final: Bool
+    var done: [Line]
+    var decided: [Line]
+    var asks: [Line] = []
+    var minutes: Int
+    var stepsDone: Int
+    var stepsTotal: Int
+}
+
+extension TeamPlan {
+    /// A fenced block in a reply: the reply without it, and what was inside.
+    static func take(_ name: String, from text: String) -> (String, String?) {
+        let pattern = "```" + name + #"[ \t]*\n([\s\S]*?)```"#
+        guard let re = try? NSRegularExpression(pattern: pattern),
+              let m = re.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+              let all = Range(m.range, in: text), let body = Range(m.range(at: 1), in: text) else { return (text, nil) }
+        var rest = text; rest.removeSubrange(all)
+        return (rest.trimmingCharacters(in: .whitespacesAndNewlines), String(text[body]))
+    }
+
+    /// "- GPT: Write tests" lines → steps, owners matched to the members by any name they go by.
+    static func parse(_ block: String, members: [Member], in s: Session, lead: UUID) -> [Step] {
+        block.split(separator: "\n").compactMap { raw -> Step? in
+            var line = raw.trimmingCharacters(in: .whitespaces)
+            if let r = line.range(of: #"^(?:[-*•]|\d+[.)])\s*"#, options: .regularExpression) { line.removeSubrange(r) }
+            guard !line.isEmpty else { return nil }
+            var owner = lead, text = line
+            if let colon = line.firstIndex(of: ":") {
+                let who = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased().replacingOccurrences(of: "@", with: "")
+                if let m = members.first(where: { m in
+                    [m.name, MemberChips.label(m, in: s), m.provider.agent, m.provider.name, m.role.name, ModelChoice.displayName(nil, fallback: m.model)]
+                        .contains { $0.lowercased() == who }
+                }) {
+                    owner = m.id
+                    text = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+                }
+            }
+            // "(at once)" starts with the step above; "(after 1, 3)" waits for those.
+            var needs: [Int]? = nil
+            if let r = text.range(of: #"\s*\((?:at once|alongside|in parallel)\)\s*$"#, options: [.regularExpression, .caseInsensitive]) {
+                text.removeSubrange(r); needs = [-1]
+            } else if let r = text.range(of: #"\s*\(after\s+([\d,\s]+)\)\s*$"#, options: [.regularExpression, .caseInsensitive]) {
+                needs = text[r].components(separatedBy: CharacterSet.decimalDigits.inverted).compactMap { Int($0) }.map { $0 - 1 }
+                text.removeSubrange(r)
+            }
+            return text.isEmpty ? nil : Step(text: text, owner: owner, needs: needs)
+        }
+        .reduce(into: [Step]()) { (out: inout [Step], st: Step) in
+            // "At once" waits for whatever the step above waits for.
+            var st = st
+            if st.needs == [-1] {
+                let i = out.count
+                st.needs = i == 0 ? [] : (out[i - 1].needs ?? Array(0..<(i - 1)))
+            }
+            out.append(st)
+        }
+    }
+
+    /// The summary block, or the same lines when a model left the fence off ("step" then "done: …").
+    static func takeSummary(_ text: String) -> (String, String?) {
+        let (rest, block) = take("step", from: text)
+        if block != nil { return (rest, block) }
+        var paras = text.trimmingCharacters(in: .whitespacesAndNewlines).components(separatedBy: "\n\n")
+        guard let last = paras.last else { return (text, nil) }
+        let lines = last.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }
+        let body = lines.first?.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "`:")) == "step" ? Array(lines.dropFirst()) : lines
+        guard body.first?.lowercased().hasPrefix("done:") == true else { return (text, nil) }
+        paras.removeLast()
+        return (paras.joined(separator: "\n\n").trimmingCharacters(in: .whitespacesAndNewlines), body.joined(separator: "\n"))
+    }
+
+    /// While a reply streams: its plan or step block stays out of sight, finished, open or half-typed.
+    static func hide(_ text: String, inStep: Bool = false) -> String {
+        var t = text
+        for name in ["plan", "step"] {
+            while case let (rest, block) = take(name, from: t), block != nil { t = rest }
+            if let r = t.range(of: "(?m)^[ \\t]*```" + name + "[ \\t]*(?:\\n|\\z)", options: .regularExpression) { t = String(t[..<r.lowerBound]) }
+        }
+        // The fence left off: "step" then "done: …" as the last paragraph.
+        if inStep, let r = t.range(of: #"(?:\A|\n\n)(?:step:?[ \t]*\n)?done:(?:(?!\n\n)[\s\S])*\z"#, options: [.regularExpression, .caseInsensitive]) { t = String(t[..<r.lowerBound]) }
+        // The fence still being typed, when it isn't closing another block.
+        let start = t.lastIndex(of: "\n").map { t.index(after: $0) } ?? t.startIndex
+        let last = t[start...], before = t[..<start]
+        if last.hasPrefix("`"), ["```plan", "```step"].contains(where: { $0.hasPrefix(last) }),
+           before.components(separatedBy: "```").count % 2 == 1 { t = String(before) }
+        return t
+    }
+
+    /// The step summary at the end of a reply: "done: …" and any "decided: …" lines.
+    static func summary(_ block: String) -> (String?, [String]) {
+        var done: String?, decided: [String] = []
+        for raw in block.split(separator: "\n") {
+            let line = raw.trimmingCharacters(in: .whitespaces)
+            if line.lowercased().hasPrefix("done:") { done = line.dropFirst(5).trimmingCharacters(in: .whitespaces) }
+            if line.lowercased().hasPrefix("decided:") {
+                let d = line.dropFirst(8).trimmingCharacters(in: .whitespaces)
+                if !d.isEmpty, d.lowercased() != "none" { decided.append(d) }
+            }
+        }
+        return (done, decided)
+    }
+
+    /// For a step that didn't sum itself up: the start of its last paragraph, where models say what they did
+    /// (the first one is usually what they're about to do).
+    static func outcome(_ text: String) -> String {
+        let paras = text.components(separatedBy: "\n\n").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty && !$0.hasPrefix("```") && !$0.hasPrefix("|") }
+        return firstSentence(paras.last ?? text)
+    }
+
+    /// The first sentence of a reply.
+    static func firstSentence(_ text: String) -> String {
+        let flat = text.replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespaces)
+        if let r = flat.range(of: #"[.!?](\s|$)"#, options: .regularExpression) { return String(flat[..<r.upperBound]).trimmingCharacters(in: .whitespaces) }
+        return flat.count > 160 ? String(flat.prefix(160)) + "…" : flat
+    }
+}
+
+extension AppModel {
+    func member(_ id: UUID, in s: Session) -> Member? { s.members.first { $0.id == id } }
+
+    /// What the Lead is told about plans, on a turn where it could propose one.
+    func planInstructions(for m: Member, in s: Session) -> String? {
+        guard m.role == .lead, !m.once, s.members.filter({ !$0.once }).count > 1, !(s.plan?.live ?? false) else { return nil }
+        let names = s.members.filter { !$0.once }.map { MemberChips.label($0, in: s) }.joined(separator: ", ")
+        return """
+
+        If the user asks for real work that needs several steps or the others' help, don't start it yet: propose a plan. \
+        Say in a sentence or two how you'd split it, then end your reply with a block like this:
+        ```plan
+        - \(MemberChips.label(m, in: s)): a step
+        - Name: a step that doesn't need the one above (at once)
+        - Name: a step that needs only step 1 (after 1)
+        ```
+        One line per step, 2 to 6 steps, each owned by one of: \(names). Steps run one after another; mark one (at once) to \
+        start it with the step above, or (after N) to wait only for step N, when it really doesn't need the others' results. \
+        Steps that change files still take turns; Reviewers can only read and check, so their steps can run alongside. \
+        End with a step for yourself to review and sum up. The user starts the plan. For a question or a small task, just answer.
+        """
+    }
+
+    /// What the owner of a running step is told instead of the usual turn instructions.
+    func stepInstructions(for m: Member, in s: Session) -> String? {
+        guard let p = s.plan, p.phase == .running, let i = p.steps.firstIndex(where: { $0.state == .working && $0.owner == m.id }) else { return nil }
+        let before = p.steps[..<i].filter { $0.state == .done }.map { st in
+            "- \(member(st.owner, in: s).map { MemberChips.label($0, in: s) } ?? "Someone"): \(st.text)" + (st.done.map { " → \($0)" } ?? "")
+        }
+        let after = p.steps[(i + 1)...].map { st in "- \(member(st.owner, in: s).map { MemberChips.label($0, in: s) } ?? "Someone"): \(st.text)" }
+        return """
+        You're on step \(i + 1) of \(p.steps.count) of the team's plan for: \(p.goal)
+        Your step: \(p.steps[i].text)
+        \(before.isEmpty ? "" : "Done so far:\n" + before.joined(separator: "\n") + "\n")\(after.isEmpty ? "" : "Still to come (others will do these):\n" + after.joined(separator: "\n") + "\n")
+        Do only your step. If you need the user to decide something, ask them with your question tool. When you're done, end your reply with:
+        ```step
+        done: what you did, in one sentence
+        decided: a decision you made that the user should know about (leave out if none; one per line)
+        ```
+        """
+    }
+
+    /// After the Lead's reply: a plan in it becomes the proposed plan, and the block leaves the text.
+    func takePlan(from i: Int, in s: Session, lead: Member) {
+        guard s.messages.indices.contains(i), !(s.plan?.live ?? false) else { return }
+        let (text, block) = TeamPlan.take("plan", from: s.messages[i].text)
+        guard let block else { return }
+        let steps = TeamPlan.parse(block, members: s.members.filter { !$0.once }, in: s, lead: lead.id)
+        guard steps.count >= 2 else { return }
+        let goal = s.messages[..<i].last { $0.author == .you }?.text ?? "the user's request"
+        s.messages[i].text = text
+        s.messages[i].planned = true
+        s.plan = TeamPlan(goal: TeamPlan.firstSentence(goal), steps: steps, proposedIn: s.messages[i].id)
+    }
+
+    func editPlan(_ s: Session, _ change: (inout TeamPlan) -> Void) {
+        guard var p = s.plan else { return }
+        change(&p); s.plan = p; save(s)
+    }
+
+    func startPlan(_ s: Session) {
+        guard s.plan?.phase == .proposed || s.plan?.phase == .paused, !s.isWorking else { return }
+        editPlan(s) { p in p.phase = .running; if p.started == nil { p.started = Date() } }
+        runNextStep(s)
+    }
+
+    func pausePlan(_ s: Session) {
+        editPlan(s) { $0.phase = .paused }
+        if s.isWorking { stop(s) }
+        for r in s.sideRuns { stopSide(r, in: s) }
+    }
+
+    func dropPlan(_ s: Session) {
+        editPlan(s) { $0.phase = .dropped }
+        if s.isWorking { stop(s) }
+        for r in s.sideRuns { stopSide(r, in: s) }
+    }
+
+    /// The owner of a step finished its turn: keep its summary, fold its reply, and go on.
+    /// Returns true when this turn was a plan step, so the usual hand-offs don't apply.
+    func stepEnded(_ s: Session, speaker id: UUID, stopped: Bool, failed: Bool) -> Bool {
+        guard var p = s.plan, p.phase == .running, let k = p.steps.firstIndex(where: { $0.state == .working && $0.owner == id }) else { return false }
+        if stopped || failed {
+            p.steps[k].state = .todo; p.steps[k].started = nil
+            p.phase = .paused
+            s.plan = p
+            return true
+        }
+        if let i = s.messages.lastIndex(where: { $0.author == .claude }), s.messages[i].speaker == member(id, in: s)?.model {
+            let (text, block) = TeamPlan.takeSummary(s.messages[i].text)
+            let (done, decided) = block.map(TeamPlan.summary) ?? (nil, [])
+            s.messages[i].text = text
+            s.messages[i].step = p.steps[k].id
+            p.steps[k].done = done ?? TeamPlan.outcome(text)
+            p.steps[k].decided = decided.isEmpty ? nil : decided
+        }
+        p.steps[k].state = .done
+        p.steps[k].ended = Date()
+        s.plan = p
+        later(0) { [weak self, weak s] in if let self, let s { self.runNextStep(s) } }
+        return true
+    }
+
+    /// A question came up mid-plan: the team reports what's been done since you last heard, and what it needs.
+    func reportForQuestion(_ q: Question, in s: Session) {
+        guard var p = s.plan, p.phase == .running else { return }
+        let fresh = p.steps.filter { $0.state == .done }.dropFirst(p.reported)
+        guard !fresh.isEmpty else { return }
+        let asks = q.items.map { TeamReport.Line(model: s.model, text: $0.question) }
+        s.messages.append(report(p, steps: Array(fresh), final: false, asks: asks, in: s))
+        p.reported = p.doneCount
+        s.plan = p
+    }
+
+    func finishPlan(_ s: Session) {
+        guard var p = s.plan else { return }
+        p.phase = .finished
+        s.messages.append(report(p, steps: p.steps, final: true, asks: [], in: s))
+        p.reported = p.doneCount
+        s.plan = p
+        save(s)
+        if selectedId != s.id || !NSApp.isActive { notify(title: s.title, body: "The team finished: \(p.doneCount) of \(p.steps.count) steps") }
+    }
+
+    private func report(_ p: TeamPlan, steps: [TeamPlan.Step], final: Bool, asks: [TeamReport.Line], in s: Session) -> ChatMessage {
+        let model = { (st: TeamPlan.Step) in self.member(st.owner, in: s)?.model ?? s.model }
+        let done = steps.compactMap { st in st.done.map { TeamReport.Line(model: model(st), text: $0) } }
+        let decided = steps.flatMap { st in (st.decided ?? []).map { TeamReport.Line(model: model(st), text: $0) } }
+        let since = final ? p.started : (s.messages.last { $0.report != nil }?.date ?? p.started)
+        let minutes = max(1, Int(Date().timeIntervalSince(since ?? Date()) / 60))
+        var m = ChatMessage(author: .notice, text: final ? "The team finished" : "Update from the team")
+        m.report = TeamReport(final: final, done: done, decided: decided, asks: asks, minutes: minutes, stepsDone: p.doneCount, stepsTotal: p.steps.count)
+        return m
+    }
+}
+
+// MARK: The plan, pinned over the chat
+
+struct PlanPin: View {
+    @Environment(AppModel.self) private var model
+    let session: Session
+    @StateObject private var open = Box(true)
+
+    var body: some View {
+        if let p = session.plan, p.live {
+            VStack(alignment: .leading, spacing: 4) {
+                Button { withAnimation(.easeOut(duration: 0.15)) { open.value.toggle() } } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: "checklist").font(.system(size: 12)).foregroundStyle(Palette.text)
+                        Text("Plan").font(Fonts.smallStrong).foregroundStyle(Palette.text)
+                        Text(p.goal).font(Fonts.small).foregroundStyle(Palette.text2).lineLimit(1)
+                        Spacer(minLength: 8)
+                        status(p)
+                        Image(systemName: "chevron.down").font(.system(size: 10, weight: .semibold)).foregroundStyle(Palette.text3)
+                            .rotationEffect(.degrees(open.value ? 0 : -90))
+                    }
+                    .frame(height: 24).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                PlanBar(done: p.doneCount, total: p.steps.count).padding(.vertical, 4)
+                if open.value {
+                    ForEach(p.steps) { st in PlanStepRow(session: session, step: st, live: true) }
+                        .animation(Motion.settle, value: p.steps.map(\.state))
+                    HStack(spacing: 12) {
+                        Spacer()
+                        if p.phase == .paused {
+                            Button("Drop plan") { model.dropPlan(session) }.buttonStyle(.plain).font(Fonts.smallStrong).foregroundStyle(Palette.text2)
+                            Button("Resume") { model.startPlan(session) }.buttonStyle(.plain).font(Fonts.smallStrong).foregroundStyle(Palette.accent)
+                                .disabled(session.isWorking)
+                        } else {
+                            Button("Pause") { model.pausePlan(session) }.buttonStyle(.plain).font(Fonts.smallStrong).foregroundStyle(Palette.text2)
+                                .help("Stop after this, and keep the plan to resume")
+                        }
+                    }
+                    .padding(.top, 4)
+                }
+            }
+            .padding(.horizontal, 16).padding(.vertical, 10)
+            .background(Palette.surface, in: RoundedRectangle(cornerRadius: 12))
+            .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Palette.border))
+            .frame(maxWidth: 720)
+            .padding(.horizontal, 24).padding(.top, 12).padding(.bottom, 4)
+            .frame(maxWidth: .infinity)
+            .background(Palette.bg)
+            .transition(.opacity)
+        }
+    }
+
+    @ViewBuilder private func status(_ p: TeamPlan) -> some View {
+        let working = p.steps.first { $0.state == .working }
+        if p.phase == .paused {
+            Text("Paused · \(p.doneCount) of \(p.steps.count)").font(Fonts.small).foregroundStyle(Palette.amber)
+        } else if !session.questions.isEmpty || !session.approvals.isEmpty, let w = working, !session.sideRuns.contains(where: { $0.step == w.id }),
+                  let m = model.member(w.owner, in: session) {
+            HStack(spacing: 6) {
+                Circle().fill(Palette.amber).frame(width: 6, height: 6)
+                Text("\(MemberChips.label(m, in: session)) needs you").font(Fonts.smallStrong).foregroundStyle(Palette.amber)
+            }
+        } else if session.sideRuns.contains(where: { !$0.questions.isEmpty || !$0.approvals.isEmpty }),
+                  let r = session.sideRuns.first(where: { !$0.questions.isEmpty || !$0.approvals.isEmpty }) {
+            HStack(spacing: 6) {
+                Circle().fill(Palette.amber).frame(width: 6, height: 6)
+                Text("\(Provider.of(r.model).agent) needs you").font(Fonts.smallStrong).foregroundStyle(Palette.amber)
+            }
+        } else {
+            Text((p.working > 1 ? "\(p.working) working · " : "") + "\(p.doneCount) of \(p.steps.count) done").font(Fonts.small).foregroundStyle(Palette.text3).monospacedDigit()
+        }
+    }
+}
+
+struct PlanBar: View {
+    let done: Int
+    let total: Int
+    var body: some View {
+        GeometryReader { g in
+            ZStack(alignment: .leading) {
+                Capsule().fill(Palette.surface2)
+                Capsule().fill(Palette.accent).frame(width: total == 0 ? 0 : g.size.width * CGFloat(done) / CGFloat(total))
+            }
+        }
+        .frame(height: 4)
+        .animation(.easeOut(duration: 0.3), value: done)
+    }
+}
+
+/// One step: its state, what it is, who owns it. In a proposed plan the owner is a menu.
+struct PlanStepRow: View {
+    @Environment(AppModel.self) private var model
+    let session: Session
+    let step: TeamPlan.Step
+    let live: Bool
+    @StateObject private var hover = Box(false)
+
+    var body: some View {
+        let owner = model.member(step.owner, in: session)
+        let side = session.sideRuns.first { $0.step == step.id }
+        let waiting = step.state == .working && (side.map { !$0.questions.isEmpty || !$0.approvals.isEmpty }
+            ?? (!session.questions.isEmpty || !session.approvals.isEmpty))
+        let index = session.plan?.steps.firstIndex { $0.id == step.id }
+        let tag = index.flatMap { session.plan?.tag($0) }
+        HStack(spacing: 10) {
+            Group {
+                switch step.state {
+                case .done: Image(systemName: "checkmark").font(.system(size: 11, weight: .semibold)).foregroundStyle(Palette.green)
+                case .working:
+                    if waiting { Circle().fill(Palette.amber).frame(width: 7, height: 7) } else { Spinner().frame(width: 12, height: 12) }
+                case .todo: Circle().strokeBorder(Palette.text3, lineWidth: 1.5).frame(width: 12, height: 12)
+                }
+            }
+            .frame(width: 16)
+            Text(step.text).font(Fonts.panel).foregroundStyle(step.state == .done ? Palette.text2 : Palette.text).lineLimit(2)
+            if let tag {
+                Text(tag).font(.custom("Geist", size: 11).weight(.medium)).foregroundStyle(Palette.text2)
+                    .padding(.horizontal, 6).frame(height: 18).background(Palette.surface2, in: RoundedRectangle(cornerRadius: 4))
+            }
+            Spacer(minLength: 8)
+            if live {
+                if let owner {
+                    HStack(spacing: 6) {
+                        Avatar(provider: owner.provider, size: 18)
+                        Text(MemberChips.label(owner, in: session)).font(Fonts.small).foregroundStyle(Palette.text2)
+                    }
+                }
+                Text(state(waiting)).font(Fonts.small).foregroundStyle(waiting ? Palette.amber : step.state == .working ? Palette.accent : Palette.text3)
+                    .monospacedDigit().frame(width: 96, alignment: .trailing)
+            } else {
+                Menu {
+                    ForEach(session.members.filter { !$0.once }) { m in
+                        Button("\(MemberChips.label(m, in: session)) · \(m.role.name)") {
+                            model.editPlan(session) { p in if let i = p.steps.firstIndex(where: { $0.id == step.id }) { p.steps[i].owner = m.id } }
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        if let owner { Avatar(provider: owner.provider, size: 18) }
+                        Text(owner.map { MemberChips.label($0, in: session) } ?? "Lead").font(Fonts.small).foregroundStyle(Palette.text2)
+                        Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold)).foregroundStyle(Palette.text3)
+                    }
+                    .padding(.horizontal, 6).frame(height: 24)
+                    .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Palette.border))
+                }
+                .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize()
+                .help("Give this step to another model")
+                Button { model.editPlan(session) { p in p.steps.removeAll { $0.id == step.id } } } label: {
+                    Image(systemName: "xmark").font(.system(size: 10, weight: .semibold)).foregroundStyle(Palette.text3).frame(width: 20, height: 20)
+                }
+                .buttonStyle(.plain).opacity(hover.value ? 1 : 0).help("Remove this step")
+            }
+        }
+        .frame(minHeight: 28)
+        .onHover { hover.value = $0 }
+        .contextMenu {
+            if !live, let i = index, i > 0 {
+                Button("Wait for the step before") { model.editPlan(session) { p in p.steps[i].needs = nil } }
+                Button("Start at once with the step before") { model.editPlan(session) { p in p.steps[i].needs = p.needs(i - 1) } }
+            }
+        }
+    }
+
+    private func state(_ waiting: Bool) -> String {
+        if waiting { return "Needs you" }
+        switch step.state {
+        case .done:
+            guard let a = step.started, let b = step.ended else { return "Done" }
+            return "Done · " + Self.took(b.timeIntervalSince(a))
+        case .working: return "Working"
+        case .todo: return session.plan?.steps.first(where: { $0.state != .done })?.id == step.id ? "Up next" : ""
+        }
+    }
+
+    static func took(_ t: TimeInterval) -> String { t < 60 ? "\(max(1, Int(t)))s" : "\(Int(t / 60))m" }
+}
+
+/// Under the Lead's reply: the plan it proposes. Change owners, remove or add steps, then Start.
+struct PlanProposal: View {
+    @Environment(AppModel.self) private var model
+    let session: Session
+    @StateObject private var adding = Box("")
+    @FocusState private var addFocused: Bool
+
+    var body: some View {
+        if let p = session.plan, p.phase == .proposed {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 8) {
+                    Image(systemName: "checklist").font(.system(size: 12)).foregroundStyle(Palette.text)
+                    Text("Plan").font(Fonts.smallStrong).foregroundStyle(Palette.text)
+                    Text("\(p.steps.count) steps").font(Fonts.small).foregroundStyle(Palette.text3)
+                }
+                .frame(height: 24)
+                ForEach(p.steps) { st in PlanStepRow(session: session, step: st, live: false) }
+                HStack(spacing: 8) {
+                    Image(systemName: "plus").font(.system(size: 10, weight: .semibold)).foregroundStyle(Palette.text3).frame(width: 16)
+                    TextField("Add a step", text: $adding.value).textFieldStyle(.plain).font(Fonts.panel).foregroundStyle(Palette.text)
+                        .focused($addFocused)
+                        .onSubmit {
+                            let t = adding.value.trimmingCharacters(in: .whitespaces)
+                            guard !t.isEmpty, let lead = session.members.first(where: { $0.role == .lead }) else { return }
+                            model.editPlan(session) { p in
+                                let at = p.steps.count > 1 ? p.steps.count - 1 : p.steps.count   // before the Lead's sum-up
+                                p.steps.insert(.init(text: t, owner: lead.id), at: at)
+                            }
+                            adding.value = ""
+                        }
+                }
+                .frame(height: 28)
+                HStack(spacing: 8) {
+                    Spacer()
+                    Button("Drop") { model.dropPlan(session) }.buttonStyle(.plain).font(Fonts.smallStrong).foregroundStyle(Palette.text2)
+                        .padding(.horizontal, 12).frame(height: 28)
+                    Button { model.startPlan(session) } label: {
+                        Text("Start").font(Fonts.smallStrong).foregroundStyle(.white).padding(.horizontal, 14).frame(height: 28)
+                            .background(Palette.accent, in: RoundedRectangle(cornerRadius: 8))
+                    }
+                    .buttonStyle(.plain).disabled(session.isWorking || p.steps.isEmpty)
+                    .help("Start the team on this plan")
+                }
+                .padding(.top, 4)
+            }
+            .padding(.horizontal, 16).padding(.vertical, 12)
+            .background(Palette.surface, in: RoundedRectangle(cornerRadius: 12))
+            .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Palette.border))
+        }
+    }
+}
+
+// MARK: In the chat
+
+/// A step starting: who handed what to whom, on one line.
+struct PassLine: View {
+    let message: ChatMessage
+    let pass: PlanPass
+    var body: some View {
+        HStack(spacing: 8) {
+            Avatar(provider: Provider.of(pass.from), size: 18)
+            Image(systemName: "chevron.right").font(.system(size: 9, weight: .semibold)).foregroundStyle(Palette.text3)
+            Avatar(provider: Provider.of(pass.to), size: 18)
+            Text(message.text).font(Fonts.small).foregroundStyle(Palette.text2).lineLimit(1)
+            Spacer(minLength: 8)
+            Text(message.date, format: .dateTime.hour().minute()).font(Fonts.small).foregroundStyle(Palette.text3)
+        }
+    }
+}
+
+/// A finished step's reply, folded to one row: who, the step, what it did. Opens to the full reply.
+struct FoldedStep<Full: View>: View {
+    let message: ChatMessage
+    let step: TeamPlan.Step?
+    @ViewBuilder let full: () -> Full
+    @StateObject private var open = Box(false)
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Button { withAnimation(.easeOut(duration: 0.15)) { open.value.toggle() } } label: {
+                HStack(alignment: .top, spacing: 10) {
+                    Avatar(provider: Provider.of(message.speaker ?? ""), size: 20)
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 6) {
+                            Text(Provider.of(message.speaker ?? "").agent).font(Fonts.smallStrong).foregroundStyle(Palette.text)
+                            Text(step?.text ?? "Step").font(Fonts.small).foregroundStyle(Palette.text2).lineLimit(1)
+                        }
+                        if let d = step?.done { Text(d).font(Fonts.panel).foregroundStyle(Palette.reading).fixedSize(horizontal: false, vertical: true) }
+                    }
+                    Spacer(minLength: 8)
+                    if let a = step?.started, let b = step?.ended {
+                        Text(PlanStepRow.took(b.timeIntervalSince(a))).font(Fonts.small).foregroundStyle(Palette.text3)
+                    }
+                    Text(open.value ? "Hide" : "Show").font(Fonts.smallStrong).foregroundStyle(Palette.accent)
+                }
+                .padding(.horizontal, 12).padding(.vertical, 10)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Palette.border))
+            if open.value { full() }
+        }
+    }
+}
+
+/// The team's update: done, decided, what needs you (answered right here), and at the end the files and tokens.
+struct ReportCard: View {
+    @Environment(AppModel.self) private var model
+    let session: Session
+    let message: ChatMessage
+    let report: TeamReport
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 8) {
+                Image(systemName: report.final ? "checkmark" : "waveform.path.ecg").font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(report.final ? Palette.green : Palette.text)
+                Text(report.final ? "Done" : "Update from the team").font(Fonts.bodyStrong).foregroundStyle(Palette.text)
+                Text("\(report.stepsDone) of \(report.stepsTotal) steps · \(report.minutes) min").font(Fonts.small).foregroundStyle(Palette.text3)
+                Spacer()
+            }
+            if !report.done.isEmpty { section(report.final ? "What you have now" : "Done", report.done) }
+            if !report.decided.isEmpty { section("Decided", report.decided) }
+            if !report.asks.isEmpty { needs }
+            if report.final { totals }
+        }
+        .padding(16)
+        .background(Palette.surface, in: RoundedRectangle(cornerRadius: 12))
+        .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Palette.border))
+    }
+
+    private func section(_ title: String, _ lines: [TeamReport.Line]) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(title).font(Fonts.smallStrong).foregroundStyle(Palette.text3)
+            ForEach(lines, id: \.self) { l in
+                HStack(alignment: .top, spacing: 10) {
+                    Avatar(provider: Provider.of(l.model), size: 18).padding(.top, 1)
+                    Text(l.text).font(Fonts.panel).foregroundStyle(Palette.reading).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+                }
+            }
+        }
+    }
+
+    /// The question, with its answers as buttons while it's still waiting.
+    private var needs: some View {
+        let live = session.questions.first { q in q.items.contains { i in report.asks.contains { $0.text == i.question } } }
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Circle().fill(live == nil ? Palette.text3 : Palette.amber).frame(width: 6, height: 6)
+                Text(live == nil ? "Answered" : "Needs you").font(Fonts.smallStrong).foregroundStyle(live == nil ? Palette.text3 : Palette.amber)
+            }
+            ForEach(report.asks, id: \.self) { a in
+                HStack(alignment: .top, spacing: 10) {
+                    Avatar(provider: Provider.of(a.model), size: 18)
+                    Text(a.text).font(Fonts.panel).foregroundStyle(Palette.text).fixedSize(horizontal: false, vertical: true)
+                }
+                if let q = live, let item = q.items.first(where: { $0.question == a.text }), !item.multi {
+                    HStack(spacing: 8) {
+                        ForEach(item.options.map(\.label), id: \.self) { label in
+                            Button { model.answer(q, in: session, answers: [item.question: label]) } label: {
+                                Text(label).font(Fonts.smallStrong).foregroundStyle(Palette.text).padding(.horizontal, 12).frame(height: 28)
+                                    .background(Palette.surface2, in: RoundedRectangle(cornerRadius: 8))
+                                    .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Palette.border))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.leading, 28)
+                }
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(live == nil ? Color.clear : Palette.amber.opacity(0.06), in: RoundedRectangle(cornerRadius: 10))
+        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(live == nil ? Palette.border : Palette.amber.opacity(0.25)))
+    }
+
+    /// Files the plan's steps changed, and what the team spent.
+    private var totals: some View {
+        let stepIds = Set(session.plan?.steps.map(\.id) ?? [])
+        let msgs = session.messages.filter { $0.step.map(stepIds.contains) ?? false }
+        let edits = msgs.flatMap { $0.steps ?? [] }.filter { $0.kind == .edit }
+        let files = Set(edits.compactMap { $0.detail ?? $0.title })
+        let added = edits.reduce(0) { $0 + ($1.added ?? 0) }, removed = edits.reduce(0) { $0 + ($1.removed ?? 0) }
+        let tokens = msgs.reduce(0) { $0 + ($1.tokens?.total ?? 0) }
+        let models = Set(msgs.compactMap(\.speaker)).count
+        return VStack(alignment: .leading, spacing: 10) {
+            if !files.isEmpty {
+                HStack(spacing: 8) {
+                    Image(systemName: "doc").font(.system(size: 12)).foregroundStyle(Palette.text2)
+                    Text("\(files.count) \(files.count == 1 ? "file" : "files") changed").font(Fonts.panel).foregroundStyle(Palette.text)
+                    if added > 0 { Text("+\(added)").font(Fonts.smallStrong).foregroundStyle(Palette.green).monospacedDigit() }
+                    if removed > 0 { Text("−\(removed)").font(Fonts.smallStrong).foregroundStyle(Palette.red).monospacedDigit() }
+                    Spacer()
+                    Button("Review changes") { model.openPanel(.changes) }.buttonStyle(.plain).font(Fonts.smallStrong).foregroundStyle(Palette.text)
+                        .padding(.horizontal, 12).frame(height: 28)
+                        .background(Palette.surface2, in: RoundedRectangle(cornerRadius: 8))
+                }
+                .padding(.horizontal, 12).padding(.vertical, 8)
+                .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Palette.border))
+            }
+            if tokens > 0 {
+                Text("\(DetailsPanel.k(tokens)) tokens across \(models) \(models == 1 ? "model" : "models")").font(Fonts.small).foregroundStyle(Palette.text3)
+            }
+        }
+    }
+}

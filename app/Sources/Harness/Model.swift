@@ -1,0 +1,453 @@
+import Foundation
+import Observation
+
+struct ChatMessage: Codable, Identifiable, Equatable {
+    enum Author: String, Codable { case you, claude, notice }
+    var id = UUID()
+    var author: Author
+    var text: String
+    var date = Date()
+    var modelName: String?
+    var stopped = false
+    var error: String?
+    var steps: [Step]? = nil          // what it did on the way: reads, commands, edits, searches
+    var thoughtSeconds: Int? = nil    // how long it thought before answering
+    var thinking: String? = nil       // its thinking, when the model shares it
+    var files: [String]? = nil        // files you attached (paths)
+    var warn: Bool? = nil             // notices: retries and limits are amber, the rest grey
+    var speaker: String? = nil        // collaboration: the model id that said it
+    var role: String? = nil           // collaboration: its role then ("Lead")
+    var replyTo: UUID? = nil          // the message this one replies to
+    var quoteWho: String? = nil       // who said it ("GPT"), and what they said, for the quote line
+    var quote: String? = nil
+    var memories: [String]? = nil     // what it saved to shared memory in this reply
+    var tokens: TokenUse? = nil       // what this reply used, as its tool reported it
+    var handoff: Handoff? = nil       // what this reply's model was handed from others before it answered
+    var mark: String? = nil           // the model's own place in its thread after this reply, to rewind or branch from
+    var planned: Bool? = nil          // the Lead proposed the team's plan in this reply
+    var pass: PlanPass? = nil         // a plan step starting: who handed it to whom
+    var step: UUID? = nil             // the plan step this reply did; shown folded
+    var report: TeamReport? = nil     // the team's update to you
+    var checkIn: UUID? = nil          // a check-in's look, sent by its schedule rather than typed
+
+    /// What its tools did, short, for a model that wasn't there: each command with the start of its
+    /// output, files read and edited, searches. The full output and file contents stay behind.
+    var toolWork: String? {
+        let steps = (steps ?? []).filter { ![.plan, .ask, .skill].contains($0.kind) }
+        guard !steps.isEmpty else { return nil }
+        func clip(_ s: String, _ n: Int) -> String { s.count > n ? String(s.prefix(n)) + "…" : s }
+        var lines: [String] = []
+        for st in steps.prefix(12) {
+            switch st.kind {
+            case .command:
+                let out = (st.output ?? "").split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }.prefix(3)
+                    .map { clip($0, 160) }.joined(separator: " / ")
+                lines.append("- Ran `\(clip(st.detail ?? st.title, 120))`" + (st.failed ? " (failed)" : "") + (out.isEmpty ? "" : " → " + out))
+            case .read: lines.append("- Read " + (st.detail ?? st.title))
+            case .edit: lines.append("- " + st.title + (st.added != nil ? " (+\(st.added ?? 0) −\(st.removed ?? 0))" : ""))
+            case .helper: lines.append("- " + st.title + (st.output.map { ": " + clip($0, 200) } ?? ""))
+            default: lines.append("- " + clip(st.title, 160))
+            }
+        }
+        if steps.count > 12 { lines.append("- …and \(steps.count - 12) more steps") }
+        return "[What \(agent)’s tools did:\n" + lines.joined(separator: "\n") + "]"
+    }
+
+    /// Who said it, by company: "Claude", "GPT", "Grok".
+    var agent: String {
+        if let speaker { return Provider.of(speaker).agent }
+        let n = (modelName ?? "").lowercased()
+        return n.contains("gpt") || n.contains("codex") ? "GPT" : n.contains("grok") ? "Grok" : "Claude"
+    }
+
+    /// What the model reads: the quoted message first, the way a reply reads in any chat.
+    var forModel: String {
+        guard let quote else { return text }
+        let lines = quote.prefix(1500).split(separator: "\n", omittingEmptySubsequences: false).map { "> " + $0 }.joined(separator: "\n")
+        return "Replying to \(quoteWho ?? "your") message:\n\(lines)\n\n\(text)"
+    }
+}
+
+/// What Claude sees in a chat. Everything is on unless you turn it off; off means Claude isn't told
+/// about it at all, so each model call reads less.
+struct ToolChoice: Codable, Equatable {
+    var extras = true                  // Claude Code's built-in tools beyond the everyday ones
+    var offConnections: [String] = []  // server names, as Claude Code reports them
+    var offPlugins: [String] = []      // "name@source"
+
+    /// Built-in tools that are on by default but most chats don't need.
+    static let extraTools = ["Artifact", "ArtifactComments", "ArtifactData", "Workflow", "DesignSync", "RemoteTrigger", "PushNotification",
+                             "ListAgents", "McpTaskCheck", "EnterWorktree", "ExitWorktree", "ReportFindings", "Monitor", "SendMessage",
+                             "TaskStop", "NotebookEdit"]
+
+    /// A server's tools are named mcp__<server>__<tool>, with anything but letters, digits, - and _ made _.
+    static func prefix(_ server: String) -> String {
+        "mcp__" + String(server.map { $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" ? $0 : "_" })
+    }
+    var disallowed: [String] { (extras ? [] : Self.extraTools) + offConnections.map(Self.prefix) }
+    var settings: String {
+        var s: [String: Any] = ["showThinkingSummaries": true]
+        if !offPlugins.isEmpty { s["enabledPlugins"] = Dictionary(uniqueKeysWithValues: offPlugins.map { ($0, false) }) }
+        return (try? JSONSerialization.data(withJSONObject: s)).flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
+    }
+    var isLean: Bool { !extras || !offConnections.isEmpty || !offPlugins.isEmpty }
+
+    /// A folder's choice, from "Turn off here".
+    static func forFolder(_ path: String) -> ToolChoice? {
+        (UserDefaults.standard.dictionary(forKey: "toolChoiceByFolder")?[path] as? Data).flatMap { try? JSONDecoder().decode(ToolChoice.self, from: $0) }
+    }
+    static func setForFolder(_ path: String, _ t: ToolChoice) {
+        var all = UserDefaults.standard.dictionary(forKey: "toolChoiceByFolder") ?? [:]
+        all[path] = try? JSONEncoder().encode(t)
+        UserDefaults.standard.set(all, forKey: "toolChoiceByFolder")
+    }
+
+    /// New chats start with your last choice.
+    static var last: ToolChoice {
+        get { UserDefaults.standard.data(forKey: "toolChoice").flatMap { try? JSONDecoder().decode(ToolChoice.self, from: $0) } ?? ToolChoice() }
+        set { UserDefaults.standard.set(try? JSONEncoder().encode(newValue), forKey: "toolChoice") }
+    }
+}
+
+/// Tokens one reply used, from the tool's own report. Read includes cached: input the tool had read
+/// before, which most plans count for less.
+struct TokenUse: Codable, Equatable {
+    var read = 0
+    var cached = 0
+    var written = 0
+    var total: Int { read + written }
+    static func + (a: TokenUse, b: TokenUse) -> TokenUse { TokenUse(read: a.read + b.read, cached: a.cached + b.cached, written: a.written + b.written) }
+}
+
+/// What a model got from the chat when it hadn't seen it: on a switch, a hand-off, or after a guest answered.
+struct Handoff: Codable, Equatable {
+    var from: [String]       // whose words it got, besides yours ("Claude")
+    var messages: Int        // messages it got, as text
+    var tokens: Int          // about how many tokens that was (4 characters a token)
+    var left: [String]       // what didn't come along, in words
+    var work: [String]? = nil   // the tool work it got as a summary ("3 commands with the start of their output")
+    var sent: String         // exactly what was put before the message
+}
+
+/// One model in a collaboration: its own model, thinking, access and native session, and how much
+/// of the chat it has seen, so its next turn brings only what's new.
+struct Member: Codable, Identifiable, Equatable {
+    enum Role: String, Codable, CaseIterable {
+        case lead, builder, reviewer
+        var name: String { rawValue.capitalized }
+        var job: String {
+            switch self {
+            case .lead: "Answers first and steers the work."
+            case .builder: "Does the work the Lead hands out."
+            case .reviewer: "Reads and checks the others' work. Changes no files."
+            }
+        }
+    }
+    var id = UUID()
+    var model: String
+    var effort: String
+    var role: Role
+    var access: Access = .ask
+    var nativeId: String?
+    var seen = 0
+    var once = false          // asked once: answers one message, then leaves
+    var contextUsed: Int?     // its own context, kept while another member speaks
+    var contextWindow: Int?
+
+    var provider: Provider { Provider.of(model) }
+    var name: String { provider.agent }
+}
+
+/// One thing the model did while working: a tool call and how it went.
+struct Step: Codable, Equatable, Identifiable {
+    enum Kind: String, Codable { case read, search, command, edit, web, browser, computer, helper, ask, plan, page, skill, other }
+    var id: String
+    var kind: Kind
+    var tool: String
+    var title: String          // "Read pricing.html", "Ran npm test"
+    var detail: String?        // the command, query or file path
+    var output: String?        // what came back, trimmed
+    var failed = false
+    var done = false
+    var added: Int?            // lines, for edits
+    var removed: Int?
+    var urls: [String]?        // pages a search or fetch touched
+    var image: String?         // a screenshot the tool returned, saved to disk
+    var diff: String?          // for edits: lines starting "+", "-" or " "
+    var uses: String?          // the skill or helper it used ("figma:figma-use"), for which plugins a folder needs
+    var at: Int?               // where in the reply's text it happened, so text and steps show in order
+}
+
+/// Where a session is right now. Only one thing at a time.
+enum TurnState: Equatable {
+    case idle
+    case working(since: Date, activity: String)
+}
+
+/// What gets saved to disk for a session.
+struct SessionRecord: Codable {
+    var id: UUID
+    var title: String
+    var updated: Date
+    var messages: [ChatMessage]
+    var claudeSessionId: String?
+    var model: String
+    var effort: String
+    var folder: String
+    var unread: Bool
+    var contextUsed: Int?
+    var contextWindow: Int?
+    var access: Access?
+    var titled: Bool?
+    var pinned: Bool?
+    var archived: Bool?
+    var members: [Member]?
+    var speaker: UUID?
+    var summary: Summary?
+    var leadSeen: Int? = nil       // the model you talk to missed messages from index on (a guest asked once)
+    var reviews: [Review]? = nil
+    var checkpoints: [Checkpoint]? = nil
+    var worktree: Worktree? = nil
+    var queued: [QueuedMessage]? = nil   // sent while the model was busy, not yet read
+    var attachments: [String]? = nil     // files in the message bar, not sent yet
+    var tools: ToolChoice? = nil
+    var allowed: [String]? = nil      // "model|tool" you allowed for this chat
+    var guests: [Member]? = nil       // models asked once, kept so the next ask picks up their own thread
+    var resumeAt: String? = nil       // the model picks up its thread from this reply, not the end (after an edit or a branch)
+    var plan: TeamPlan? = nil         // the team's plan in a collaboration
+}
+
+/// A message you sent while the model was busy, with its files.
+/// Held: Harness closed before it went, so it waits for you instead of sending on its own.
+struct QueuedMessage: Codable, Hashable {
+    var text: String
+    var files: [String]? = nil
+    var held: Bool? = nil
+    var urls: [URL] { (files ?? []).map { URL(fileURLWithPath: $0) } }
+}
+
+/// "Where we are": a line on what the chat is doing and the steps done so far, written by the fastest model.
+struct Summary: Codable, Equatable {
+    var text: String
+    var done: [String]
+    var at: Date
+    var messages: Int            // how many messages it covers, so it's only rewritten when there's more
+}
+
+@Observable
+final class Session: Identifiable {
+    let id: UUID
+    var title: String
+    var updated: Date
+    var messages: [ChatMessage]
+    var model: String
+    var effort: String
+    var folder: URL
+    var unread: Bool
+    var claudeSessionId: String?
+    var pinned = false
+    var archived = false
+    var selfStarted = false        // this reply began without a message from you
+    var scheduled = false          // started by a scheduled task: notify when it finishes
+    var carryOver = false          // switched company mid-chat: the next message brings the chat so far
+    var members: [Member] = []     // two or more = a collaboration; the speaker's settings are the session's own
+    var speaker: UUID?             // the member whose model, engine and session id are loaded
+    var target: UUID?              // who your next message goes to; nil = everyone
+    var replying: UUID?            // the message your next one replies to
+    var turns: [UUID] = []         // who speaks next, in order
+    var hops = 0                   // turns taken since your last message, so hand-offs can't loop
+    @ObservationIgnored var engines: [UUID: any ModelEngine] = [:]   // members not speaking keep theirs here
+    var isCollab: Bool { members.count > 1 }
+    var current: Member? { members.first { $0.id == speaker } }
+
+    // Live, not saved.
+    var state: TurnState = .idle
+    var live: String = ""          // reply text streaming in
+    var liveModelName: String?
+    var liveTokens = 0
+    // Streamed words wait here and reach the screen ~30 times a second, not once per word.
+    @ObservationIgnored var pendingText = ""
+    @ObservationIgnored var pendingTokens = 0
+    @ObservationIgnored var flushQueued = false
+    @ObservationIgnored var stepSinceText = false   // the next words start a new paragraph
+    var setup: SetupInfo?
+    var access: Access = .ask
+    var titled = false            // has a generated title
+    var approvals: [Approval] = []
+    var questions: [Question] = []
+    var plans: [PlanRequest] = []
+    var stopping = false          // Stop was pressed; the reply ends as Stopped
+    var notices: [String: UUID] = [:]   // notice key → its line in the chat, so repeats update in place
+    var allowedThisSession: Set<String> = []   // "model|tool" you allowed for the rest of this chat
+
+    /// Who is asking: the model speaking now. An "Allow for this session" belongs to that model alone,
+    /// and stays with it when it's asked again or Harness restarts.
+    var asker: String { model }
+    /// Harness's own browser and terminal count as one tool each: allowing a click allows typing on the page too.
+    func allowKey(_ tool: String) -> String {
+        for server in ["harness-browser", "harness-terminal"] where tool.contains(server) { return asker + "|" + server }
+        return asker + "|" + tool
+    }
+    var attachments: [URL] = []
+    var contextUsed: Int?
+    var contextWindow: Int?
+    var queued: [QueuedMessage] = []
+    var tools = ToolChoice.last
+    var summary: Summary?
+    var leadSeen: Int?             // see SessionRecord.leadSeen
+    var reviews: [Review] = []     // read-only reviews of this chat's changes
+    var checkpoints: [Checkpoint] = []   // files before each agent turn that could change them
+    var worktree: Worktree?        // this chat works in its own git worktree
+    @ObservationIgnored var gitRoot: String?   // "" = not a git folder; nil = not checked yet
+    @ObservationIgnored var summarizing = false
+    @ObservationIgnored var turnTokens: TokenUse?    // this turn's use so far, put on the reply when it ends
+    @ObservationIgnored var pendingHandoff: Handoff?  // put on the reply when it ends
+    var liveSteps: [Step] = []
+    var liveThinking = ""
+    var thinkingSince: Date?
+    var thoughtSeconds = 0
+
+    @ObservationIgnored var engine: (any ModelEngine)?
+    var resumeAt: String?                              // see SessionRecord.resumeAt
+    var guests: [Member] = []                          // see SessionRecord.guests
+    var plan: TeamPlan?                                // see SessionRecord.plan
+    var sideRuns: [SideRun] = []                       // plan steps running beside the chat; not saved
+    @ObservationIgnored var checkInWasUnread = false   // so a quiet check-in leaves the chat as it was
+    @ObservationIgnored var guestEngines: [String: any ModelEngine] = [:]   // by model id, warm between asks
+    @ObservationIgnored var pendingMark: String?       // put on the reply when it ends
+    @ObservationIgnored var catchUpLine: String?       // what a guest's status says once it's started
+    /// Which company's model this chat is with, from its model id.
+    var provider: Provider { Provider.of(model) }
+
+    init(record r: SessionRecord) {
+        id = r.id; title = Titler.clean(r.title); updated = r.updated; messages = r.messages
+        model = r.model; effort = r.effort; folder = URL(fileURLWithPath: r.folder)
+        unread = r.unread; claudeSessionId = r.claudeSessionId
+        contextUsed = r.contextUsed; contextWindow = r.contextWindow
+        access = r.access ?? .ask; titled = r.titled ?? false
+        pinned = r.pinned ?? false; archived = r.archived ?? false
+        members = r.members ?? []; speaker = r.speaker; summary = r.summary; leadSeen = r.leadSeen
+        // A review that was running when Harness closed can be retried.
+        checkpoints = r.checkpoints ?? []; worktree = r.worktree
+        // A new chat starts with its folder's choice, else your last one.
+        tools = r.tools ?? (r.messages.isEmpty ? (ToolChoice.forFolder(r.folder) ?? ToolChoice.last) : ToolChoice())
+        queued = (r.queued ?? []).map { var q = $0; q.held = true; return q }
+        resumeAt = r.resumeAt; guests = r.guests ?? []; allowedThisSession = Set(r.allowed ?? [])
+        // A plan that was running when Meldryn closed waits for you to resume it.
+        plan = r.plan.map { p in
+            var p = p
+            if p.phase == .running { p.phase = .paused }
+            for i in p.steps.indices where p.steps[i].state == .working { p.steps[i].state = .todo; p.steps[i].started = nil }
+            return p
+        }
+        attachments = (r.attachments ?? []).map { URL(fileURLWithPath: $0) }.filter { FileManager.default.fileExists(atPath: $0.path) }
+        reviews = (r.reviews ?? []).map { var v = $0; if v.state == .running { v.state = .failed; v.activity = nil; v.error = "Meldryn closed before it finished." }; return v }
+    }
+
+    var record: SessionRecord {
+        SessionRecord(id: id, title: title, updated: updated, messages: messages, claudeSessionId: claudeSessionId,
+                      model: model, effort: effort, folder: folder.path, unread: unread,
+                      contextUsed: contextUsed, contextWindow: contextWindow, access: access, titled: titled,
+                      pinned: pinned, archived: archived, members: members.isEmpty ? nil : synced, speaker: speaker, summary: summary, leadSeen: leadSeen, reviews: reviews.isEmpty ? nil : reviews,
+                      checkpoints: checkpoints.isEmpty ? nil : checkpoints, worktree: worktree,
+                      queued: queued.isEmpty ? nil : queued, attachments: attachments.isEmpty ? nil : attachments.map(\.path),
+                      tools: tools == ToolChoice() ? nil : tools, allowed: allowedThisSession.isEmpty ? nil : allowedThisSession.sorted(),
+                      guests: guests.isEmpty ? nil : guests, resumeAt: resumeAt, plan: plan)
+    }
+
+    /// Members with the speaker's live settings written back.
+    var synced: [Member] {
+        members.map { m in
+            guard m.id == speaker else { return m }
+            var m = m; m.model = model; m.effort = effort; m.access = access; m.nativeId = claudeSessionId
+            return m
+        }
+    }
+
+    var isWorking: Bool { if case .working = state { return true }; return false }
+}
+
+/// Claude's models, by the aliases Claude Code accepts. The tool resolves each to its latest version.
+struct ModelChoice: Identifiable {
+    let id: String
+    let name: String
+    let hint: String
+    static let claude = [
+        ModelChoice(id: "fable", name: "Fable", hint: "Most capable. Uses your limit fastest."),
+        ModelChoice(id: "opus", name: "Opus", hint: "Deep work and hard problems."),
+        ModelChoice(id: "sonnet", name: "Sonnet", hint: "Fast and capable. A good default."),
+        ModelChoice(id: "haiku", name: "Haiku", hint: "Quickest and lightest."),
+    ]
+    static let efforts = [("low", "Low"), ("medium", "Medium"), ("high", "High"), ("xhigh", "X-High"), ("max", "Max")]
+
+    /// GPT models as Codex lists them (refreshed from Codex whenever it starts), newest first.
+    static var gpt: [ModelChoice] {
+        if let data = UserDefaults.standard.data(forKey: "gptModels"), let list = try? JSONDecoder().decode([[String]].self, from: data) {
+            let current = list.filter { !$0[2].hasPrefix("Previous generation") && !$0[2].hasPrefix("Legacy") }
+            let models = (current.isEmpty ? list : current).map { ModelChoice(id: $0[0], name: $0[1].replacingOccurrences(of: "-", with: " "), hint: $0[2].trimmingCharacters(in: .whitespaces)) }
+            if !models.isEmpty { return models }
+        }
+        return [
+            ModelChoice(id: "gpt-6.3-astra", name: "GPT 6.3 Astra", hint: "Our most capable and intuitive model."),
+            ModelChoice(id: "gpt-6.2-sol", name: "GPT 6.2 Sol", hint: "Fast, go-to model for coding and everyday work."),
+            ModelChoice(id: "gpt-6.1-terra", name: "GPT 6.1 Terra", hint: "Efficient model that excels at visual understanding and computer use."),
+            ModelChoice(id: "gpt-6-luna", name: "GPT 6 Luna", hint: "Fast and affordable model for easier tasks."),
+        ]
+    }
+
+    /// Grok's models as Grok Build lists them (refreshed whenever it starts).
+    static var grok: [ModelChoice] {
+        if let data = UserDefaults.standard.data(forKey: "grokModels"), let list = try? JSONDecoder().decode([[String]].self, from: data), !list.isEmpty {
+            return list.map { ModelChoice(id: $0[0], name: $0[1], hint: $0[2].isEmpty ? "" : $0[2].hasSuffix(".") ? $0[2] : $0[2] + ".") }
+        }
+        return [
+            ModelChoice(id: "grok-4.7", name: "Grok 4.7", hint: "SpaceXAI's latest frontier model."),
+            ModelChoice(id: "grok-4.7-build-fast", name: "Grok 4.7 Fast", hint: "Fast variant. 2x the price."),
+            ModelChoice(id: "grok-4.6", name: "Grok 4.6", hint: "The previous model."),
+            ModelChoice(id: "grok-4.5", name: "Grok 4.5", hint: "An older model."),
+        ]
+    }
+
+    /// The model a company is brought in with: its everyday one.
+    static func everyday(_ p: Provider) -> String {
+        switch p {
+        case .openai: (gpt.first { $0.id.contains("sol") } ?? gpt[0]).id
+        case .grok: grok[0].id
+        case .claude: "sonnet"
+        }
+    }
+
+    static func list(for p: Provider) -> [ModelChoice] { p == .openai ? gpt : p == .grok ? grok : claude }
+
+    /// The thinking levels a model takes: Claude's five, or what Codex lists for that GPT model.
+    static func efforts(for model: String) -> [(String, String)] {
+        if Provider.of(model) == .grok {
+            let names = ["low": "Low", "medium": "Medium", "high": "High", "xhigh": "Extra High"]
+            if let data = UserDefaults.standard.data(forKey: "grokModels"), let list = try? JSONDecoder().decode([[String]].self, from: data),
+               let m = list.first(where: { $0[0] == model }) {
+                let ids = m[3].split(separator: ",").map(String.init).filter { names[$0] != nil }
+                if !ids.isEmpty { return ["low", "medium", "high", "xhigh"].filter { ids.contains($0) }.map { ($0, names[$0]!) } }
+            }
+            return ["low", "medium", "high", "xhigh"].map { ($0, names[$0]!) }
+        }
+        guard Provider.of(model) == .openai else { return efforts }
+        let names = ["low": "Low", "medium": "Medium", "high": "High", "xhigh": "X-High", "max": "Max", "ultra": "Ultra"]
+        if let data = UserDefaults.standard.data(forKey: "gptModels"), let list = try? JSONDecoder().decode([[String]].self, from: data),
+           let m = list.first(where: { $0[0] == model }) {
+            let ids = m[3].split(separator: ",").map(String.init).filter { names[$0] != nil }
+            if !ids.isEmpty { return ids.map { ($0, names[$0]!) } }
+        }
+        return ["low", "medium", "high", "xhigh", "max", "ultra"].map { ($0, names[$0]!) }
+    }
+
+    /// "claude-opus-5-5" → "Opus 5.5"
+    static func displayName(_ full: String?, fallback alias: String) -> String {
+        if Provider.of(full ?? alias) == .grok { return grok.first { $0.id == (full ?? alias) }?.name ?? (full ?? alias).capitalized.replacingOccurrences(of: "-", with: " ") }
+        if Provider.of(full ?? alias) == .openai { return gpt.first { $0.id == (full ?? alias) }?.name ?? (full ?? alias).uppercased().replacingOccurrences(of: "-", with: " ") }
+        guard let full, full.hasPrefix("claude-") else { return claude.first { $0.id == alias }?.name ?? alias }
+        let parts = full.dropFirst(7).split(separator: "-")
+        guard let family = parts.first else { return full }
+        let version = parts.dropFirst().prefix { $0.allSatisfy(\.isNumber) && $0.count <= 2 }.joined(separator: ".")
+        return family.prefix(1).uppercased() + family.dropFirst() + (version.isEmpty ? "" : " \(version)")
+    }
+}

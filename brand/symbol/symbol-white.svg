@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120">
+  <g fill="#FFFFFF">
+    <path d="M59 51 L89 20 L94 55 Z"/>
+    <path d="M59 51 L89 20 L94 55 Z" transform="rotate(72 60 60)"/>
+    <path d="M59 51 L89 20 L94 55 Z" transform="rotate(144 60 60)"/>
+    <path d="M59 51 L89 20 L94 55 Z" transform="rotate(216 60 60)"/>
+    <path d="M59 51 L89 20 L94 55 Z" transform="rotate(288 60 60)"/>
+  </g>
+</svg>

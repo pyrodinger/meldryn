@@ -1,0 +1,2 @@
+Logo marks from LobeHub Icons (@lobehub/icons-static-svg), MIT License, https://github.com/lobehub/lobe-icons.
+Claude, OpenAI and Grok are trademarks of their owners; the marks only identify which tool a reply comes from.
