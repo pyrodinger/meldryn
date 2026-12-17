@@ -2,7 +2,7 @@ import Foundation
 
 /// Drives Grok through `grok agent stdio`: the Agent Client Protocol (JSON-RPC over stdio) that Grok
 /// Build offers to editors and apps. One process per open session; resumed by session id.
-final class GrokEngine: ModelEngine {
+final class GrokEngine: ProviderEngine {
     var sessionId: String? { didSet { briefing.named(sessionId, was: oldValue) } }
     let briefing = Briefing()
     // Model and thinking switch live, the way Grok's own picker does.
@@ -11,8 +11,9 @@ final class GrokEngine: ModelEngine {
     var access: Access = .ask { didSet { if access != oldValue { applyAccess() } } }
     var folder: URL
     var recap: (() -> String)?
+    var readOnly = false
     var chatId: UUID?
-    private var mcp: [[String: Any]] { Self.extraMCP + (chatId.map { ToolServer.grokServers(for: $0) } ?? []) }
+    private var mcp: [[String: Any]] { readOnly ? [] : Self.extraMCP + (chatId.map { ToolServer.grokServers(for: $0) } ?? []) }
     static var extraMCP: [[String: Any]] = []    // test kits only: extra tools to connect
     private var lost = false     // the saved session was gone; the next message brings the chat so far
 
@@ -52,7 +53,7 @@ final class GrokEngine: ModelEngine {
     /// The real home folder (not a sandboxed or test one): Grok Build installs and signs in there.
     static let home: String = getpwuid(getuid()).flatMap { String(validatingUTF8: $0.pointee.pw_dir) } ?? NSHomeDirectory()
 
-    static let executable: URL? = {
+    nonisolated(unsafe) static var executable: URL? = {
         let home = GrokEngine.home
         for path in ["\(home)/.local/bin/grok", "\(home)/.grok/bin/grok", "/opt/homebrew/bin/grok", "/usr/local/bin/grok"]
         where FileManager.default.isExecutableFile(atPath: path) { return URL(fileURLWithPath: path) }
@@ -70,7 +71,9 @@ final class GrokEngine: ModelEngine {
         scheduleIdleClose()
     }
 
-    func send(_ text: String, attachments: [URL] = []) throws {
+    func send(_ text: String, attachments: [URL] = []) throws { try send(text, attachments: attachments, again: false) }
+
+    private func send(_ text: String, attachments: [URL], again: Bool) throws {
         idleClose?.cancel()
         if process?.isRunning != true { try start() }
         var blocks: [[String: Any]] = []
@@ -97,7 +100,17 @@ final class GrokEngine: ModelEngine {
             steps = [:]
             // The reply to session/prompt is the end of the turn.
             request("session/prompt", ["sessionId": sid, "prompt": blocks], failed: { [weak self] err in
-                self?.onEvents([.turnDone(error: Self.reason(err) ?? "Grok couldn't answer")])
+                guard let self else { return }
+                let why = Self.reason(err)
+                // It no longer has this thread: a new one, with the chat so far, answers instead of an error.
+                if !again, why?.contains("unknown session id") == true {
+                    self.sessionId = nil; self.lost = true; self.ready = false
+                    self.onEvents([.lostThread])
+                    self.open()
+                    do { try self.send(text, attachments: attachments, again: true) } catch { self.onEvents([.turnDone(error: error.localizedDescription)]) }
+                    return
+                }
+                self.onEvents([.turnDone(error: why ?? "Grok couldn't answer")])
             }) { [weak self] r in
                 guard let self else { return }
                 self.scheduleIdleClose()
@@ -159,7 +172,7 @@ final class GrokEngine: ModelEngine {
 
     /// Harness's access levels onto Grok's modes: Ask, Accept edits, Plan, Auto and Always-approve.
     private func applyAccess() {
-        guard ready, let sid = sessionId else { return }
+        guard !readOnly, ready, let sid = sessionId else { return }
         let mode: String = switch access {
         case .ask: "default"
         case .acceptEdits: "acceptEdits"
@@ -176,7 +189,7 @@ final class GrokEngine: ModelEngine {
         guard let exe = Self.executable else { throw GrokMissing() }
         let p = Process()
         p.executableURL = exe
-        p.arguments = ["agent", "stdio"]
+        p.arguments = (readOnly ? GrokSessions.readOptions : []) + ["agent", "stdio"]
         p.currentDirectoryURL = folder
         var env = ProcessInfo.processInfo.environment
         env["PATH"] = "\(Self.home)/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:" + (env["PATH"] ?? "")
@@ -190,7 +203,8 @@ final class GrokEngine: ModelEngine {
             DispatchQueue.main.async {
                 guard let self, self.process === proc else { return }
                 self.process = nil
-                self.ready = false
+                self.ready = false; self.loading = false
+                self.waiting = []; self.replies = [:]   // a message you stopped isn't sent with the next one
                 self.onEvents([.exited])
             }
         }
@@ -223,6 +237,7 @@ final class GrokEngine: ModelEngine {
         let fresh = { [weak self] in
             guard let self else { return }
             self.request("session/new", ["cwd": self.folder.path, "mcpServers": self.mcp, "_meta": meta], failed: { [weak self] err in
+                self?.shutdown()   // the next message starts it again, instead of waiting for a session that never opened
                 self?.onEvents([.turnDone(error: Self.reason(err) ?? "Grok couldn't start")])
             }, opened)
         }
@@ -330,7 +345,7 @@ final class GrokEngine: ModelEngine {
                 ?? (call["title"] as? String ?? "")
             // A connection's tool ("server__tool"): said like Claude's, "Clicked: OK", "Looked at the screen".
             if tool.contains("__"), let action = tool.components(separatedBy: "__").last {
-                summary = ClaudeEngine.actionTitle(action, input: raw, fallback: tool.components(separatedBy: "__").first ?? "")
+                summary = SessionTools.letter(action, raw) ?? ClaudeEngine.actionTitle(action, input: raw, fallback: tool.components(separatedBy: "__").first ?? "")
             }
             // The "allow for this session" option, kept so that choice can be sent back as Grok named it.
             let always = (p["options"] as? [[String: Any]] ?? []).first { $0["kind"] as? String == "allow_always" }?["optionId"] as? String

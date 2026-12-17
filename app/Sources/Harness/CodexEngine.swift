@@ -11,7 +11,7 @@ protocol ModelEngine: AnyObject {
     func send(_ text: String, attachments: [URL]) throws
     /// The chat so far, for a new thread when the saved one can't be resumed.
     var recap: (() -> String)? { get set }
-    /// The Harness chat this engine serves: its browser and terminal tools act there.
+    /// Unique to this engine, so parked teammates cannot borrow the current speaker's tools.
     var chatId: UUID? { get set }
     func stop()
     func shutdown()
@@ -35,11 +35,15 @@ extension ModelEngine {
     func answer(_ a: Approval, allow: Bool) { answer(a, allow: allow, note: nil) }
 }
 
-extension ClaudeEngine: ModelEngine {}
+protocol ProviderEngine: ModelEngine {
+    var readOnly: Bool { get set }
+}
+
+extension ClaudeEngine: ProviderEngine {}
 
 /// Drives GPT through `codex app-server`: Codex's own JSON-RPC protocol over stdio, the one its desktop app uses.
 /// One process per open session; a thread per conversation, resumed by id.
-final class CodexEngine: ModelEngine {
+final class CodexEngine: ProviderEngine {
     var sessionId: String? { didSet { briefing.named(sessionId, was: oldValue) } }
     let briefing = Briefing()
     var model: String            // sent with each turn, so a change applies to the next message
@@ -48,6 +52,8 @@ final class CodexEngine: ModelEngine {
     var folder: URL
     var recap: (() -> String)?
     var chatId: UUID?
+    var readOnly = false
+    private var reading: LinkAsk?
     static var extraArgs: [String] = []          // test kits only: extra tools to connect
     private var lost = false     // the saved thread was gone; the next message brings the chat so far
     private var resumeAt: String?
@@ -62,8 +68,6 @@ final class CodexEngine: ModelEngine {
     private let onEvents: ([EngineEvent]) -> Void
     private var process: Process?
     private var input: FileHandle?
-    private var pending = Data()
-    private let queue = DispatchQueue(label: "codex.read")
     private var nextId = 1
     private var replies: [Int: ([String: Any]) -> Void] = [:]   // request id → what to do with the result
     private var turnId: String?
@@ -87,7 +91,7 @@ final class CodexEngine: ModelEngine {
 
     static let debug = ProcessInfo.processInfo.environment["CODEX_DEBUG"] != nil
 
-    static let executable: URL? = {
+    nonisolated(unsafe) static var executable: URL? = {
         let home = FileManager.default.homeDirectoryForCurrentUser.path
         for path in ["/opt/homebrew/bin/codex", "/usr/local/bin/codex", "\(home)/.local/bin/codex", "\(home)/.codex/bin/codex"]
         where FileManager.default.isExecutableFile(atPath: path) { return URL(fileURLWithPath: path) }
@@ -111,7 +115,7 @@ final class CodexEngine: ModelEngine {
 
     /// `[plugins."name@market"]` sections in ~/.codex/config.toml that aren't `enabled = false`.
     static func enabledPlugins() -> Int {
-        let file = URL(fileURLWithPath: GrokEngine.home).appendingPathComponent(".codex/config.toml")
+        let file = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".codex/config.toml")
         guard let toml = try? String(contentsOf: file, encoding: .utf8) else { return 0 }
         return toml.components(separatedBy: "\n[").filter { $0.hasPrefix("plugins.") }
             .filter { !$0.replacingOccurrences(of: " ", with: "").contains("enabled=false") }.count
@@ -238,7 +242,7 @@ final class CodexEngine: ModelEngine {
     }
 
     func prewarm() {
-        guard process?.isRunning != true else { return }
+        guard !readOnly, process?.isRunning != true else { return }
         try? start()
         scheduleIdleClose()
     }
@@ -265,6 +269,7 @@ final class CodexEngine: ModelEngine {
 
     func send(_ text: String, attachments: [URL] = []) throws {
         idleClose?.cancel()
+        if readOnly { return try read(text, attachments) }
         if process?.isRunning != true { try start() }
         var items: [[String: Any]] = []
         // "/skill rest": the skill goes in as a skill, the way Codex's own app sends it.
@@ -280,7 +285,7 @@ final class CodexEngine: ModelEngine {
             guard let thread = sessionId else { return }
             // Codex compacts by request, not by a message.
             if text.trimmingCharacters(in: .whitespaces) == "/compact" {
-                request("thread/compact/start", ["threadId": thread]) { [weak self] _ in
+                request("thread/compact/start", ["threadId": thread], failed: rejected) { [weak self] _ in
                     self?.onEvents([.notice("Conversation compacted · earlier messages summarised to free up space", warn: false, key: "compact"), .turnDone(error: nil)])
                 }
                 return
@@ -297,14 +302,62 @@ final class CodexEngine: ModelEngine {
             var params: [String: Any] = ["threadId": thread, "input": items, "model": model, "effort": effort,
                                          "summary": "auto", "cwd": folder.path]
             params.merge(policy) { $1 }
-            request("turn/start", params) { [weak self] r in
+            request("turn/start", params, failed: rejected) { [weak self] r in
                 self?.turnId = (r["turn"] as? [String: Any])?["id"] as? String
             }
         }
     }
 
+    // Only exec supports --ignore-rules. A reviewer must not inherit allowed commands from an app server.
+    private func read(_ text: String, _ files: [URL]) throws {
+        guard reading == nil else { throw LinkProblem("Codex is already answering.") }
+        if process != nil { shutdown() }
+        let source = CodexSessions()
+        let thread = resumeAt == nil ? sessionId : nil
+        if let thread, UUID(uuidString: thread) == nil { throw LinkProblem("That Codex thread ID is invalid.") }
+        let ask = LinkAsk(LinkedSession(app: .openai, id: thread ?? UUID().uuidString, title: "", folder: folder.path, updated: Date()))
+        reading = ask
+        let prompt = [resumeAt == nil ? nil : recap?(), briefing.news(for: thread), text]
+            .compactMap { $0 }.joined(separator: "\n\n")
+        let options = ["--model", model, "-c", "model_reasoning_effort=\"\(effort)\""]
+        ask.whenDone { [weak self, weak ask] in
+            guard let self, let ask, self.reading === ask, let result = ask.result else { return }
+            self.reading = nil
+            switch result {
+            case .success(let reply): self.onEvents([.text(reply), .turnDone(error: nil)])
+            case .failure(let error): self.onEvents([.turnDone(error: error.localizedDescription)])
+            }
+        }
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let connections = Result { try source.connections(in: ask.session.folder) }
+            DispatchQueue.main.async { [weak self, ask] in
+                guard let self, self.reading === ask else { return }
+                do {
+                    try source.launch(ask, prompt, files: files.map(\.path), reach: .read, connections: connections.get(),
+                                      new: thread == nil, options: options) { [weak self, weak ask] id in
+                        guard let self, let ask, self.reading === ask else { return }
+                        self.resumeAt = nil
+                        self.sessionId = id
+                        self.onEvents([.started(sessionId: id, model: self.model)])
+                    }
+                } catch { ask.finish(.failure(error)) }
+            }
+        }
+    }
+
+    private func rejected(_ error: [String: Any]) {
+        shutdown()
+        onEvents([.turnDone(error: error["message"] as? String ?? "Codex refused the request.")])
+    }
+
     /// Stop the turn the way Codex does: an interrupt, so the thread stays open.
     func stop() {
+        if let cancel = reading?.cancel { cancel(); return }
+        if reading != nil || !ready {
+            shutdown()
+            onEvents([.exited])
+            return
+        }
         guard let thread = sessionId, let turn = turnId else { process?.interrupt(); return }
         interrupting = true
         request("turn/interrupt", ["threadId": thread, "turnId": turn])
@@ -317,13 +370,23 @@ final class CodexEngine: ModelEngine {
 
     func shutdown() {
         idleClose?.cancel()
-        process?.terminate()
+        reading?.cancel?()
+        reading = nil
+        if let process, process.isRunning { process.terminate() }
         process = nil
         input = nil
         ready = false
         waiting = []
         replies = [:]
         turnId = nil
+        interrupting = false
+        pluginsWait = nil
+        afterFirstTurn = nil
+        edits = [:]
+        toolAsks = []
+        openReply = ""
+        turnUse = TokenUse()
+        lastTotal = nil
     }
 
     func answer(_ a: Approval, allow: Bool, note: String? = nil) {
@@ -378,6 +441,7 @@ final class CodexEngine: ModelEngine {
     // MARK: Process
 
     private func start() throws {
+        if process != nil { shutdown() }
         guard let exe = Self.executable else { throw CodexMissing() }
         let p = Process()
         p.executableURL = exe
@@ -390,22 +454,15 @@ final class CodexEngine: ModelEngine {
         p.standardInput = inPipe
         p.standardOutput = outPipe
         p.standardError = FileHandle.nullDevice
-        outPipe.fileHandleForReading.follow { [weak self] data in self?.queue.async { self?.consume(data) } }
-        p.terminationHandler = { [weak self] proc in
-            DispatchQueue.main.async {
-                guard let self, self.process === proc else { return }
-                self.process = nil
-                self.ready = false
-                self.onEvents([.exited])
-            }
-        }
+        _ = fcntl(inPipe.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
         try p.run()
         process = p
+        readEvents(outPipe.fileHandleForReading, from: p)
         input = inPipe.fileHandleForWriting
         ready = false; pluginsIn = false; pluginsWait = nil
 
         request("initialize", ["clientInfo": ["name": "harness", "title": "Harness", "version": "0.1"],
-                               "capabilities": ["experimentalApi": true]]) { [weak self] _ in
+                               "capabilities": ["experimentalApi": true]], failed: rejected) { [weak self] _ in
             guard let self else { return }
             self.notify("initialized")
             self.request("model/list", [:]) { [weak self] r in self?.models(r) }
@@ -417,8 +474,9 @@ final class CodexEngine: ModelEngine {
                 guard let self else { return }
                 let thread = r["thread"] as? [String: Any]
                 self.briefing.opening(new: self.sessionId == nil || self.lost)
-                if let id = thread?["id"] as? String { self.sessionId = id }
-                self.onEvents([.started(sessionId: self.sessionId ?? "", model: r["model"] as? String ?? self.model)])
+                guard let id = thread?["id"] as? String, !id.isEmpty else { return self.rejected(["message": "Codex returned no thread."]) }
+                self.sessionId = id
+                self.onEvents([.started(sessionId: id, model: r["model"] as? String ?? self.model)])
                 self.ready = true
                 let held = self.waiting
                 self.waiting = []
@@ -438,7 +496,7 @@ final class CodexEngine: ModelEngine {
                     params.removeValue(forKey: "threadId"); params.removeValue(forKey: "lastTurnId")
                     self.lost = true
                     self.onEvents([.lostThread])
-                    self.request("thread/start", params, opened)
+                    self.request("thread/start", params, failed: self.rejected, opened)
                 }, opened)
             } else if let id = self.sessionId {
                 params["threadId"] = id
@@ -448,10 +506,10 @@ final class CodexEngine: ModelEngine {
                     params.removeValue(forKey: "threadId")
                     self.lost = true
                     self.onEvents([.lostThread])
-                    self.request("thread/start", params, opened)
+                    self.request("thread/start", params, failed: self.rejected, opened)
                 }, opened)
             } else {
-                self.request("thread/start", params, opened)
+                self.request("thread/start", params, failed: self.rejected, opened)
             }
             }
         }
@@ -504,14 +562,30 @@ final class CodexEngine: ModelEngine {
         DispatchQueue.main.asyncAfter(deadline: .now() + 600, execute: w)
     }
 
-    private func consume(_ data: Data) {
-        pending.append(data)
-        while let nl = pending.firstIndex(of: 0x0A) {
-            let line = pending[pending.startIndex..<nl]
-            pending.removeSubrange(pending.startIndex...nl)
-            if Self.debug { FileHandle.standardError.write("← ".data(using: .utf8)! + line.prefix(400) + Data([0x0A])) }
-            guard let d = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any] else { continue }
-            DispatchQueue.main.async { [weak self] in self?.handle(d) }
+    // Drain each process's last complete line before reporting its exit. A replacement gets its own buffer.
+    private func readEvents(_ output: FileHandle, from process: Process) {
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            var pending = Data()
+            while true {
+                let data = output.availableData
+                if data.isEmpty { break }
+                pending.append(data)
+                while let nl = pending.firstIndex(of: 0x0A) {
+                    let line = pending[pending.startIndex..<nl]
+                    pending.removeSubrange(pending.startIndex...nl)
+                    if Self.debug { FileHandle.standardError.write("← ".data(using: .utf8)! + line.prefix(400) + Data([0x0A])) }
+                    guard let d = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any] else { continue }
+                    DispatchQueue.main.async {
+                        guard let self, self.process === process else { return }
+                        self.handle(d)
+                    }
+                }
+            }
+            DispatchQueue.main.async {
+                guard let self, self.process === process else { return }
+                self.shutdown()
+                self.onEvents([.exited])
+            }
         }
     }
 
@@ -533,11 +607,12 @@ final class CodexEngine: ModelEngine {
             return
         }
         let events = notification(method, params)
-        if !events.isEmpty { onEvents(events) }
         if method == "turn/completed" {
             interrupting = false; turnId = nil; scheduleIdleClose()
-            DispatchQueue.main.async { [weak self] in let f = self?.afterFirstTurn; self?.afterFirstTurn = nil; f?() }
+            afterFirstTurn?()
+            afterFirstTurn = nil
         }
+        if !events.isEmpty { onEvents(events) }
     }
 
     private func serverRequest(_ id: String, _ method: String, _ p: [String: Any]) -> [EngineEvent] {
@@ -560,7 +635,7 @@ final class CodexEngine: ModelEngine {
             let server = p["serverName"] as? String ?? "tool"
             let params = meta["tool_params"] as? [String: Any] ?? [:]
             toolAsks.insert(id)
-            let summary = ClaudeEngine.actionTitle(tool, input: params, fallback: server)
+            let summary = SessionTools.letter(tool, params) ?? ClaudeEngine.actionTitle(tool, input: params, fallback: server)
             return [.approval(Approval(id: id, tool: "mcp__\(server)__\(tool)", summary: summary,
                                        input: (try? JSONSerialization.data(withJSONObject: params)) ?? Data("{}".utf8)))]
         case "item/tool/requestUserInput":
@@ -625,10 +700,8 @@ final class CodexEngine: ModelEngine {
             }
             return [.context(used: last?["totalTokens"] as? Int, window: u?["modelContextWindow"] as? Int)]
         case "skills/changed":
-            DispatchQueue.main.async { [weak self] in
-                self?.loadSkills()      // the / menu shows the full list too
-                self?.pluginsLoaded()
-            }
+            loadSkills()
+            pluginsLoaded()
             return []
         case "account/rateLimits/updated":
             return Self.limitEvents(p)

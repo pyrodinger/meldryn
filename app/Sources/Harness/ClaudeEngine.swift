@@ -43,6 +43,8 @@ struct Approval: Identifiable, Equatable {
         case "Edit", "MultiEdit", "NotebookEdit": return "edit \(summary)"
         case "WebFetch", "WebSearch": return "look something up on the web"
         case "Artifact": return "publish a page"
+        case "grokbot_send": return "send a message to Grok Bot"
+        case _ where tool.hasSuffix("ask_session"): return "send a message to another session"
         default:
             let parts = tool.components(separatedBy: "__")
             return parts.count > 2 ? "use \(parts[1].replacingOccurrences(of: "_", with: " "))" : "use \(tool)"
@@ -167,11 +169,12 @@ final class ClaudeEngine {
     // which waits for the next message so a reply in progress is never cut off.
     var model: String { didSet { if model != oldValue { control(["subtype": "set_model", "model": model]) } } }
     var effort: String { didSet { if effort != oldValue, process != nil { restartBeforeNextMessage = true } } }
-    var access: Access = .ask { didSet { if access != oldValue { control(["subtype": "set_permission_mode", "mode": access.rawValue]) } } }
+    var access: Access = .ask { didSet { if !readOnly, access != oldValue { control(["subtype": "set_permission_mode", "mode": access.rawValue]) } } }
     var restartBeforeNextMessage = false
     var folder: URL
     var recap: (() -> String)?
     private var resumeAt: String?
+    var readOnly = false
     var chatId: UUID?
     /// What Claude sees in this chat; a change takes effect from the next message, in the same conversation.
     var tools = ToolChoice() { didSet { if tools != oldValue, process != nil { restartBeforeNextMessage = true } } }
@@ -194,7 +197,7 @@ final class ClaudeEngine {
         self.onEvents = onEvents
     }
 
-    static let executable: URL? = {
+    nonisolated(unsafe) static var executable: URL? = {
         let home = FileManager.default.homeDirectoryForCurrentUser.path
         for path in ["\(home)/.local/bin/claude", "/opt/homebrew/bin/claude", "/usr/local/bin/claude", "\(home)/.claude/local/claude"]
         where FileManager.default.isExecutableFile(atPath: path) { return URL(fileURLWithPath: path) }
@@ -347,7 +350,7 @@ final class ClaudeEngine {
         try? write(["type": "control_response", "response": ["subtype": "success", "request_id": a.id, "response": response]])
     }
 
-    /// Harness's browser and terminal, asked over this pipe: the answer goes back as a control response.
+    /// Harness's browser, terminal and sessions tools, asked over this pipe: the answer goes back as a control response.
     private func toolMessage(_ requestId: String, _ r: [String: Any]) {
         let server = r["server_name"] as? String ?? ""
         let message = r["message"] as? [String: Any] ?? [:]
@@ -357,7 +360,7 @@ final class ClaudeEngine {
             }
         }
         guard message["id"] != nil else { return respond(["jsonrpc": "2.0", "result": [:] as [String: Any]]) }
-        ToolServer.handle(message, session: chatId, kind: server.hasSuffix("browser") ? "browser" : "terminal", reply: respond)
+        ToolServer.handle(message, session: chatId, kind: server.replacingOccurrences(of: "harness-", with: ""), reply: respond)
     }
 
     private func write(_ obj: [String: Any]) throws {
@@ -424,22 +427,25 @@ final class ClaudeEngine {
 
     private func start() throws {
         guard let exe = program else { throw EngineError.notInstalled }
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        if !readOnly { try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true) }
         var args = ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
                     "--include-partial-messages", "--replay-user-messages", "--model", model, "--effort", effort,
-                    "--permission-mode", access.rawValue, "--permission-prompt-tool", "stdio",
-                    "--append-system-prompt", Self.systemNote,
-                    // Harness runs schedules and reminders itself (they outlive this process); see scheduleNote.
-                    "--disallowedTools", (["CronCreate", "CronDelete", "CronList", "ScheduleWakeup"] + tools.disallowed).joined(separator: ","),
-                    // Show Claude's thinking as it goes, summarised, like Claude Code with summaries on.
-                    "--thinking-display", "summarized", "--settings", tools.settings]
+                    "--permission-mode", readOnly ? "dontAsk" : access.rawValue, "--permission-prompt-tool", "stdio",
+                    "--append-system-prompt", Self.systemNote, "--thinking-display", "summarized"]
+        if readOnly {
+            try ClaudeSessions().checkReadPolicy()
+            args += ClaudeSessions.readOptions + ["--settings", #"{"disableAllHooks":true,"autoMemoryEnabled":false}"#]
+        } else {
+            args += ["--disallowedTools", (["CronCreate", "CronDelete", "CronList", "ScheduleWakeup"] + tools.disallowed).joined(separator: ","),
+                     "--settings", tools.settings]
+        }
         if let sessionId {
             args += ["--resume", sessionId]
             // Claude Code's own rewind: a copy of the conversation up to that reply.
             if let at = resumeAt { args += ["--resume-session-at", at, "--fork-session"]; resumeAt = nil }
         }
         args += Self.extraArgs
-        if let chatId { args += ToolServer.claudeArgs(for: chatId) }
+        if !readOnly, let chatId { args += ToolServer.claudeArgs(for: chatId) }
         let p = Process()
         p.executableURL = exe
         p.arguments = args
@@ -677,9 +683,9 @@ final class ClaudeEngine {
             if tool == "ExitPlanMode" {
                 return [.plan(PlanRequest(id: id, plan: input["plan"] as? String ?? "", input: raw))]
             }
-            let summary = tool == "Artifact" ? ((input["title"] ?? input["description"]) as? String ?? "A page, private to you")
+            let summary = SessionTools.letter(tool, input) ?? (tool == "Artifact" ? ((input["title"] ?? input["description"]) as? String ?? "A page, private to you")
                 : (input["command"] as? String) ?? (input["file_path"] as? String).map { URL(fileURLWithPath: $0).lastPathComponent }
-                ?? (input["url"] as? String) ?? (r["description"] as? String) ?? tool
+                ?? (input["url"] as? String) ?? (r["description"] as? String) ?? tool)
             return [.approval(Approval(id: id, tool: tool, summary: summary, input: (try? JSONSerialization.data(withJSONObject: input)) ?? Data("{}".utf8),
                                        why: tool == "Bash" ? input["description"] as? String : nil))]
         case "control_cancel_request":
@@ -811,6 +817,10 @@ final class ClaudeEngine {
         case "read_terminal": return "Read the terminal"
         case "send_keys": return "Sent " + (input["keys"] as? String ?? "keys") + " to the terminal"
         case "list_terminal_tabs": return "Checked the terminal tabs"
+        case "list_sessions": return "Looked through your sessions"
+        case "read_session": return "Read " + SessionTools.target(input)
+        case "ask_session": return "Sent a message to " + SessionTools.target(input)
+        case "check_reply": return "Waited for the answer"
         default:
             let words = a.replacingOccurrences(of: "_", with: " ")
             return words.prefix(1).uppercased() + words.dropFirst() + (server.isEmpty ? "" : " · " + server.replacingOccurrences(of: "claude.ai ", with: ""))

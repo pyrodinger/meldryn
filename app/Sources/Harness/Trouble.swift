@@ -58,52 +58,90 @@ enum Trouble: Equatable {
     /// Whether another model could do better. Your own connection being down stops them all.
     var othersCan: Bool { self != .network && self != .closed }
     /// Whether another model may take over by itself, if you allow that. Not for a refusal: that's yours to read.
-    var coverable: Bool { [.limit, .signIn, .busy, .model, .missing, .crashed].contains(self) }
+    var coverable: Bool { [.limit, .signIn, .busy, .model, .long, .missing, .crashed, .other].contains(self) }
 }
 
 // MARK: Picking up after a failure
 
+extension Access {
+    func limited(to limit: Access?) -> Access {
+        guard let limit else { return self }
+        if self == .plan || limit == .plan { return .plan }
+        if self == .ask || limit == .ask { return .ask }
+        if self == .acceptEdits || limit == .acceptEdits { return .acceptEdits }
+        if self == .auto || limit == .auto { return .auto }
+        return .full
+    }
+}
+
+extension Session {
+    var turnAccess: Access { access.limited(to: takeoverAccess).limited(to: linkedAccess) }
+}
+
 extension AppModel {
-    /// Off unless you turn it on in Settings: models never swap behind your back.
+    /// Bringing in a model you didn't invite is off unless you turn it on in Settings.
     static var coverByItself: Bool { UserDefaults.standard.bool(forKey: "coverByItself") }
+    /// A team picks up its own work, unless you turn that off.
+    static var teamCovers: Bool { UserDefaults.standard.object(forKey: "teamCovers") as? Bool ?? true }
+
+    /// Who in the team takes over from a member that couldn't answer: one with the same job, else the Lead, else
+    /// anyone. Never one that would need more access than it has, or whose company has already failed.
+    /// `waits`: it's for a step of the plan, which can wait for someone who's busy on another.
+    func teammate(for gone: Member, in s: Session, waits: Bool) -> Member? {
+        let able = s.synced.filter { m in
+            m.id != gone.id && !m.once && m.provider != gone.provider && !s.covered.contains(m.provider)
+                && (gone.access == .plan || m.access != .plan) && PlanLimit.full(usage(for: m.provider)) == nil
+                && (waits || !s.sideRuns.contains { $0.member == m.id })
+        }
+        return able.first { $0.role == gone.role } ?? able.first { $0.role == .lead } ?? able.first
+    }
 
     /// Runs the turn that failed again, with the same model or another, and keeps everything done before it:
     /// your message, what others finished, who's waiting for the result and who was next.
-    func recover(_ failed: UUID, with id: String, in s: Session) {
+    func recover(_ failed: UUID, with id: String, in s: Session, why: String? = nil, limit: Access? = nil) {
         guard !s.isWorking, let at = s.messages.firstIndex(where: { $0.id == failed }),
               let mine = s.messages[..<at].lastIndex(where: { $0.author == .you && $0.heard != true }) ?? s.messages[..<at].lastIndex(where: { $0.author == .you }) else { return }
         let lost = s.messages[at], same = lost.speaker == id || lost.speaker == nil && s.model == id
         let kept = !lost.text.isEmpty || !(lost.steps ?? []).isEmpty
         let files = kept ? [] : (s.messages[mine].files ?? []).map { URL(fileURLWithPath: $0) }.filter { FileManager.default.fileExists(atPath: $0.path) }
         let was = s.synced.first { $0.model == lost.speaker }
+        guard lost.linked != true, s.messages[mine].linked != true else { return }
+        let ceiling = (limit ?? was?.access ?? (lost.speaker == nil ? s.access : .plan)).limited(to: lost.retryAccess)
         if !kept { s.messages.remove(at: at) }
 
         let solo = s.members.isEmpty
         let stand: Member
-        if let here = s.members.first(where: { $0.model == id }) { stand = here }
+        let existing = s.synced.first { $0.model == id }
+        if let existing { stand = existing }
         else { stand = invite(id, to: s, once: solo || was == nil || was?.once == true, leadSeen: solo ? mine : nil) }
         guard let i = s.members.firstIndex(where: { $0.id == stand.id }) else { return }
         // It does the same job, so it may do what the one it stands in for was allowed to.
-        let builds = solo || was.map { $0.role != .reviewer } ?? false
-        if !same, builds, stand.access == .plan {
+        let builds = ceiling != .plan && (solo || was.map { $0.role != .reviewer && $0.access != .plan } ?? false)
+        if existing == nil, !same, builds, stand.access == .plan {
             s.members[i].role = .builder
-            s.members[i].access = solo ? s.access : was!.access
+            s.members[i].access = ceiling
         }
         for k in s.members.indices { s.members[k].seen = min(s.members[k].seen, s.messages.count) }
         s.members[i].seen = min(s.members[i].seen, mine)
         s.covering = same
             ? "You were cut off before you finished this. Check what's already done, then do the rest without repeating any of it."
             : "\(lost.agent) was asked to do this and couldn't finish. Take over exactly what \(lost.agent) was asked, with the same instructions and limits. Check what's already done, then do the rest without repeating any of it."
-        if !same { s.messages.append(ChatMessage(author: .notice, text: "\(ModelChoice.short(id)) takes over from \(lost.agent)")) }
+        if !same { s.messages.append(ChatMessage(author: .notice, text: "\(ModelChoice.short(id)) takes over from \(lost.agent)" + (why.map { " · \($0)" } ?? ""))) }
 
         // A step of the team's plan changes hands, and the plan goes on from there.
-        if var p = s.plan, p.phase == .paused, let k = p.steps.firstIndex(where: { $0.state == .todo && $0.owner == was?.id }) {
+        // Only if that step is what failed: a plan you paused stays paused when a question of yours goes wrong.
+        let step = s.messages[mine...].last { $0.pass?.to == lost.speaker }?.pass?.step
+        if var p = s.plan, p.phase == .paused, let k = p.steps.firstIndex(where: { $0.state == .todo && $0.owner == was?.id && $0.text == step }) {
             p.steps[k].owner = stand.id
+            p.steps[k].takeoverAccess = ceiling.limited(to: p.steps[k].takeoverAccess)
+            if kept, p.steps[k].takeoverFrom == nil { p.steps[k].takeoverFrom = failed }
+            s.covering = nil
             s.plan = p
             s.waiting = []
             startPlan(s)
             return
         }
+        s.takeoverAccess = ceiling
         s.turns = [stand.id] + s.waiting.filter { w in w != stand.id && s.members.contains { $0.id == w } }
         s.waiting = []
         s.liveSteps = []
@@ -118,14 +156,24 @@ extension AppModel {
     }
 
     /// You allowed it in Settings: the next model picks up what one couldn't, and the chat says so.
-    func coverIfAllowed(_ id: UUID, in s: Session) {
+    func coverIfAllowed(_ id: UUID, in s: Session, byItself: Bool) {
         guard let m = s.messages.first(where: { $0.id == id }), let e = m.error else { return }
+        guard !byItself else { return }
         s.covered.insert(m.provider)
-        guard Self.coverByItself, !closing, Trouble.of(e).coverable else { return }
+        let kind = Trouble.of(e)
+        // Work it picked up by itself isn't what you last asked for, so nobody does that again.
+        guard !closing, kind.coverable else { return }
+        // Noted now: a model asked once leaves as its turn ends.
+        let ceiling = s.turnAccess
+        var gone = s.synced.first { $0.id == s.speaker }
+        gone?.access = ceiling
+        let isStep = s.plan?.phase == .running && s.plan?.steps.contains { $0.state == .working && $0.owner == gone?.id } == true
+        if isStep, Self.teamCovers, let gone, teammate(for: gone, in: s, waits: true) != nil { return }
         DispatchQueue.main.async { [weak self, weak s] in
-            guard let self, let s, !s.isWorking, !self.closing, s.messages.last(where: { $0.author == .claude })?.id == id,
-                  let next = self.standIns(for: m.provider, in: s).first else { return }
-            self.recover(id, with: next, in: s)
+            guard let self, let s, self.sessions.contains(where: { $0 === s }), !s.isWorking, !self.closing, s.messages.last(where: { $0.author == .claude })?.id == id,
+                  let next = (Self.teamCovers ? gone.flatMap { self.teammate(for: $0, in: s, waits: isStep) }?.model : nil)
+                    ?? (Self.coverByItself ? self.standIns(for: m.provider, in: s).first { id in gone?.access == .plan || !s.synced.contains { $0.model == id && $0.access == .plan } } : nil) else { return }
+            self.recover(id, with: next, in: s, why: kind.title(m.provider.name), limit: ceiling)
         }
     }
 
@@ -142,6 +190,8 @@ extension AppModel {
             var m = ChatMessage(author: .claude, text: SharedMemory.hide(s.live), modelName: s.liveModelName ?? ModelChoice.displayName(nil, fallback: s.model),
                                 error: Trouble.closedWords, steps: s.liveSteps.isEmpty ? nil : s.liveSteps,
                                 speaker: s.members.isEmpty ? nil : s.model, role: s.current.map { $0.once ? "Asked once" : $0.role.name })
+            m.linked = s.linkedAsk == nil ? nil : true
+            m.retryAccess = s.turnAccess
             m.after = s.messages.last?.id
             Store.shared.save(m, to: draftFile(s), backup: false)
         }
@@ -150,12 +200,17 @@ extension AppModel {
     /// On opening: a reply that was under way when Meldryn went away is shown as far as it got, ready to carry on.
     func pickUpUnfinished() {
         for s in sessions {
+            defer { s.interruptedAccess = nil; s.members.filter(\.once).forEach { guestLeaves($0.id, in: s) } }
             let file = draftFile(s)
             let draft = Store.shared.read(ChatMessage.self, from: file)
+            let cut = s.speaker != nil && s.waiting.first == s.speaker && s.messages.last?.error == nil
+            if cut { s.waiting.removeFirst() }
             if let draft { Store.shared.remove(file); if draft.after == s.messages.last?.id { s.messages.append(draft); save(s) }; continue }
-            guard let last = s.messages.last, last.author == .you, last.checkIn == nil, s.members.isEmpty || s.speaker != nil else { continue }
+            guard let last = s.messages.last, cut || last.author == .you, last.checkIn == nil, s.members.isEmpty || s.speaker != nil else { continue }
             s.messages.append(ChatMessage(author: .claude, text: "", modelName: ModelChoice.displayName(nil, fallback: s.model), error: Trouble.closedWords,
-                                          speaker: s.members.isEmpty ? nil : s.model, role: s.current.map { $0.role.name }))
+                                          speaker: s.members.isEmpty ? nil : s.model, role: s.current.map { $0.role.name },
+                                          linked: s.messages.last(where: { $0.author == .you })?.linked, retryAccess: s.interruptedAccess))
+            save(s)
         }
     }
 }

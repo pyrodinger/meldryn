@@ -362,7 +362,7 @@ struct MessageRow: View, Equatable {
             Action(icon: copied.value ? "checkmark" : "doc.on.doc", label: copied.value ? "Copied" : "Copy", action: copy)
             Action(icon: "arrowshape.turn.up.left", label: "Reply", action: reply)
             if let branch { Action(icon: "arrow.triangle.branch", label: "Branch", action: branch) }
-            if isLast { Action(icon: "arrow.counterclockwise", label: "Retry", action: retry) }
+            if isLast, message.linked != true { Action(icon: "arrow.counterclockwise", label: "Retry", action: retry) }
         }
     }
 
@@ -384,9 +384,9 @@ struct MessageRow: View, Equatable {
                     Text("Stopped").font(Fonts.small).foregroundStyle(Palette.text2)
                 }
                 if message.limit != nil {
-                    LimitCard(message: message, latest: isLast, retry: retry)
+                    LimitCard(message: message, latest: isLast && message.linked != true, retry: retry)
                 } else if message.error != nil {
-                    TroubleCard(message: message, latest: isLast, retry: retry)
+                    TroubleCard(message: message, latest: isLast && message.linked != true, retry: retry)
                 }
                 // Cut off by your message: the rest, with its buttons, is in the next part.
                 if message.part != true {
@@ -503,7 +503,8 @@ private struct ApprovalCard: View {
                     .padding(.horizontal, 10).padding(.vertical, 8)
                     .background(Palette.bg, in: RoundedRectangle(cornerRadius: 6))
                     .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Palette.border))
-                if approval.summary.count > 240 || approval.summary.filter({ $0 == "\n" }).count > 2 {
+                if approval.tool == "grokbot_send" || approval.tool.hasSuffix("ask_session") ||
+                    approval.summary.count > 240 || approval.summary.filter({ $0 == "\n" }).count > 2 {
                     Button(details.value ? "Show less" : "Show all of it") { details.value.toggle() }
                         .buttonStyle(.plain).font(Fonts.smallStrong).foregroundStyle(Palette.accent)
                 }
@@ -511,10 +512,12 @@ private struct ApprovalCard: View {
             HStack(spacing: 8) {
                 PrimaryButton(label: "Allow once") { model.answer(approval, in: session, allow: true) }
                     .keyboardShortcut(.return, modifiers: .command)
-                SecondaryButton(label: session.isCollab ? "Allow \(session.who) for this session" : "Allow for this session") {
-                    model.answer(approval, in: session, allow: true, forSession: true)
+                if approval.tool != "grokbot_send" {
+                    SecondaryButton(label: session.isCollab ? "Allow \(session.who) for this session" : "Allow for this session") {
+                        model.answer(approval, in: session, allow: true, forSession: true)
+                    }
+                    .help("Only \(session.who) gets this. Other models in the chat still ask.")
                 }
-                .help("Only \(session.who) gets this. Other models in the chat still ask.")
                 Spacer()
                 GhostButton(label: "No") { model.answer(approval, in: session, allow: false) }
             }

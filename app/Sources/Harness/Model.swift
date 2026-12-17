@@ -32,6 +32,8 @@ struct ChatMessage: Codable, Identifiable, Equatable {
     var heard: Bool? = nil            // sent while it worked: false until the model has read it
     var limit: String? = nil          // the plan ran out: which limit ("weekly"), or empty when not known
     var limitUntil: Date? = nil       // and when it's back
+    var linked: Bool?
+    var retryAccess: Access?
     var after: UUID? = nil            // a reply set aside mid-way: the message it was following
     var checkIn: UUID? = nil          // a check-in's look, sent by its schedule rather than typed
 
@@ -263,6 +265,7 @@ struct SessionRecord: Codable {
     var plan: TeamPlan? = nil         // the team's plan in a collaboration
     var owed: [Owed]? = nil
     var waiting: [UUID]? = nil
+    var interruptedAccess: Access?
 }
 
 /// A hand-off with a string attached: whoever passed the work on gets the turn back when it's done.
@@ -310,6 +313,7 @@ final class Session: Identifiable {
     var replying: UUID?            // the message your next one replies to
     var turns: [UUID] = []         // who speaks next, in order
     var hops = 0                   // turns taken since your last message, so hand-offs can't loop
+    @ObservationIgnored var aside: [(from: any ModelEngine, events: [EngineEvent])] = []   // what a model said by itself while another spoke
     @ObservationIgnored var engines: [UUID: any ModelEngine] = [:]   // members not speaking keep theirs here
     var isCollab: Bool { members.count > 1 }
     var current: Member? { members.first { $0.id == speaker } }
@@ -339,7 +343,7 @@ final class Session: Identifiable {
     var asker: String { model }
     /// Harness's own browser and terminal count as one tool each: allowing a click allows typing on the page too.
     func allowKey(_ tool: String) -> String {
-        for server in ["harness-browser", "harness-terminal"] where tool.contains(server) { return asker + "|" + server }
+        for server in ["harness-browser", "harness-terminal", "harness-sessions"] where tool.contains(server) && !tool.contains("ask_session") { return asker + "|" + server }   // allowing reads never allows sending
         return asker + "|" + tool
     }
     var attachments: [URL] = []
@@ -360,6 +364,18 @@ final class Session: Identifiable {
     var owed: [Owed] = []          // work handed on that its owner gets back when it's done
     var waiting: [UUID] = []       // turns cut short by a failure, to pick up after it
     @ObservationIgnored var returned: [Owed] = []      // what this turn is getting back
+    @ObservationIgnored var interruptedAccess: Access?
+    @ObservationIgnored var takeoverAccess: Access?
+    @ObservationIgnored var waitingFiles: [URL] = []
+    @ObservationIgnored var told: Int?
+    @ObservationIgnored var afterBackground: [URL]?
+    @ObservationIgnored var linkedAsk: LinkAsk?
+    @ObservationIgnored var linkedAccess: Access?
+    @ObservationIgnored var deleted = false
+    @ObservationIgnored var botApprovals: [String: (Bool) -> Void] = [:]
+    var restricted: Bool {
+        turnAccess == .plan && (linkedAsk != nil || takeoverAccess != nil || current?.role == .reviewer)
+    }
     @ObservationIgnored var covering: String?          // this turn stands in for a model that couldn't answer
     @ObservationIgnored var covered: Set<Provider> = []   // who couldn't answer since your last message
     @ObservationIgnored var meter: Meter?             // times the reply in progress
@@ -396,6 +412,8 @@ final class Session: Identifiable {
         tools = r.tools ?? (r.messages.isEmpty ? (ToolChoice.forFolder(r.folder) ?? ToolChoice.last) : ToolChoice())
         queued = (r.queued ?? []).map { var q = $0; q.held = true; return q }
         owed = r.owed ?? []; waiting = r.waiting ?? []
+        interruptedAccess = r.interruptedAccess
+        untangle()
         resumeAt = r.resumeAt; guests = r.guests ?? []; allowedThisSession = Set(r.allowed ?? [])
         // A plan that was running when Meldryn closed waits for you to resume it.
         plan = r.plan.map { p in
@@ -408,6 +426,11 @@ final class Session: Identifiable {
         reviews = (r.reviews ?? []).map { var v = $0; if v.state == .running { v.state = .failed; v.activity = nil; v.error = "Meldryn closed before it finished." }; return v }
     }
 
+    private var upNext: [UUID] {
+        if isWorking, let speaker, !members.isEmpty { return [speaker] + turns.filter { $0 != speaker } }
+        return turns.isEmpty ? waiting : turns
+    }
+
     var record: SessionRecord {
         SessionRecord(id: id, title: title, updated: updated, messages: messages, claudeSessionId: claudeSessionId,
                       model: model, effort: effort, folder: folder.path, unread: unread,
@@ -417,7 +440,20 @@ final class Session: Identifiable {
                       queued: queued.isEmpty ? nil : queued, attachments: attachments.isEmpty ? nil : attachments.map(\.path),
                       tools: tools == ToolChoice() ? nil : tools, allowed: allowedThisSession.isEmpty ? nil : allowedThisSession.sorted(),
                       guests: guests.isEmpty ? nil : guests, resumeAt: resumeAt, plan: plan,
-                      owed: owed.isEmpty ? nil : owed, waiting: waiting.isEmpty ? nil : waiting)
+                      owed: owed.isEmpty ? nil : owed, waiting: upNext.isEmpty ? nil : upNext,
+                      interruptedAccess: isWorking ? turnAccess : nil)
+    }
+
+    /// Version 0.2.0 could save one model's thread under another company's model, which then can't open it.
+    /// Claude Code's ids are random (version 4), the others' go by time (version 7), so it's clear whose it is.
+    /// The other one starts a new thread and reads the chat so far.
+    private func untangle() {
+        for i in members.indices {
+            guard let id = members[i].nativeId, members.contains(where: { $0.provider != members[i].provider && $0.nativeId == id }),
+                  (members[i].provider == .claude) != (id.dropFirst(14).first == "4") else { continue }
+            members[i].nativeId = nil; members[i].seen = 0; members[i].contextUsed = nil
+            if speaker == members[i].id { claudeSessionId = nil; contextUsed = nil }
+        }
     }
 
     /// Members with the speaker's live settings written back.

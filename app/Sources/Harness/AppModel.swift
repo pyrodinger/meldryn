@@ -125,6 +125,7 @@ final class AppModel {
 
     /// Writes the chat off the main thread, in order, so a long chat never stalls the window.
     func save(_ s: Session) {
+        guard !s.deleted else { return }
         let url = dir.appendingPathComponent("\(s.id.uuidString).json")
         Store.shared.save(s.record, to: url)
     }
@@ -162,6 +163,17 @@ final class AppModel {
     }
 
     func delete(_ s: Session) {
+        s.deleted = true
+        s.linkedAsk?.finish(.failure(LinkProblem("The chat was closed.")))
+        s.linkedAsk = nil
+        s.botApprovals.values.forEach { $0(false) }
+        s.botApprovals.removeAll()
+        s.state = .idle
+        s.turns = []
+        s.meter = nil
+        s.sideRuns.forEach { $0.finished = true; $0.engine?.shutdown() }
+        s.sideRuns = []
+        s.guestEngines.values.forEach { $0.shutdown() }
         s.engine?.shutdown()
         s.engines.values.forEach { $0.shutdown() }
         let url = dir.appendingPathComponent("\(s.id.uuidString).json")
@@ -207,7 +219,7 @@ final class AppModel {
     }
 
     static func transcript(_ s: Session, lost: Bool = false) -> String {
-        let lines = s.messages.dropLast().compactMap { m -> String? in
+        let lines = s.messages.dropLast(lost && s.isCollab ? 0 : 1).compactMap { m -> String? in
             switch m.author {
             case .you: return "User: \(m.forModel)" + m.attachedLine
             case .claude: return "\(m.modelName ?? "Assistant"): \(m.text)" + (m.toolWork.map { "\n" + $0 } ?? "")
@@ -281,7 +293,12 @@ final class AppModel {
         closing = true
         for s in sessions {
             for i in s.queued.indices { s.queued[i].held = true }
+            for run in s.sideRuns { run.stopped = true; endSide(run, in: s, error: nil) }
             if s.isWorking { finish(s, error: Trouble.closedWords) }
+            if !s.aside.isEmpty, s.turns.isEmpty {
+                playAside(s)
+                if s.isWorking { finish(s, error: Trouble.closedWords) }
+            }
         }
         // Every tool this app started goes with it, so none is left running on its own.
         for s in sessions {
@@ -306,12 +323,17 @@ final class AppModel {
 
     func setAccess(_ s: Session, _ a: Access) {
         s.access = a
-        s.engine?.access = a
+        s.engine?.access = s.turnAccess
         save(s)
     }
 
     /// Your answer to a waiting tool request.
     func answer(_ a: Approval, in s: Session, allow: Bool, forSession: Bool = false, note: String? = nil) {
+        if a.tool == "grokbot_send" {
+            s.approvals.removeAll { $0.id == a.id }
+            s.botApprovals.removeValue(forKey: a.id)?(allow)
+            return
+        }
         if allow && forSession {
             s.allowedThisSession.insert(s.allowKey(a.tool))
             save(s)
@@ -333,7 +355,7 @@ final class AppModel {
     private func before(_ i: Int, in s: Session) -> ChatMessage? { s.messages[..<i].last { $0.author == .claude } }
 
     func canEdit(_ m: ChatMessage, in s: Session) -> Bool {
-        guard m.author == .you, !s.isWorking, !s.isCollab, let i = s.messages.firstIndex(where: { $0.id == m.id }) else { return false }
+        guard m.author == .you, m.linked != true, !s.isWorking, !s.isCollab, let i = s.messages.firstIndex(where: { $0.id == m.id }) else { return false }
         guard let prev = before(i, in: s) else { return true }
         return s.provider == .grok || prev.mark != nil
     }
@@ -376,6 +398,11 @@ final class AppModel {
     /// The model goes back to before your message too, so it answers fresh rather than a second time.
     func retry(_ s: Session) {
         guard !s.isWorking, let last = s.messages.lastIndex(where: { $0.author == .you }) else { return }
+        guard s.messages[last].linked != true else { return }
+        if let reply = s.messages.last, let speaker = reply.speaker, reply.retryAccess != nil {
+            recover(reply.id, with: speaker, in: s)
+            return
+        }
         if canEdit(s.messages[last], in: s), let (text, files) = edit(s.messages[last], in: s) {
             s.attachments = []
             send(text, in: s, files: files)
@@ -435,12 +462,17 @@ final class AppModel {
         return true
     }
 
+    private func memoryChanges(_ s: Session) -> (String, [String], [String]) {
+        let changes = SharedMemory.take(s.live.trimmingCharacters(in: .whitespacesAndNewlines))
+        return s.turnAccess == .plan ? (changes.0, [], []) : changes
+    }
+
     /// What the model has said and done so far becomes its own message, so yours shows where you sent it.
     private func splitLive(_ s: Session) {
         flushLive(s)
         endThinking(s)
         let done = s.liveSteps.filter(\.done), still = s.liveSteps.filter { !$0.done }
-        let (text, saved, forgot) = SharedMemory.take(s.live.trimmingCharacters(in: .whitespacesAndNewlines))
+        let (text, saved, forgot) = memoryChanges(s)
         guard !text.isEmpty || !done.isEmpty else { return }
         for f in forgot { SharedMemory.shared.forget(f) }
         for f in saved { SharedMemory.shared.add(f, by: s.who) }
@@ -463,8 +495,8 @@ final class AppModel {
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let files = waited ?? s.attachments
         guard !text.isEmpty || !files.isEmpty else { return }
-        if s.isWorking, steer(text, files, in: s, keep: waited != nil) { return }
-        if s.isWorking {
+        if s.linkedAsk == nil, s.isWorking, steer(text, files, in: s, keep: waited != nil) { return }
+        if s.isWorking || !s.turns.isEmpty {
             // It waits with its own files, so they go with it and not with whatever you type next.
             s.queued.append(QueuedMessage(text: text, files: files.isEmpty ? nil : files.map(\.path)))
             if waited == nil { s.attachments = [] }
@@ -475,12 +507,15 @@ final class AppModel {
         let (mine, replyTarget) = compose(text, files, in: s)
         s.replying = nil
         s.messages.append(mine)
+        if s.linkedAsk != nil { s.messages[s.messages.count - 1].linked = true }
         if waited == nil { s.attachments = [] }
         s.updated = Date()
+        guestsGo(s.waiting, in: s)
         s.owed = []; s.waiting = []; s.covered = []; s.covering = nil
         moveToTop(s)
         s.state = .working(since: Date(), activity: "Working it out")
-        s.meter = Meter(ready: s.engine?.sessionId != nil)
+        let turn = Meter(ready: s.engine?.sessionId != nil)
+        s.meter = turn; s.told = nil
         s.live = ""; s.pendingText = ""; s.pendingTokens = 0
         s.liveSteps = []
         s.liveThinking = ""
@@ -496,18 +531,22 @@ final class AppModel {
             s.liveSteps = [step]
         }
         // A collaboration: whoever is up answers, one at a time, each with what it hasn't seen.
-        askOnceIfNamed(text, in: s)
-        takeRoles(from: text, in: s)
+        if s.linkedAsk == nil {
+            askOnceIfNamed(text, in: s)
+            takeRoles(from: text, in: s)
+        }
         if !s.members.isEmpty {
             let guests = s.members.filter(\.once).map(\.id)
             let named = order(for: text, in: s)
             s.turns = !guests.isEmpty ? guests : replyTarget == nil || !Self.openingTags(text).isEmpty || text.lowercased().contains("@everyone") ? named : [replyTarget!]
+            if s.linkedAsk != nil { s.turns = Array(s.turns.prefix(1)) }
             s.hops = 0
             s.carryOver = false
             nextTurn(s, files: files)
             save(s)
             return
         }
+        let owing = (s.leadSeen, s.carryOver)
         var outgoing = mine.forModel
         if s.carryOver {
             let recap = Self.transcript(s)
@@ -522,11 +561,18 @@ final class AppModel {
         if let rest = rest(for: s.model, in: s) { outgoing = rest + "\n\n" + outgoing }
         // Your files are saved first, so an agent's edits can always be undone.
         checkpointThen(s, who: "Before \(s.who)", what: text) { [weak self] in
-            guard let self, s.isWorking else { return }
+            guard let self, s.isWorking, s.meter === turn else { return }
+            if s.stopping {
+                (s.leadSeen, s.carryOver) = owing
+                self.finish(s, error: nil, stopped: true)
+                return
+            }
             do {
                 try self.engine(for: s).send(outgoing, attachments: files)
-                s.meter?.handed = Date()
+                turn.handed = Date()
+                s.told = s.messages.count
             } catch {
+                (s.leadSeen, s.carryOver) = owing
                 self.finish(s, error: error.localizedDescription)
             }
         }
@@ -542,7 +588,7 @@ final class AppModel {
         if !s.isWorking { send(q.text, in: s, files: q.urls); return }
         s.queued.insert(q, at: 0)
         s.stopping = true
-        s.engine?.stop()
+        if s.meter == nil || s.meter?.handed != nil { s.engine?.stop() }
     }
 
     func removeQueued(_ i: Int, in s: Session) {
@@ -578,14 +624,23 @@ final class AppModel {
         guard s.isWorking else { return }
         s.stopping = true
         s.queued.removeAll()
-        s.turns.removeAll(); s.owed = []; s.waiting = []
-        s.engine?.stop()
+        guestsGo(s.turns + s.waiting, in: s)
+        s.turns.removeAll(); s.owed = []; s.waiting = []; s.waitingFiles = []
+        if s.meter == nil || s.meter?.handed != nil { s.engine?.stop() }
     }
 
     func engine(for s: Session) -> any ModelEngine {
-        if let e = s.engine { return e }
+        if let e = s.engine {
+            if let provider = e as? ProviderEngine, provider.readOnly != s.restricted {
+                e.shutdown()
+            } else {
+                e.access = s.turnAccess
+                return e
+            }
+        }
         let e = makeEngine(model: s.model, effort: s.effort, sessionId: s.claudeSessionId, in: s)
-        e.access = s.access
+        e.access = s.turnAccess
+        e.readOnly = s.restricted
         if let at = s.resumeAt { e.rewind(to: at) }
         s.engine = e
         return e
@@ -593,26 +648,73 @@ final class AppModel {
 
     /// An engine for this chat. Only the one speaking reports to the chat; one warming up for a guest
     /// only notes its thread, so a guest starting early can't touch the chat you see.
-    func makeEngine(model: String, effort: String, sessionId: String?, in s: Session) -> any ModelEngine {
-        var me: (any ModelEngine)?
+    func makeEngine(model: String, effort: String, sessionId: String?, in s: Session) -> any ProviderEngine {
+        weak var me: (any ModelEngine)?
         let report: ([EngineEvent]) -> Void = { [weak self, weak s] events in
             guard let self, let s else { return }
-            if let me, s.engine !== me, s.engines.values.contains(where: { $0 === me }) == false {
-                for case let .started(id, _) in events { me.sessionId = id }
-                return
-            }
-            self.handle(events, in: s)
+            if let me, !s.deleted { self.hear(events, from: me, in: s) }
         }
-        let e: any ModelEngine = switch Provider.of(model) {
+        let e: any ProviderEngine = switch Provider.of(model) {
         case .openai: CodexEngine(sessionId: sessionId, model: model, effort: effort, folder: s.folder, onEvents: report)
         case .grok: GrokEngine(sessionId: sessionId, model: model, effort: effort, folder: s.folder, onEvents: report)
         case .claude: ClaudeEngine(sessionId: sessionId, model: model, effort: effort, folder: s.folder, onEvents: report)
         }
         me = e
         e.recap = { [weak s] in s.map { Self.transcript($0, lost: true) } ?? "" }
-        e.chatId = s.id
+        e.chatId = UUID()
         (e as? ClaudeEngine)?.tools = s.tools
         return e
+    }
+
+    /// Events from one model's tool. Only the one speaking reports to the chat: what another says, or which
+    /// thread it's on, is never put on whoever is speaking.
+    func hear(_ events: [EngineEvent], from me: any ModelEngine, in s: Session) {
+        if s.engine !== me {
+            let mine = s.engines.first { $0.value === me }?.key
+            for case let .started(id, _) in events {
+                me.sessionId = id
+                if let i = s.members.firstIndex(where: { $0.id == mine }) { s.members[i].nativeId = id; save(s) }
+            }
+            let p = s.members.first { $0.id == mine }?.provider ?? Provider.of(me.model)
+            for e in events { _ = noteTool(e, for: p) }
+            // It picked work up by itself while another is speaking: kept, and shown once the chat is free.
+            if mine != nil, s.isWorking || !s.turns.isEmpty {
+                let previous = s.aside.last { $0.from === me }
+                let unfinished = previous.map { batch in
+                    !batch.events.contains { event in
+                        switch event { case .turnDone, .exited: true; default: false }
+                    }
+                } ?? false
+                if unfinished || events.contains(where: Self.startsWork) { s.aside.append((me, events)) }
+                return
+            }
+            // It picked its work up again by itself while nobody else was speaking: the chat is its own for that.
+            guard !s.isWorking, s.turns.isEmpty, events.contains(where: Self.startsWork), let m = s.members.first(where: { $0.id == mine }) else { return }
+            load(m, in: s)
+        }
+        handle(events, in: s)
+    }
+
+    /// A company's limits and commands, whoever is speaking.
+    func noteTool(_ event: EngineEvent, for p: Provider) -> Bool {
+        switch event {
+        case let .usage(u):
+            // A reply may mention only one of the two windows; the other one still holds.
+            let had = usage(for: p); var u = u; u.at = Date()
+            if u.weekly == nil { u.weekly = had?.weekly; u.weeklyResets = had?.weeklyResets }
+            if u.fiveHour == nil { u.fiveHour = had?.fiveHour; u.fiveHourResets = had?.fiveHourResets }
+            took(.known(u), for: p)
+        case let .commands(list) where p == .openai: gptCommands = list
+        case let .commands(list) where p == .grok: grokCommands = list
+        case let .commands(list):
+            // Names arrive first; descriptions with the fuller list. Keep the richest version of each.
+            var byName = Dictionary(commands.map { ($0.name, $0) }, uniquingKeysWith: { a, _ in a })
+            for c in list where byName[c.name]?.detail.isEmpty ?? true { byName[c.name] = c }
+            commands = byName.values.sorted { $0.name < $1.name }
+            if let data = try? JSONEncoder().encode(commands.map { [$0.name, $0.detail] }) { UserDefaults.standard.set(data, forKey: "claudeCommands") }
+        default: return false
+        }
+        return true
     }
 
     /// Words that come after a model's tool work start a new paragraph, the way each app shows them.
@@ -665,7 +767,9 @@ final class AppModel {
             return
         }
         flushLive(s)
+        let speaker = s.speaker
         for event in events {
+            guard s.speaker == speaker else { break }   // the turn ended and the next model is up: the rest isn't its
             // The model started a turn on its own: another session replied, a background task finished.
             // Show it like any reply instead of dropping it until you ask.
             if !s.isWorking, Self.startsWork(event) {
@@ -684,6 +788,7 @@ final class AppModel {
                 s.resumeAt = nil
                 s.claudeSessionId = id
                 s.engine?.sessionId = id
+                if !s.isWorking { save(s) }
                 s.liveModelName = ModelChoice.displayName(model, fallback: s.model)
                 ModelChoice.learn(s.model, is: model)
             case let .activity(label):
@@ -699,14 +804,10 @@ final class AppModel {
                 }
             case let .tokens(n):
                 s.liveTokens += n
-            case let .usage(u):
-                // A reply may mention only one of the two windows; the other one still holds.
-                let had = usage(for: s.provider); var u = u; u.at = Date()
-                if u.weekly == nil { u.weekly = had?.weekly; u.weeklyResets = had?.weeklyResets }
-                if u.fiveHour == nil { u.fiveHour = had?.fiveHour; u.fiveHourResets = had?.fiveHourResets }
-                took(.known(u), for: s.provider)
+            case .usage, .commands: _ = noteTool(event, for: s.provider)
             case let .approval(a):
-                if s.allowedThisSession.contains(s.allowKey(a.tool)) { s.engine?.answer(a, allow: true) }
+                if s.restricted { s.engine?.answer(a, allow: false) }
+                else if s.turnAccess != .plan && s.allowedThisSession.contains(s.allowKey(a.tool)) { s.engine?.answer(a, allow: true) }
                 else {
                     s.approvals.append(a)
                     waiting(s, "\(s.who) needs your OK", "It wants to \(a.plain)")
@@ -742,17 +843,8 @@ final class AppModel {
             case .lostThread:
                 // Said plainly, not hidden: the new thread has the chat so far, but not the tool work behind it.
                 s.claudeSessionId = nil
+                if let i = s.members.firstIndex(where: { $0.id == s.speaker }) { s.members[i].seen = 0 }
                 s.messages.append(ChatMessage(author: .notice, text: "\(s.who) couldn’t pick up its earlier thread · it started a new one with the chat so far", warn: true))
-            case let .commands(list) where s.provider == .openai:
-                gptCommands = list
-            case let .commands(list) where s.provider == .grok:
-                grokCommands = list
-            case let .commands(list):
-                // Names arrive first; descriptions with the fuller list. Keep the richest version of each.
-                var byName = Dictionary(commands.map { ($0.name, $0) }, uniquingKeysWith: { a, _ in a })
-                for c in list where byName[c.name]?.detail.isEmpty ?? true { byName[c.name] = c }
-                commands = byName.values.sorted { $0.name < $1.name }
-                if let data = try? JSONEncoder().encode(commands.map { [$0.name, $0.detail] }) { UserDefaults.standard.set(data, forKey: "claudeCommands") }
             case let .question(q):
                 s.questions.append(q)
                 reportForQuestion(q, in: s)
@@ -760,6 +852,7 @@ final class AppModel {
                 if case let .working(since, _) = s.state { s.state = .working(since: since, activity: "Waiting for your answer") }
                 if selectedId != s.id { s.unread = true }
             case let .plan(p):
+                if s.restricted { s.engine?.answer(p, approve: false, then: nil, note: nil); continue }
                 s.plans.append(p)
                 waiting(s, "\(s.who) has a plan for you to check", "")
                 if case let .working(since, _) = s.state { s.state = .working(since: since, activity: "Plan ready") }
@@ -822,6 +915,7 @@ final class AppModel {
     func finish(_ s: Session, error: String?, stopped: Bool = false) {
         flushLive(s)
         guard s.isWorking else { return }
+        let byItself = s.selfStarted
         if s.selfStarted {
             s.selfStarted = false
             if selectedId != s.id || !NSApp.isActive { notify(title: s.title, body: String(s.live.prefix(120))) }
@@ -831,7 +925,7 @@ final class AppModel {
             notify(title: s.title, body: error == nil ? "Done. Open Meldryn to see it." : "Didn’t finish: \(error!)")
         }
         // <memory> tags become saved facts and a card under the reply.
-        let (text, saved, forgot) = SharedMemory.take(s.live.trimmingCharacters(in: .whitespacesAndNewlines))
+        let (text, saved, forgot) = memoryChanges(s)
         // Where each step happened, in the saved text: the same trimming and memory tags taken out.
         for i in s.liveSteps.indices {
             guard let at = s.liveSteps[i].at else { continue }
@@ -857,12 +951,14 @@ final class AppModel {
                                           speaker: s.members.isEmpty ? nil : s.model,
                                           role: s.current.map { $0.once ? "Asked once" : $0.role.name }))
             if !saved.isEmpty { s.messages[s.messages.count - 1].memories = saved }
+            if s.linkedAsk != nil { s.messages[s.messages.count - 1].linked = true }
+            if error != nil || stopped { s.messages[s.messages.count - 1].retryAccess = s.turnAccess }
             s.messages[s.messages.count - 1].tokens = s.turnTokens
             s.messages[s.messages.count - 1].handoff = s.pendingHandoff
             s.messages[s.messages.count - 1].mark = s.pendingMark
             noteLimit(s.messages[s.messages.count - 1].id, in: s)
             if let m = s.meter { Readings.add(m.reading(s, s.messages.last, outcome: stopped ? "stopped" : error.map { "\(Trouble.of($0))" } ?? "done")) }
-            if error != nil { coverIfAllowed(s.messages[s.messages.count - 1].id, in: s) }
+            if error != nil, s.linkedAsk == nil { coverIfAllowed(s.messages[s.messages.count - 1].id, in: s, byItself: byItself) }
         }
         for i in s.messages.indices where s.messages[i].heard == false { s.messages[i].heard = nil }
         s.turnTokens = nil
@@ -874,12 +970,14 @@ final class AppModel {
         s.thoughtSeconds = 0
         s.state = .idle
         s.stopping = false
+        s.botApprovals.values.forEach { $0(false) }
+        s.botApprovals.removeAll()
         s.approvals = []
         s.questions = []
         s.plans = []
         s.updated = Date()
         Store.shared.remove(draftFile(s))
-        if !s.titled, !closing, error == nil, !text.isEmpty, let ask = s.messages.last(where: { $0.author == .you })?.text {
+        if s.linkedAsk == nil, !s.titled, !closing, error == nil, !text.isEmpty, let ask = s.messages.last(where: { $0.author == .you })?.text {
             s.titled = true
             Titler.make(question: ask, answer: text, folder: scratch) { [weak self, weak s] title, use in
                 guard let self, let s else { return }
@@ -890,14 +988,34 @@ final class AppModel {
         }
         if selectedId != s.id || !NSApp.isActive { s.unread = selectedId != s.id }
         checkInEnded(s, error: error, stopped: stopped)
-        if !s.members.isEmpty { turnEnded(s, stopped: stopped, failed: error != nil) }
+        let linked = s.linkedAsk
+        if !s.members.isEmpty { turnEnded(s, stopped: stopped, failed: error != nil, background: byItself) }
+        if let linked {
+            s.linkedAsk = nil
+            s.linkedAccess = nil
+            if let error { linked.finish(.failure(LinkProblem(error + (text.isEmpty ? "" : "\nIt had said: " + text)))) }
+            else if text.isEmpty { linked.finish(.failure(LinkProblem(stopped ? "The user stopped it." : "It finished without saying anything."))) }
+            else { linked.finish(.success(text + (stopped ? "\n\n(The user stopped it there.)" : ""))) }
+        }
         if closing { save(s); return }
-        if !s.isWorking { summarize(s) }
+        if linked == nil, !s.isWorking { summarize(s) }
         save(s)
-        if s.isWorking { return }   // the next member has started
+        if s.isWorking || !s.turns.isEmpty { return }
         if let next = s.queued.first, next.held != true {
             s.queued.removeFirst()
             send(next.text, in: s, files: next.urls)
+            return
+        }
+        // The chat is free: what a parked model said meanwhile.
+        if error == nil { playAside(s) }
+        else { DispatchQueue.main.async { [weak self, weak s] in if let s { self?.playAside(s) } } }
+    }
+
+    func playAside(_ s: Session) {
+        guard !s.deleted else { return }
+        while let i = s.aside.firstIndex(where: { s.isWorking ? s.selfStarted && s.engine === $0.from : s.turns.isEmpty }) {
+            let batch = s.aside.remove(at: i)
+            hear(batch.events, from: batch.from, in: s)
         }
     }
 
@@ -972,7 +1090,7 @@ extension AppModel {
 extension AppModel {
     /// Starts the tool for whoever answers next, so sending doesn't wait for it to load.
     func prewarm(_ s: Session) {
-        guard !s.isWorking else { return }
+        guard !s.deleted, !s.isWorking, s.turns.isEmpty else { return }
         if s.isCollab {
             // The Lead answers next unless a message is aimed elsewhere.
             let next = s.target ?? s.members.first { $0.role == .lead }?.id

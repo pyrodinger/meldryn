@@ -104,7 +104,7 @@ extension AppModel {
     /// Saves a checkpoint (when the files changed since the last one), then runs `go`. Only in git
     /// folders, and only when the agent may edit.
     func checkpointThen(_ s: Session, who: String, what: String, _ go: @escaping () -> Void) {
-        guard s.access != .plan, s.gitRoot != "" else { go(); return }
+        guard s.turnAccess != .plan, s.gitRoot != "" else { go(); return }
         let folder = s.folder, known = s.gitRoot, lastTree = s.checkpoints.last?.tree
         DispatchQueue.global(qos: .userInitiated).async {
             let root = known ?? Git.root(of: folder) ?? ""

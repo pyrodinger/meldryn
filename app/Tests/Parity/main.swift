@@ -9,11 +9,11 @@ import SwiftUI
 /// A model that only listens, for checking who a message goes to.
 final class Ear: ModelEngine {
     var sessionId: String?, model = "", effort = "", access = Access.plan, folder = URL(fileURLWithPath: "/tmp"), recap: (() -> String)?, chatId: UUID?
-    var got: [String] = []
-    func send(_ text: String, attachments: [URL]) throws { got.append(text) }
+    var got: [String] = [], answers: [Bool] = [], accesses: [Access] = []
+    func send(_ text: String, attachments: [URL]) throws { got.append(text); accesses.append(access) }
     func stop() {}
     func shutdown() {}
-    func answer(_ a: Approval, allow: Bool, note: String?) {}
+    func answer(_ a: Approval, allow: Bool, note: String?) { answers.append(allow) }
     func answer(_ q: Question, answers: [String: String]) {}
     func answer(_ plan: PlanRequest, approve: Bool, then mode: Access?, note: String?) {}
     func prewarm() {}
@@ -51,8 +51,14 @@ func block(_ name: String, _ why: String) {
 }
 
 MainActor.assumeIsolated {
+    if !spend {
+        Titler.standIn = { _ in "" }
+        ClaudeEngine.executable = nil
+        CodexEngine.executable = nil
+        GrokEngine.executable = nil
+    }
+
     let app = AppModel.shared
-    if !spend { Titler.standIn = { _ in "" } }
 
     /// Waits for the session to go quiet, allowing every approval and picking the first answer to questions.
     func settle(_ s: Session, _ secs: Double = 240) {
@@ -562,7 +568,8 @@ MainActor.assumeIsolated {
         check("limits: a window that has reset since is unknown, never used up", old.holding().fiveHour == nil && old.holding().weekly == 0.2 && old.stale() && PlanLimit.full(old) == nil && UsagePanel.tightest(Usage()) == nil, "stale")
         app.claudeUsage = before; app.limitReads = [:]
 
-        // The real tools. Where they can't be reached that's a blocked check, not a failed one.
+    }
+    if kit("accounts") {
         var got: [String: LimitRead] = [:]
         Limits.claude { got["claude"] = $0 }; Limits.gpt { got["gpt"] = $0 }; Limits.grok { got["grok"] = $0 }
         let end = Date().addingTimeInterval(40)
@@ -987,7 +994,7 @@ MainActor.assumeIsolated {
         let rd = Titler.read(Data(j.utf8))
         check("talk: and what they use is counted", rd?.text == "Budget plan" && rd?.use.read == 52 && rd?.use.made == 5 && rd?.use.written == 4 && Titler.read(Data("{}".utf8)) == nil, "")
         check("talk: token counts saved by older versions still open", (try? JSONDecoder().decode(TokenUse.self, from: Data(#"{"read":5,"cached":2,"written":1}"#.utf8)))?.total == 6, "")
-        if let exe = ClaudeEngine.executable {
+        if spend, let exe = ClaudeEngine.executable {
             // "/context" is answered by Claude Code itself: it proves the flags are right without a message.
             func size(_ plain: Bool) -> String? {
                 let p = Process(), out = Pipe(); p.executableURL = exe; p.arguments = Titler.arguments("/context", plain: plain); p.currentDirectoryURL = work
@@ -997,7 +1004,7 @@ MainActor.assumeIsolated {
             }
             let a = size(true), b = size(false)
             check("talk: Claude Code takes them", a != nil && b != nil, "each call starts at: before \(a ?? "-") now \(b ?? "-")")
-        } else { block("talk: Claude Code takes them", "Claude Code not installed here") }
+        } else if spend { block("talk: Claude Code takes them", "Claude Code not installed here") }
         let roles = session(C)
         app.invite(G, to: roles, once: false)
         let asks0 = app.prompt(for: roles.members[1], in: roles)
@@ -1012,6 +1019,9 @@ MainActor.assumeIsolated {
         check("talk: permission requests read in plain words", asks.allSatisfy { Approval.plain($0.0) == $0.1 }, asks.map { Approval.plain($0.0) }.joined(separator: ", "))
         app.lastNotification = nil
         app.handle([.approval(Approval(id: "1", tool: "Bash", summary: "git push", input: Data()))], in: t)
+        check("talk: a read-only reviewer cannot request a write", t.restricted && t.approvals.isEmpty && app.lastNotification == nil, "")
+        app.load(now.first { $0.id == astra }!, in: t)
+        app.handle([.approval(Approval(id: "2", tool: "Bash", summary: "git push", input: Data()))], in: t)
         check("talk: and notify, even with the chat open", app.lastNotification?.title.contains("needs your OK") == true && app.lastNotification?.body.contains("publish your code") == true, app.lastNotification?.title ?? "none")
         app.delete(t)
 
@@ -1158,7 +1168,8 @@ MainActor.assumeIsolated {
             app.delete(s)
         }
         do {   // The one it was handed to can't answer: nothing done so far is lost, another picks it up, the Lead still gets it back.
-            let (s, e) = team([("grok-4.7", .builder), ("gpt-6.3-astra", .reviewer)])
+            UserDefaults.standard.set(false, forKey: "teamCovers"); defer { UserDefaults.standard.removeObject(forKey: "teamCovers") }   // you choose
+            let (s, e) = team([("grok-4.7", .builder), ("gpt-6.3-astra", .builder)])
             app.send("Build it", in: s); wait(3) { e[0].got.count == 1 }
             says("The plan: three parts. @Grok build part two, keep the API. @Astra check it after.", s); wait(3) { e[1].got.count == 1 }
             says("", s, error: "Payment required: Grok Build usage balance exhausted"); idle(0.2)
@@ -1174,7 +1185,7 @@ MainActor.assumeIsolated {
         }
         do {   // Taking over by itself only when allowed.
             for on in [false, true] {
-                UserDefaults.standard.set(on, forKey: "coverByItself")
+                UserDefaults.standard.set(on, forKey: "coverByItself"); UserDefaults.standard.set(false, forKey: "teamCovers")
                 let (s, e) = team([("grok-4.7", .builder), ("gpt-6.3-astra", .builder)])
                 app.send("Go", in: s); wait(3) { e[0].got.count == 1 }
                 says("@Grok build it", s); wait(3) { e[1].got.count == 1 }
@@ -1183,7 +1194,67 @@ MainActor.assumeIsolated {
                 check("sound: another model takes over by itself only if you allow it (\(on ? "on" : "off"))", next == (on ? 1 : 0), "\(next)")
                 app.stop(s); app.finish(s, error: nil, stopped: true); app.delete(s)
             }
-            UserDefaults.standard.removeObject(forKey: "coverByItself")
+            UserDefaults.standard.removeObject(forKey: "coverByItself"); UserDefaults.standard.removeObject(forKey: "teamCovers")
+        }
+
+        // Outside git, a reply that ran commands brings in both Reviewers: one at a time, never both at once.
+        do {
+            let (s, e) = team([("fable", .reviewer), ("grok-4.7", .reviewer)]); s.gitRoot = ""
+            app.send("Make the pictures", in: s); wait(3) { e[0].got.count == 1 }
+            var made = Step(id: "c", kind: .command, tool: "Bash", title: "Ran a command"); made.detail = "./render a.json > out.png"; made.done = true
+            s.liveSteps = [made]
+            says("Made them.", s); wait(3) { e[1].got.count == 1 }; idle(0.4)
+            check("sound: reviewers go one after another, not over each other", e[1].got.count == 1 && e[2].got.isEmpty && s.current?.model == "fable", "\(e.map(\.got.count)) \(s.current?.model ?? "")")
+            let grok = s.members[2].id
+            app.hear([.started(sessionId: "claude-thread", model: "claude-fable-5-2")], from: e[1], in: s)
+            says("They look right.", s); wait(3) { e[2].got.count == 1 }
+            app.hear([.started(sessionId: "claude-thread", model: "claude-fable-5-2"), .text("late words")], from: e[1], in: s); idle(0.1)
+            check("sound: one model's thread and words never land on another", s.speaker == grok && s.claudeSessionId == nil && e[2].sessionId == nil && !s.live.contains("late words") && s.members[1].nativeId == "claude-thread",
+                  "\(s.claudeSessionId ?? "nil") \(s.live)")
+            says("Agreed.", s); idle(0.3)
+            check("sound: each reply carries its own writer's name", s.messages.filter { $0.author == .claude }.map(\.speaker) == ["sonnet", "fable", "grok-4.7"], "\(s.messages.compactMap(\.speaker))")
+            app.finish(s, error: nil, stopped: true); app.delete(s)
+        }
+        do {   // A chat saved with one model's thread on another is put right when it's opened.
+            let (s, _) = team([("fable", .reviewer), ("grok-4.7", .reviewer)])
+            let v4 = "943dac86-6034-4ca0-9d1c-b40ee8c09183"
+            s.members[1].nativeId = v4; s.members[2].nativeId = v4; s.members[2].seen = 1
+            let back = Session(record: s.record)
+            check("sound: a mixed-up thread goes back to its owner", back.members[1].nativeId == v4 && back.members[2].nativeId == nil && back.members[2].seen == 0, "\(back.members.map { $0.nativeId ?? "nil" })")
+            app.delete(s)
+        }
+        do {   // Nobody has to click: a teammate with the same job, then the Lead, and it ends.
+            let (s, e) = team([("fable", .reviewer), ("grok-4.7", .reviewer)])
+            app.send("Go", in: s); wait(3) { e[0].got.count == 1 }
+            says("@Grok check this", s); wait(3) { e[2].got.count == 1 }
+            says("", s, error: "Something odd happened"); wait(3) { e[1].got.count == 1 }
+            let said = s.messages.last { $0.author == .notice }?.text ?? ""
+            check("sound: a teammate with the same role takes over by itself", e[1].got.count == 1 && e[1].got[0].contains("Take over exactly") && said.contains("takes over from Grok") && s.messages.allSatisfy { $0.error == nil }, said)
+            says("", s, error: "Something odd happened"); idle(0.6)
+            check("sound: when no one is left it stops and shows you", !s.isWorking && s.messages.last?.error != nil && e[0].got.count == 1, "\(e.map(\.got.count))")
+            app.delete(s)
+            let (t, te) = team([("gpt-6.2-sol", .builder), ("grok-4.7", .reviewer)])
+            app.send("Go", in: t); wait(3) { te[0].got.count == 1 }
+            says("@Sol build it", t); wait(3) { te[1].got.count == 1 }
+            says("", t, error: "503 service unavailable"); wait(3) { te[0].got.count == 2 }
+            check("sound: the Lead takes it on, and a Reviewer isn't given write access", te[0].got.count == 2 && te[2].got.isEmpty && t.members[2].access == .plan, "\(te.map(\.got.count))")
+            app.finish(t, error: nil, stopped: true); app.delete(t)
+        }
+        do {   // The same for a plan's step running beside the chat.
+            let (s, e) = team([("fable", .reviewer), ("grok-4.7", .reviewer)])
+            let grok = s.members[2]
+            var p = TeamPlan(goal: "Ship", steps: [.init(text: "Check it", owner: grok.id)]); p.phase = .running; p.steps[0].state = .working
+            s.plan = p
+            let run = SideRun(step: p.steps[0].id, member: grok.id, model: grok.model); s.sideRuns = [run]
+            app.sideEvents([.turnDone(error: "Something odd happened")], run: run, in: s); wait(3) { e[1].got.count == 1 }
+            check("sound: a plan's step changes hands and the plan goes on", s.plan?.phase == .running && s.plan?.steps[0].owner == s.members[1].id && e[1].got.count == 1, "\(String(describing: s.plan?.phase))")
+            app.finish(s, error: nil, stopped: true); app.delete(s)
+        }
+        do {   // The finished pictures are in the team's report, not only in a folded reply.
+            let a = work.appendingPathComponent("final one.png").path, b = work.appendingPathComponent("old.png").path
+            for f in [a, b] { try? Data([0]).write(to: URL(fileURLWithPath: f)) }
+            let found = ReportCard.pictures([ChatMessage(author: .claude, text: "![Old](\(b))"), ChatMessage(author: .claude, text: "Here:\n\n![Final](\(a))\n\n![Gone](/nowhere/x.png)"), ChatMessage(author: .claude, text: "Looks right.")])
+            check("sound: the report shows the latest pictures that exist", found.map(\.path) == [a] && found.first?.alt == "Final", "\(found)")
         }
 
         // Each kind of failure by its real words.
@@ -1337,6 +1408,188 @@ MainActor.assumeIsolated {
         }
     }
     if kit("sound", paid: false) { sound() }
+
+    // Turns, plans and takeovers when things go wrong at awkward moments.
+    @MainActor func turns() {
+        func wait(_ secs: Double, until done: () -> Bool) { let end = Date().addingTimeInterval(secs); while !done() && Date() < end { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) } }
+        func idle(_ secs: Double) { wait(secs) { false } }
+        func team(_ others: [(String, Member.Role)]) -> (Session, [Ear]) {
+            let s = session("sonnet"), lead = Ear(); s.engine = lead; s.gitRoot = ""; s.access = .auto
+            var ears = [lead]
+            for (m, r) in others { let id = app.invite(m, to: s, once: false).id; app.setRole(r, of: id, in: s); let e = Ear(); s.engines[id] = e; ears.append(e) }
+            return (s, ears)
+        }
+        func says(_ t: String, _ s: Session, error: String? = nil) { s.live = t; app.finish(s, error: error); idle(0.05) }
+        func done(_ s: Session) { app.finish(s, error: nil, stopped: true); app.delete(s) }
+        let odd = "Something odd happened"
+        do { // access you lower holds from the very next turn
+            let (s, e) = team([("gpt-6.2-sol", .builder)])
+            app.send("Hi", in: s); wait(2) { e[0].got.count == 1 }; says("Hello", s)
+            app.setAccess(s, .plan)
+            app.send("Now look again", in: s); wait(2) { e[0].got.count == 2 }
+            check("turns: lowering the last speaker's access holds for its next turn", e[0].access == .plan && s.access == .plan, "engine \(e[0].access) chat \(s.access)")
+            done(s)
+        }
+        do { // a plan you paused must not restart because an unrelated question failed
+            let (s, e) = team([("gpt-6.2-sol", .builder), ("grok-4.7", .builder)])
+            var p = TeamPlan(goal: "Ship", steps: [.init(text: "Deploy it", owner: s.members[2].id)]); p.phase = .paused; s.plan = p
+            app.send("@Grok what does this flag do?", in: s); wait(3) { e[2].got.count == 1 }
+            says("", s, error: odd); wait(1) { e[1].got.count == 1 }
+            check("turns: paused plan stays paused", s.plan?.phase == .paused, "phase \(s.plan!.phase) Sol got step: \(e[1].got.last?.contains("Your step: Deploy it") ?? false)")
+            done(s)
+        }
+        do { // side run's partial work
+            let (s, _) = team([("fable", .reviewer), ("grok-4.7", .reviewer)])
+            let grok = s.members[2]
+            var p = TeamPlan(goal: "Ship", steps: [.init(text: "Check it", owner: grok.id)]); p.phase = .running; p.steps[0].state = .working; s.plan = p
+            let run = SideRun(step: p.steps[0].id, member: grok.id, model: grok.model); s.sideRuns = [run]
+            app.sideEvents([.text("Found the bug in parser.swift line 9."), .turnDone(error: odd)], run: run, in: s); wait(1) { s.isWorking }
+            check("turns: what a side step had done is kept", s.messages.contains { $0.text.contains("parser.swift") }, "\(s.messages.map(\.text))")
+            done(s)
+        }
+        do { // a guest fails
+            let (s, e) = team([("gpt-6.2-sol", .reviewer)])
+            app.send("Hi", in: s); wait(2) { e[0].got.count == 1 }; says("Hello", s)
+            let g = app.invite("grok-4.7", to: s, once: true); let ge = Ear(); s.engines[g.id] = ge
+            app.send("What do you think?", in: s); wait(2) { ge.got.count == 1 }
+            says("", s, error: odd); wait(1) { e[0].got.count + e[1].got.count > 1 }
+            check("turns: a guest that fails is covered by the team", e[0].got.count == 2 || e[1].got.count == 1, "guest \(ge.got.count) lead \(e[0].got.count) sol \(e[1].got.count) lastError \(s.messages.last?.error ?? "nil")")
+            done(s)
+        }
+        do { // reviewer gains write
+            UserDefaults.standard.set(true, forKey: "coverByItself")
+            let (s, e) = team([("grok-4.7", .reviewer)])
+            let guest = Ear()
+            s.guestEngines[ModelChoice.everyday(.openai)] = guest
+            app.send("Go", in: s); wait(2) { e[0].got.count == 1 }
+            says("", s, error: odd); wait(1) { guest.got.count == 1 }
+            check("turns: outside cover uses the stand-in", guest.got.count == 1, "\(guest.got.count)")
+            check("turns: Reviewer in chat never gets write access by itself", s.synced[1].access == .plan && s.synced[1].role == .reviewer, "role \(s.synced[1].role) access \(s.synced[1].access)")
+            UserDefaults.standard.removeObject(forKey: "coverByItself"); done(s)
+        }
+        do { // lead in plan mode fails
+            let (s, e) = team([("grok-4.7", .reviewer)]); s.access = .plan
+            app.send("Go", in: s); wait(2) { e[0].got.count == 1 }
+            says("", s, error: odd); wait(1) { e[1].got.count == 1 }
+            check("turns: Reviewer keeps its role", s.synced[1].role == .reviewer, "role \(s.synced[1].role) access \(s.synced[1].access)")
+            done(s)
+        }
+        do { // background turn fails long after
+            let (s, e) = team([("gpt-6.2-sol", .builder)])
+            app.send("Delete the old logs", in: s); wait(2) { e[0].got.count == 1 }; says("Deleted.", s); idle(0.2)
+            app.hear([.thinking("bg")], from: e[0], in: s); app.hear([.turnDone(error: odd)], from: e[0], in: s); wait(1) { e[1].got.count == 1 }
+            check("turns: a background turn's failure doesn't redo your last request", e[1].got.isEmpty, "Sol: \(e[1].got.first?.suffix(230) ?? "nothing")")
+            done(s)
+        }
+        do { // parked engine's background reply and approval while another speaks
+            let (s, e) = team([("gpt-6.2-sol", .builder)])
+            app.send("@Sol go", in: s); wait(2) { e[1].got.count == 1 }
+            app.hear([.text("Build finished: 2 failures.")], from: e[0], in: s)
+            app.hear([.approval(Approval(id: "a", tool: "Bash", summary: "x", input: Data()))], from: e[0], in: s)
+            let shown = s.approvals.count
+            app.hear([.turnDone(error: nil)], from: e[0], in: s)
+            says("Done.", s); idle(0.5)
+            check("turns: a parked model's background reply is shown later", s.messages.contains { $0.text.contains("2 failures") }, "approvals \(shown) \(s.messages.map(\.text))")
+            done(s)
+        }
+        do { // half a background reply, then its own turn
+            let (s, e) = team([("gpt-6.2-sol", .builder)])
+            app.send("@Sol go", in: s); wait(2) { e[1].got.count == 1 }
+            app.hear([.text("Half a")], from: e[0], in: s)
+            says("@Sonnet over to you", s); app.hear([.turnDone(error: nil)], from: e[0], in: s); wait(2) { e[0].got.count == 1 }
+            says("Right.", s); wait(2) { e[1].got.count == 2 }   // Sol gets back what it handed on
+            says("All good.", s); idle(0.5)
+            check("turns: half a background reply never leaves the chat working", !s.isWorking && e[0].got.count == 1, "working \(s.isWorking) \(s.messages.map(\.text))")
+            done(s)
+        }
+        do { // pause then resume
+            let (s, e) = team([("gpt-6.2-sol", .builder)])
+            let p = TeamPlan(goal: "Ship", steps: [.init(text: "Build it", owner: s.members[1].id)]); s.plan = p
+            app.startPlan(s); wait(2) { e[1].got.count == 1 }
+            app.pausePlan(s); app.finish(s, error: nil, stopped: true); idle(0.2)
+            let st = s.plan!.steps[0].state
+            app.startPlan(s); wait(1) { e[1].got.count == 2 }
+            check("turns: a paused plan resumes", e[1].got.count == 2, "after pause step \(st); turns \(e[1].got.count) working \(s.isWorking)")
+            done(s)
+        }
+        do { // two members, parked usage/commands
+            let (s, e) = team([("grok-4.7", .reviewer)])
+            app.grokCommands = []
+            app.send("Go", in: s); wait(2) { e[0].got.count == 1 }
+            app.hear([.commands([SlashCommand(name: "x", detail: "")])], from: e[1], in: s)
+            app.hear([.usage(Usage(fiveHour: 1, weekly: nil, fiveHourResets: Date().addingTimeInterval(999), weeklyResets: nil))], from: e[1], in: s)
+            defer { app.limitReads[.grok] = nil }
+            check("turns: parked model's limits and commands are kept", app.grokCommands.count == 1 && PlanLimit.full(app.usage(for: .grok)) != nil, "commands \(app.grokCommands.count) full \(PlanLimit.full(app.usage(for: .grok)) != nil)")
+            done(s)
+        }
+        do { // side-run owner also asked in chat
+            let (s, e) = team([("gpt-6.2-sol", .reviewer), ("grok-4.7", .reviewer)])
+            let sol = s.members[1]
+            var p = TeamPlan(goal: "Ship", steps: [.init(text: "Check A", owner: sol.id), .init(text: "Sum up", owner: s.members[0].id)]); p.phase = .running; p.steps[0].state = .working; s.plan = p
+            let run = SideRun(step: p.steps[0].id, member: sol.id, model: sol.model); s.sideRuns = [run]
+            app.send("@Grok quick question", in: s); wait(2) { e[2].got.count == 1 }
+            says("", s, error: odd); wait(1) { e[1].got.count == 1 || e[0].got.count == 1 }
+            let took = s.current?.model ?? ""
+            says("Answer to the question", s); idle(0.2)
+            check("turns: a teammate busy on a side step isn't given a second turn", took != sol.model && !(s.plan!.steps[0].state == .done && !run.finished), "took \(took); side still running \(!run.finished) but its step is \(s.plan!.steps[0].state)")
+            done(s)
+        }
+        // Grok with a stand-in tool
+        let tool = work.appendingPathComponent("grok-standin"), real = GrokEngine.executable
+        let script = #"""
+#!/usr/bin/env python3
+import sys,json,os,time,threading
+W=os.path.dirname(os.path.abspath(__file__)); first=True
+def mode(): return open(W+"/mode").read()
+def out(o): o["jsonrpc"]="2.0"; print(json.dumps(o),flush=True)
+for l in sys.stdin:
+    d=json.loads(l); m=d.get("method"); i=d.get("id"); p=d.get("params",{})
+    if m=="session/new":
+        if mode()=="nonew": out({"id":i,"error":{"code":1,"message":"Service unavailable"}}); continue
+        if mode()=="slownew": time.sleep(2)
+        out({"id":i,"result":{"sessionId":"new"}})
+    elif m=="session/prompt":
+        t=" | ".join(b.get("text","") for b in p["prompt"]).replace("\n"," ")
+        open(W+"/grok.log","a").write(p["sessionId"]+": "+t[:60]+" ... "+t[-60:]+"\n")
+        if p["sessionId"]=="old": out({"id":i,"error":{"code":-32603,"message":"Internal error","data":"unknown session id"}}); continue
+        out({"method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"text":"answer"}}}})
+        out({"id":i,"result":{"stopReason":"end_turn"}})
+    elif i is not None: out({"id":i,"result":{}})
+"""#
+        try? script.write(to: tool, atomically: true, encoding: .utf8)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: tool.path)
+        GrokEngine.executable = tool; defer { GrokEngine.executable = real }
+        let log = work.appendingPathComponent("grok.log")
+        func mode(_ m: String) { try? m.write(to: work.appendingPathComponent("mode"), atomically: true, encoding: .utf8); try? "".write(to: log, atomically: true, encoding: .utf8) }
+        func prompts() -> [String] { ((try? String(contentsOf: log, encoding: .utf8)) ?? "").split(separator: "\n").map(String.init) }
+        do {
+            mode("unknown"); let s = session("grok-4.7"); s.gitRoot = ""; s.claudeSessionId = "old"
+            app.send("first", in: s); wait(5) { !s.isWorking }; idle(0.3)
+            check("turns: resend answers once", s.messages.filter { $0.author == .claude }.count == 1 && s.messages.last?.error == nil && prompts().count == 2 && s.claudeSessionId == "new", "\(prompts()) \(s.messages.map(\.text))")
+            app.delete(s)
+        }
+        do {
+            mode("slownew"); let s = session("grok-4.7"); s.gitRoot = ""; s.claudeSessionId = "old"
+            app.send("delete everything", in: s); wait(5) { s.messages.contains { $0.author == .notice } }
+            app.stop(s); wait(5) { !s.isWorking }
+            let stopped = !s.isWorking
+            mode("ok"); app.send("hello", in: s); wait(5) { !s.isWorking }; idle(0.5)
+            check("turns: a stopped message isn't sent later", stopped && prompts().count == 1 , "\(prompts())")
+            app.delete(s)
+        }
+        do {
+            mode("nonew"); let s = session("grok-4.7"); s.gitRoot = ""
+            app.send("first", in: s); wait(5) { !s.isWorking }
+            let e1 = s.messages.last?.error ?? "nil"
+            mode("ok"); app.send("again", in: s); wait(6) { !s.isWorking }
+            check("turns: Grok recovers after it couldn't open a session", !s.isWorking, "first error: \(e1); then working \(s.isWorking) after 6s, prompts \(prompts())")
+            done(s)
+        }
+    }
+
+    if kit("boundaries", paid: false) { boundaries(app, work: work) }
+    if kit("turns", paid: false) { turns(); codexRecovery(work) }
+    if kit("takeover", paid: false) { takeoverChecks(app, work: work) }
 
 
     // Many chats and teams at once, on a stand-in for Claude Code that streams like the real one. Nothing is asked of a model.
@@ -1806,9 +2059,13 @@ MainActor.assumeIsolated {
         app.delete(s)
     }
 
+    if kit("pictures", paid: false) { pictures(work: work, check: check) }
+    if kit("grokbots", paid: false) { grokBots(work: work, check: check) }
+    if kit("link", paid: false) { link(app, work: work, check: check, block: block) }
+
     // GPT gets every skill with its first message, as in Codex's own command. The model named doesn't exist, so
     // nothing is answered or used; Codex still writes down what it was about to send.
-    if kit("skills", paid: false) {
+    if kit("skills") {
         if CodexEngine.executable == nil || CodexEngine.enabledPlugins() == 0 { block("skills: GPT has them all from the first message", "Codex, or plugins for it, not installed here") } else {
             let s = session("gpt-no-such-model"), t = Date()
             app.send("Reply with OK.", in: s)
@@ -1827,7 +2084,7 @@ MainActor.assumeIsolated {
     }
 
     // Claude gets your connections with a new chat's first message. "/context" is answered by Claude Code itself.
-    if kit("skills", paid: false) {
+    if kit("skills") {
         if ClaudeEngine.executable == nil { block("skills: Claude starts with its connections", "Claude Code not installed here") } else {
             UserDefaults.standard.removeObject(forKey: "connectionsUp")
             var seen: [String] = [], times: [Double] = []

@@ -16,6 +16,8 @@ struct TeamPlan: Codable, Equatable {
         var ended: Date? = nil
         var done: String? = nil      // what the owner said it did
         var decided: [String]? = nil
+        var takeoverAccess: Access?
+        var takeoverFrom: UUID?
         var needs: [Int]? = nil      // steps (by index) it waits for; nil = every step before it
     }
     enum Phase: String, Codable { case proposed, running, paused, finished, dropped }
@@ -253,10 +255,12 @@ extension AppModel {
     /// The owner of a step finished its turn: keep its summary, fold its reply, and go on.
     /// Returns true when this turn was a plan step, so the usual hand-offs don't apply.
     func stepEnded(_ s: Session, speaker id: UUID, stopped: Bool, failed: Bool) -> Bool {
-        guard var p = s.plan, p.phase == .running, let k = p.steps.firstIndex(where: { $0.state == .working && $0.owner == id }) else { return false }
+        // A step running beside the chat ends there. Pause comes first, then the stop, so a paused plan counts too.
+        guard var p = s.plan, p.phase == .running || p.phase == .paused,
+              let k = p.steps.firstIndex(where: { st in st.state == .working && st.owner == id && !s.sideRuns.contains { $0.step == st.id } }) else { return false }
         if stopped || failed {
             p.steps[k].state = .todo; p.steps[k].started = nil
-            p.phase = .paused
+            if stopped || !failed || !coverStep(k, in: &p, chat: s, reply: s.messages.last) { p.phase = .paused }
             s.plan = p
             return true
         }
@@ -646,31 +650,51 @@ struct FoldedStep<Full: View>: View {
     let step: TeamPlan.Step?
     @ViewBuilder let full: () -> Full
     @StateObject private var open = Box(false)
+    @StateObject private var found = Box<[MadePicture]?>(nil)
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Button { withAnimation(.easeOut(duration: 0.15)) { open.value.toggle() } } label: {
-                HStack(alignment: .top, spacing: 10) {
-                    Avatar(provider: Provider.of(message.speaker ?? ""), size: 20)
-                    VStack(alignment: .leading, spacing: 2) {
-                        HStack(spacing: 6) {
-                            ModelName(name: message.agent, provider: message.provider, size: 12)
-                            Text(step?.text ?? "Step").font(Fonts.small).foregroundStyle(Palette.text2).lineLimit(1)
+            VStack(alignment: .leading, spacing: 0) {
+                Button { withAnimation(.easeOut(duration: 0.15)) { open.value.toggle() } } label: {
+                    HStack(alignment: .top, spacing: 10) {
+                        Avatar(provider: Provider.of(message.speaker ?? ""), size: 20)
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 6) {
+                                ModelName(name: message.agent, provider: message.provider, size: 12)
+                                Text(step?.text ?? "Step").font(Fonts.small).foregroundStyle(Palette.text2).lineLimit(1)
+                            }
+                            if let d = step?.done { Text(d).font(Fonts.panel).foregroundStyle(Palette.reading).fixedSize(horizontal: false, vertical: true) }
                         }
-                        if let d = step?.done { Text(d).font(Fonts.panel).foregroundStyle(Palette.reading).fixedSize(horizontal: false, vertical: true) }
+                        Spacer(minLength: 8)
+                        if let a = step?.started, let b = step?.ended {
+                            Text(PlanStepRow.took(b.timeIntervalSince(a))).font(Fonts.small).foregroundStyle(Palette.text3)
+                        }
+                        Text(open.value ? "Hide" : "Show").font(Fonts.smallStrong).foregroundStyle(Palette.accent)
                     }
-                    Spacer(minLength: 8)
-                    if let a = step?.started, let b = step?.ended {
-                        Text(PlanStepRow.took(b.timeIntervalSince(a))).font(Fonts.small).foregroundStyle(Palette.text3)
-                    }
-                    Text(open.value ? "Hide" : "Show").font(Fonts.smallStrong).foregroundStyle(Palette.accent)
+                    .padding(.horizontal, 12).padding(.vertical, 10)
+                    .contentShape(Rectangle())
                 }
-                .padding(.horizontal, 12).padding(.vertical, 10)
-                .contentShape(Rectangle())
+                .buttonStyle(.plain)
+                // Folded or not, what it made stays in sight. Open, the reply shows its own.
+                let pictures = (found.value ?? MadePicture.known(message.id)).filter { !open.value || !$0.shown }
+                if !pictures.isEmpty {
+                    ViewThatFits(in: .horizontal) { row(pictures, 6); row(pictures, 3); row(pictures, 1) }
+                        .padding(.leading, 42).padding(.trailing, 12).padding(.bottom, 12)
+                }
             }
-            .buttonStyle(.plain)
             .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Palette.border))
             if open.value { full() }
+        }
+        .task(id: message.id) {
+            let m = message, since = step?.started, folder = AppModel.shared.selected?.folder
+            found.value = await MadePicture.find(m.id) { MadePicture.all(in: [m], since: since, folder: folder) }
+        }
+    }
+
+    private func row(_ all: [MadePicture], _ most: Int) -> some View {
+        HStack(spacing: 8) {
+            ForEach(all.prefix(most), id: \.path) { Thumb(picture: $0) }
+            if all.count > most { Text("and \(all.count - most) more").font(Fonts.small).foregroundStyle(Palette.text3).fixedSize() }
         }
     }
 }
@@ -681,6 +705,9 @@ struct ReportCard: View {
     let session: Session
     let message: ChatMessage
     let report: TeamReport
+    @StateObject private var found = Box<[MadePicture]?>(nil)
+    @StateObject private var every = Box(false)
+    @StateObject private var width = Box<CGFloat>(648)   // inside the card, in a full-width chat
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -689,24 +716,79 @@ struct ReportCard: View {
                     .foregroundStyle(report.final ? Palette.green : Palette.text)
                 Text(report.final ? "Done" : "Update from the team").font(Fonts.bodyStrong).foregroundStyle(Palette.text)
                 Text("\(report.stepsDone) of \(report.stepsTotal) steps · \(report.minutes) min").font(Fonts.small).foregroundStyle(Palette.text3)
-                Spacer()
+                Spacer(minLength: 0)
             }
+            .background(GeometryReader { g in Color.clear
+                .onAppear { width.value = g.size.width }
+                .onChange(of: g.size.width) { _, w in width.value = w } })
             if !report.done.isEmpty { section(report.final ? "What you have now" : "Done", report.done) }
             if !report.decided.isEmpty { section("Decided", report.decided) }
             if !report.asks.isEmpty { needs }
             if report.final {
                 // The whole team's work, so the page is here whoever started it.
-                let end = session.messages.firstIndex { $0.id == message.id } ?? session.messages.endIndex
-                let since = session.messages[..<end].lastIndex { $0.report?.final == true }.map { $0 + 1 } ?? 0
-                let part = session.messages[since..<end].filter { $0.author == .claude }
-                SeeIt(text: part.reversed().map(\.text).first { SeeIt.page($0, []) != nil } ?? "", steps: part.flatMap { $0.steps ?? [] },
-                      latest: session.messages.last { $0.report != nil }?.id == message.id)
+                let part = work.filter { $0.author == .claude }
+                let pictures = found.value ?? MadePicture.known(message.id)
+                VStack(alignment: .leading, spacing: 0) {
+                    if !pictures.isEmpty { grid(pictures) }
+                    SeeIt(text: part.reversed().map(\.text).first { SeeIt.page($0, []) != nil } ?? "", steps: part.flatMap { $0.steps ?? [] },
+                          latest: session.messages.last { $0.report != nil }?.id == message.id, shown: Set(pictures.map(\.path)), above: pictures.isEmpty ? 0 : 14)
+                }
                 totals
+            }
+        }
+        .task(id: message.id) {
+            guard report.final else { return }
+            let work = Array(work), folder = session.folder
+            // The report keeps whole minutes, so one more to be sure of the first step's pictures.
+            let since = message.date.addingTimeInterval(-60 * Double(report.minutes + 1))
+            found.value = await MadePicture.find(message.id) {
+                MadePicture.all(in: work.filter { $0.author == .claude }, since: since, folder: folder, except: work.filter { $0.author == .you }.flatMap { $0.files ?? [] })
             }
         }
         .padding(16)
         .background(Palette.surface, in: RoundedRectangle(cornerRadius: 12))
         .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Palette.border))
+    }
+
+    /// Everything said since the last finished report: this plan's work.
+    private var work: ArraySlice<ChatMessage> {
+        let end = session.messages.firstIndex { $0.id == message.id } ?? session.messages.endIndex
+        let since = session.messages[..<end].lastIndex { $0.report?.final == true }.map { $0 + 1 } ?? 0
+        return session.messages[since..<end]
+    }
+
+    /// The finished pictures. The steps' replies are folded, so without this you'd have to ask for them.
+    static func pictures(_ replies: [ChatMessage], since: Date? = nil, folder: URL? = nil) -> [MadePicture] {
+        MadePicture.all(in: replies, since: since, folder: folder)
+    }
+
+    /// Two across, filling the card; one across when it's narrow; one alone as wide as it goes. With an odd number
+    /// the first leads at full width, so no row is left half empty.
+    private func grid(_ all: [MadePicture]) -> some View {
+        let list = every.value ? all : Array(all.prefix(6))
+        let across = list.count > 1 && width.value >= 520 ? 2 : 1
+        let each = floor((width.value - 16 * CGFloat(across - 1)) / CGFloat(across))
+        let lead = across == 2 && list.count % 2 == 1 && list[0].wide ? 1 : 0
+        return VStack(alignment: .leading, spacing: 16) {
+            if lead == 1 { picture(list[0], width.value) }
+            ForEach(Array(stride(from: lead, to: list.count, by: across)), id: \.self) { i in
+                HStack(alignment: .top, spacing: 16) {
+                    ForEach(list[i..<min(i + across, list.count)], id: \.path) { picture($0, each) }
+                }
+            }
+            if all.count > list.count {
+                Button("and \(all.count - list.count) more") { withAnimation(.easeOut(duration: 0.15)) { every.value = true } }
+                    .buttonStyle(.plain).font(Fonts.smallStrong).foregroundStyle(Palette.text2).hand()
+            }
+        }
+    }
+
+    private func picture(_ p: MadePicture, _ wide: CGFloat) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            ImageBlock(path: p.path, alt: p.alt, maxWidth: min(wide, 680))
+            if !p.alt.isEmpty { Text(p.alt).font(Fonts.small).foregroundStyle(Palette.text2).lineLimit(2) }
+        }
+        .frame(width: wide, alignment: .leading)
     }
 
     private func section(_ title: String, _ lines: [TeamReport.Line]) -> some View {
@@ -756,7 +838,7 @@ struct ReportCard: View {
     }
 
     /// Files the plan's steps changed, and what the team spent.
-    private var totals: some View {
+    @ViewBuilder private var totals: some View {
         let stepIds = Set(session.plan?.steps.map(\.id) ?? [])
         let msgs = session.messages.filter { $0.step.map(stepIds.contains) ?? false }
         let edits = msgs.flatMap { $0.steps ?? [] }.filter { $0.kind == .edit }
@@ -764,7 +846,7 @@ struct ReportCard: View {
         let added = edits.reduce(0) { $0 + ($1.added ?? 0) }, removed = edits.reduce(0) { $0 + ($1.removed ?? 0) }
         let tokens = msgs.reduce(0) { $0 + ($1.tokens?.total ?? 0) }
         let models = Set(msgs.compactMap(\.speaker)).count
-        return VStack(alignment: .leading, spacing: 10) {
+        if !files.isEmpty || tokens > 0 { VStack(alignment: .leading, spacing: 10) {
             if !files.isEmpty {
                 HStack(spacing: 8) {
                     Image(systemName: "doc").font(.system(size: 12)).foregroundStyle(Palette.text2)
@@ -782,6 +864,6 @@ struct ReportCard: View {
             if tokens > 0 {
                 Text("\(DetailsPanel.k(tokens)) tokens across \(models) \(models == 1 ? "model" : "models")").font(Fonts.small).foregroundStyle(Palette.text3)
             }
-        }
+        } }
     }
 }

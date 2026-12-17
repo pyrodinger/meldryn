@@ -2,7 +2,7 @@ import AppKit
 import CryptoKit
 import SwiftUI
 
-/// Looks at the latest release on GitHub once a day. When it's newer, the sidebar says so; Update downloads
+/// Looks at the latest release on GitHub about once an hour, and when you come back to the app. When it's newer, the sidebar says so; Update downloads
 /// it, checks it was signed by Meldryn's key, and Restart swaps it in. The request says nothing about you.
 @Observable
 final class Updates {
@@ -30,11 +30,14 @@ final class Updates {
 
     func start() {
         checkIfDue()
-        timer = Timer.scheduledTimer(withTimeInterval: 3 * 3600, repeats: true) { [weak self] _ in self?.checkIfDue() }
+        timer = Timer.scheduledTimer(withTimeInterval: 1800, repeats: true) { [weak self] _ in self?.checkIfDue() }
+        NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in self?.checkIfDue() }
     }
 
     private func checkIfDue() {
-        guard automatic, Date().timeIntervalSince(lastCheck ?? .distantPast) >= 24 * 3600 else { return }
+        // Counted from the last try, not the last answer, or being offline would ask again every time you come back.
+        let tried = defaults.object(forKey: "lastUpdateTry") as? Date ?? lastCheck ?? .distantPast
+        guard automatic, abs(Date().timeIntervalSince(tried)) >= 3600 else { return }
         check()
     }
 
@@ -44,14 +47,16 @@ final class Updates {
         if case .downloading = phase { return }
         if case .ready = phase { if asked { hidden = false }; return }
         checking = true; note = nil
+        defaults.set(Date(), forKey: "lastUpdateTry")
         var request = URLRequest(url: Self.feed, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
         request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
-        URLSession.shared.dataTask(with: request) { [weak self] data, _, _ in
+        URLSession.shared.dataTask(with: request) { [weak self] data, response, _ in
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.checking = false
+                switch self.phase { case .downloading, .ready: return; default: break }   // you pressed Update meanwhile
                 guard let found = data.flatMap(Self.read) else {
-                    if asked { self.note = "Couldn’t check. Are you online?" }
+                    if asked { self.note = response == nil ? "Couldn’t check. Are you online?" : "GitHub couldn’t answer just now. Try again later." }
                     return
                 }
                 self.defaults.set(Date(), forKey: "lastUpdateCheck")
@@ -60,7 +65,8 @@ final class Updates {
                     return
                 }
                 guard asked || self.defaults.string(forKey: "dismissedUpdate") != found.version else { return }
-                self.release = found; self.phase = .available; self.hidden = false
+                if asked || self.release != found { self.hidden = false }   // Later lasts until you open the app again
+                self.release = found; self.phase = .available
             }
         }.resume()
     }
@@ -99,9 +105,9 @@ final class Updates {
         guard let r = release else { return }
         guard let zip = r.zip, let sig = r.signature, let app = Self.home else { NSWorkspace.shared.open(r.page); return }
         phase = .downloading(0)
-        URLSession.shared.dataTask(with: sig) { [weak self] data, _, _ in
+        URLSession.shared.dataTask(with: sig) { [weak self] data, response, _ in
             guard let self else { return }
-            guard let signature = data.flatMap({ String(data: $0, encoding: .utf8) }) else { self.fail("The download didn’t finish, so nothing changed."); return }
+            guard (response as? HTTPURLResponse)?.statusCode ?? 200 == 200, let signature = data.flatMap({ String(data: $0, encoding: .utf8) }) else { self.fail("The download didn’t finish, so nothing changed."); return }
             let task = URLSession.shared.downloadTask(with: zip) { file, response, _ in
                 guard let file, (response as? HTTPURLResponse)?.statusCode ?? 200 == 200 else { self.fail("The download didn’t finish, so nothing changed."); return }
                 guard let data = try? Data(contentsOf: file), Self.signed(data, by: signature), let new = Self.unpack(file, for: r, beside: app) else {
@@ -121,12 +127,15 @@ final class Updates {
 
     /// Unzips next to the app and makes sure it's Meldryn, whole, and the version it says it is.
     private static func unpack(_ zip: URL, for r: Release, beside app: URL) -> URL? {
-        guard let dir = try? FileManager.default.url(for: .itemReplacementDirectory, in: .userDomainMask, appropriateFor: app, create: true),
-              Git.spawn(["/usr/bin/ditto", "-xk", zip.path, dir.path], env: [:])?.0 == 0 else { return nil }
+        guard let dir = try? FileManager.default.url(for: .itemReplacementDirectory, in: .userDomainMask, appropriateFor: app, create: true) else { return nil }
+        var whole = false
+        defer { if !whole { try? FileManager.default.removeItem(at: dir) } }   // don't leave a refused copy behind
+        guard Git.spawn(["/usr/bin/ditto", "-xk", zip.path, dir.path], env: [:])?.0 == 0 else { return nil }
         let new = dir.appendingPathComponent("Meldryn.app")
         guard let b = Bundle(url: new), b.bundleIdentifier == Bundle.main.bundleIdentifier,
               b.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String == r.version, isNewer(r.version, than: current),
               Git.spawn(["/usr/bin/codesign", "--verify", "--deep", "--strict", new.path], env: [:])?.0 == 0 else { return nil }
+        whole = true
         return new
     }
 
@@ -134,6 +143,7 @@ final class Updates {
     func restart() {
         guard case .ready(let new) = phase, let app = Self.home else { return }
         guard (try? FileManager.default.replaceItemAt(app, withItemAt: new)) != nil else { fail("Couldn’t replace the app, so nothing changed."); return }
+        try? FileManager.default.removeItem(at: new.deletingLastPathComponent())
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/bin/sh")
         p.arguments = ["-c", "while kill -0 \"$1\" 2>/dev/null; do sleep 0.2; done; exec /usr/bin/open \"$2\"", "sh", "\(getpid())", app.path]
@@ -248,7 +258,7 @@ struct UpdatesTab: View {
             HStack(spacing: 12) {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("Check for updates automatically").font(Fonts.smallStrong).foregroundStyle(Palette.text)
-                    Text("Once a day. Nothing about you is sent.").font(Fonts.small).foregroundStyle(Palette.text2)
+                    Text("About once an hour. Nothing about you is sent.").font(Fonts.small).foregroundStyle(Palette.text2)
                 }
                 Spacer()
                 Switch(on: $automatic)

@@ -4,7 +4,7 @@ import SwiftUI
 struct SettingsView: View {
     @AppStorage("settingsTab") private var tab = "accounts"
     private let sections = [("accounts", "Accounts", "person.crop.circle"), ("models", "Models", "cpu"),
-                            ("instructions", "Instructions", "text.quote"), ("memory", "Memory", "brain"), ("permissions", "Permissions", "shield"), ("appearance", "Appearance", "circle.lefthalf.filled"),
+                            ("instructions", "Instructions", "text.quote"), ("memory", "Memory", "brain"), ("permissions", "Permissions", "shield"), ("connections", "Connections", "link"), ("appearance", "Appearance", "circle.lefthalf.filled"),
                             ("shortcuts", "Shortcuts", "keyboard"), ("updates", "Updates", "arrow.down.circle")]
 
     var body: some View {
@@ -39,6 +39,7 @@ struct SettingsView: View {
                     case "instructions": InstructionsTab()
                     case "memory": MemoryTab()
                     case "permissions": PermissionsTab()
+                    case "connections": ScrollView { GrokBotsCard().padding(24) }
                     case "appearance": AppearanceTab()
                     case "shortcuts": ShortcutsTab()
                     case "updates": UpdatesTab()
@@ -288,44 +289,60 @@ private struct PermissionsTab: View {
     @AppStorage("defaultAccess") private var defaultAccess = Access.ask.rawValue
     @AppStorage("allowFullAccess") private var allowFull = false
     @AppStorage("coverByItself") private var cover = false
+    @AppStorage("teamCovers") private var teamCovers = true
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            SectionLabel(text: "For new sessions, Claude can")
-            Card {
-                let list = [Access.ask, .acceptEdits, .plan, .auto]
-                ForEach(Array(list.enumerated()), id: \.element) { i, a in
-                    Choice(title: a.name, subtitle: a.hint, selected: defaultAccess == a.rawValue, last: i == list.count - 1) { defaultAccess = a.rawValue }
-                }
-            }
-            Card {
-                HStack(spacing: 12) {
-                    VStack(alignment: .leading, spacing: 0) {
-                        Text("Allow Full access").font(Fonts.smallStrong).foregroundStyle(Palette.text)
-                        Text("Shows Full access in the message bar. The model never asks before acting.")
-                            .font(Fonts.small).foregroundStyle(Palette.text2)
+        // Taller than the window.
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                SectionLabel(text: "For new sessions, Claude can")
+                Card {
+                    let list = [Access.ask, .acceptEdits, .plan, .auto]
+                    ForEach(Array(list.enumerated()), id: \.element) { i, a in
+                        Choice(title: a.name, subtitle: a.hint, selected: defaultAccess == a.rawValue, last: i == list.count - 1) { defaultAccess = a.rawValue }
                     }
-                    Spacer()
-                    Switch(on: $allowFull)
                 }
-                .padding(.horizontal, 16).padding(.vertical, 12)
-            }
-            SectionLabel(text: "When a model can’t answer")
-            Card {
-                HStack(spacing: 12) {
-                    VStack(alignment: .leading, spacing: 0) {
-                        Text("Let another model take over").font(Fonts.smallStrong).foregroundStyle(Palette.text)
-                        Text("The next model picks up the same work, and the chat says so. Off: you choose each time.")
-                            .font(Fonts.small).foregroundStyle(Palette.text2)
+                Card {
+                    HStack(spacing: 12) {
+                        VStack(alignment: .leading, spacing: 0) {
+                            Text("Allow Full access").font(Fonts.smallStrong).foregroundStyle(Palette.text)
+                            Text("Shows Full access in the message bar. The model never asks before acting.")
+                                .font(Fonts.small).foregroundStyle(Palette.text2).fixedSize(horizontal: false, vertical: true)
+                        }
+                        Spacer(minLength: 0)
+                        Switch(on: $allowFull)
                     }
-                    Spacer()
-                    Switch(on: $cover)
+                    .padding(.horizontal, 16).padding(.vertical, 12)
                 }
-                .padding(.horizontal, 16).padding(.vertical, 12)
+                SectionLabel(text: "When a model can’t answer")
+                Card {
+                    HStack(spacing: 12) {
+                        VStack(alignment: .leading, spacing: 0) {
+                            Text("Let the team pick it up").font(Fonts.smallStrong).foregroundStyle(Palette.text)
+                            Text("A teammate with the same role takes over, or the Lead does. The chat says so.")
+                                .font(Fonts.small).foregroundStyle(Palette.text2).fixedSize(horizontal: false, vertical: true)
+                        }
+                        Spacer(minLength: 0)
+                        Switch(on: $teamCovers)
+                    }
+                    .padding(.horizontal, 16).padding(.vertical, 12)
+                    Rectangle().fill(Palette.border).frame(height: 1)
+                    HStack(spacing: 12) {
+                        VStack(alignment: .leading, spacing: 0) {
+                            Text("Bring in a model that isn’t in the chat").font(Fonts.smallStrong).foregroundStyle(Palette.text)
+                            Text("When nobody here can take over, another model gets the chat so far. Off: you choose each time.")
+                                .font(Fonts.small).foregroundStyle(Palette.text2).fixedSize(horizontal: false, vertical: true)
+                        }
+                        Spacer(minLength: 0)
+                        Switch(on: $cover)
+                    }
+                    .padding(.horizontal, 16).padding(.vertical, 12)
+                }
+                Text("You can change this for any session from the message bar (⌘⇧M).").font(Fonts.small).foregroundStyle(Palette.text3)
             }
-            Text("You can change this for any session from the message bar (⌘⇧M).").font(Fonts.small).foregroundStyle(Palette.text3)
+            .padding(.horizontal, 24).padding(.top, 16).padding(.bottom, 24)
         }
-        .padding(24)
+        .padding(.top, 8)   // so rows don't slide right under the title
     }
 }
 

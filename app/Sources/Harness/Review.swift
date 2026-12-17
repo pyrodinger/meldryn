@@ -174,6 +174,7 @@ extension AppModel {
                 }
             }
         }
+        e.readOnly = true
         e.access = .plan
         run.engine = e
         reviewers[id] = e

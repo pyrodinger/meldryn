@@ -31,22 +31,23 @@ extension AppModel {
     /// Starts every step that's ready and allowed to run now: the first in the chat if nobody is speaking,
     /// the rest beside it. Finishes the plan when every step is done.
     func runNextStep(_ s: Session) {
-        guard s.plan?.phase == .running else { return }
+        guard !closing, !s.deleted, s.plan?.phase == .running else { return }
         if s.plan!.steps.allSatisfy({ $0.state == .done }) {
-            if s.sideRuns.isEmpty { finishPlan(s) }
+            if s.sideRuns.isEmpty { finishPlan(s); handBack(s) }
             return
         }
         let members = s.synced
-        let lead = members.first { $0.role == .lead } ?? members[0]
-        func writes(_ id: UUID) -> Bool { (members.first { $0.id == id }?.access ?? .ask) != .plan }
+        guard let lead = members.first(where: { $0.role == .lead }) ?? members.first else { return }
         for i in s.plan!.steps.indices where s.plan!.ready(i) {
             let p = s.plan!
-            guard p.working < Self.maxAtOnce else { break }
-            let owner = members.first { $0.id == p.steps[i].owner } ?? lead
+            guard p.phase == .running, p.working < Self.maxAtOnce else { break }
+            var owner = members.first { $0.id == p.steps[i].owner } ?? lead
+            owner.access = owner.access.limited(to: p.steps[i].takeoverAccess)
             let busy = (s.isWorking && s.speaker == owner.id) || p.steps.contains { $0.state == .working && $0.owner == owner.id }
-            if busy { continue }
+            if busy || s.turns.contains(owner.id) { continue }
+            if s.isWorking, s.aside.contains(where: { $0.from === s.engines[owner.id] }) { continue }
             // One model changes files at a time.
-            if writes(owner.id), p.steps.contains(where: { $0.state == .working && writes($0.owner) }) { continue }
+            if owner.access != .plan, (s.isWorking && s.turnAccess != .plan) || s.sideRuns.contains(where: { $0.engine?.access != .plan }) { continue }
             let inChat = !s.isWorking && s.turns.isEmpty
             var q = p
             q.steps[i].owner = owner.id; q.steps[i].state = .working; q.steps[i].started = Date()
@@ -84,15 +85,16 @@ extension AppModel {
             guard let self, let s, let run, !run.finished else { return }
             self.sideEvents(events, run: run, in: s)
         }
-        let e: any ModelEngine = switch m.provider {
+        let e: any ProviderEngine = switch m.provider {
         case .openai: CodexEngine(sessionId: m.nativeId, model: m.model, effort: m.effort, folder: s.folder, onEvents: report)
         case .grok: GrokEngine(sessionId: m.nativeId, model: m.model, effort: m.effort, folder: s.folder, onEvents: report)
         case .claude: ClaudeEngine(sessionId: m.nativeId, model: m.model, effort: m.effort, folder: s.folder, onEvents: report)
         }
         e.recap = { [weak s] in s.map { Self.transcript($0, lost: true) } ?? "" }
-        e.chatId = s.id
+        e.chatId = UUID()
         (e as? ClaudeEngine)?.tools = s.tools
         e.access = m.access
+        e.readOnly = e.access == .plan
         run.engine = e
         run.seenAt = s.messages.count
         s.sideRuns.append(run)
@@ -100,7 +102,7 @@ extension AppModel {
         catch { endSide(run, in: s, error: error.localizedDescription) }
     }
 
-    private func sideEvents(_ events: [EngineEvent], run: SideRun, in s: Session) {
+    func sideEvents(_ events: [EngineEvent], run: SideRun, in s: Session) {
         for ev in events {
             switch ev {
             case let .activity(a): run.activity = a
@@ -123,8 +125,8 @@ extension AppModel {
                     run.steps[i].done = true; run.steps[i].failed = failed; run.steps[i].output = output.isEmpty ? nil : output
                 }
             case let .approval(a):
-                // Allowed for this chat already: through without asking.
-                if s.allowedThisSession.contains(run.model + "|" + a.tool) { run.engine?.answer(a, allow: true) }
+                if run.engine?.access == .plan { run.engine?.answer(a, allow: false) }
+                else if s.allowedThisSession.contains(run.model + "|" + a.tool) { run.engine?.answer(a, allow: true) }
                 else { run.approvals.append(a); waiting(s, "\(ModelChoice.short(run.model)) needs your OK", "It wants to \(a.plain)") }
             case let .approvalCancelled(id): run.approvals.removeAll { $0.id == id }
             case let .question(q): run.questions.append(q); waiting(s, "\(ModelChoice.short(run.model)) has a question for you", q.items.first?.question ?? "")
@@ -158,32 +160,62 @@ extension AppModel {
         }
     }
 
+    func coverStep(_ k: Int, in p: inout TeamPlan, chat s: Session, reply: ChatMessage?) -> Bool {
+        guard let error = reply?.error, var gone = s.synced.first(where: { $0.id == p.steps[k].owner }) else { return false }
+        s.covered.insert(gone.provider)
+        let kind = Trouble.of(error)
+        guard Self.teamCovers, !closing, p.phase == .running, kind.coverable else { return false }
+        gone.access = gone.access.limited(to: p.steps[k].takeoverAccess)
+        guard let next = teammate(for: gone, in: s, waits: true) else { return false }
+        p.steps[k].takeoverAccess = gone.access
+        if p.steps[k].takeoverFrom == nil { p.steps[k].takeoverFrom = reply?.id }
+        // This member may already have been assigned a failed teammate's step while it was busy.
+        for j in p.steps.indices where p.steps[j].owner == gone.id && p.steps[j].state == .todo && p.steps[j].takeoverAccess != nil {
+            p.steps[j].owner = next.id
+        }
+        s.messages.append(ChatMessage(author: .notice, text: "\(next.name) takes over from \(gone.name) · \(kind.title(gone.provider.name))"))
+        return true
+    }
+
     /// A side run ended: its reply joins the chat folded, the step is done (or back to do), the plan goes on.
-    private func endSide(_ run: SideRun, in s: Session, error: String?) {
+    func endSide(_ run: SideRun, in s: Session, error: String?) {
         guard !run.finished else { return }
         run.finished = true
         let sid = run.engine?.sessionId
+        let access = run.engine?.access
         run.engine?.shutdown(); run.engine = nil
         s.sideRuns.removeAll { $0.id == run.id }
+        defer {
+            if !closing, !s.isWorking, !s.turns.isEmpty {
+                nextTurn(s, files: s.waitingFiles)
+                save(s)
+            }
+        }
         guard var p = s.plan, let k = p.steps.firstIndex(where: { $0.id == run.step }) else { return }
         let m = member(run.member, in: s)
         if let i = s.members.firstIndex(where: { $0.id == run.member }) {
             if let sid { s.members[i].nativeId = sid }
-            s.members[i].seen = run.seenAt
+            if error == nil, sid != nil { s.members[i].seen = run.seenAt }
         }
         let (text, block) = TeamPlan.takeSummary(run.text.trimmingCharacters(in: .whitespacesAndNewlines))
         if run.stopped || error != nil {
             p.steps[k].state = .todo; p.steps[k].started = nil
-            if p.phase == .running { p.phase = .paused }
-            s.plan = p
-            if !text.isEmpty || error != nil {
+            var partial: ChatMessage?
+            if !text.isEmpty || !run.steps.isEmpty || error != nil {
                 var msg = ChatMessage(author: .claude, text: text, modelName: ModelChoice.displayName(nil, fallback: run.model),
                                       stopped: run.stopped, error: error, steps: run.steps.isEmpty ? nil : run.steps,
                                       speaker: run.model, role: m?.role.name)
+                msg.retryAccess = access ?? p.steps[k].takeoverAccess
                 msg.tokens = run.tokens
                 s.messages.append(msg)
                 noteLimit(msg.id, in: s)
+                partial = msg
             }
+            if p.phase == .running {
+                if !coverStep(k, in: &p, chat: s, reply: partial) { p.phase = .paused }
+                else { later(0) { [weak self, weak s] in if let self, let s { self.runNextStep(s) } } }
+            }
+            s.plan = p
             save(s)
             return
         }

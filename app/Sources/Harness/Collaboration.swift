@@ -10,7 +10,7 @@ extension AppModel {
     func invite(_ modelId: String, to s: Session, once: Bool, leadSeen: Int? = nil) -> Member {
         if s.members.isEmpty {
             let me = Member(model: s.model, effort: s.effort, role: .lead, access: s.access, nativeId: s.claudeSessionId,
-                            seen: [leadSeen, s.leadSeen, s.messages.count].compactMap { $0 }.min()!)
+                            seen: s.claudeSessionId == nil ? 0 : [leadSeen, s.leadSeen, s.messages.count].compactMap { $0 }.min()!)
             s.leadSeen = nil
             s.members = [me]
             s.speaker = me.id
@@ -23,6 +23,7 @@ extension AppModel {
             m.contextUsed = g.contextUsed; m.contextWindow = g.contextWindow
         }
         if let warm = s.guestEngines.removeValue(forKey: modelId) {
+            warm.access = m.access
             if let id = warm.sessionId { m.nativeId = id }
             s.engines[m.id] = warm
         }
@@ -42,6 +43,7 @@ extension AppModel {
         s.engines[id]?.shutdown(); s.engines[id] = nil
         s.members.remove(at: i)
         s.turns.removeAll { $0 == id }
+        s.sideRuns.filter { $0.member == id }.forEach { stopSide($0, in: s) }
         if s.target == id { s.target = nil }
         if gone.role == .lead, let i = s.members.indices.first { s.members[i].role = .lead }
         if !gone.once { s.messages.append(ChatMessage(author: .notice, text: "\(gone.name) left the session")) }
@@ -49,7 +51,9 @@ extension AppModel {
             // Back to one-on-one with whoever's left. What it missed goes with your next message.
             let left = s.synced[0]
             if left.seen < s.messages.count { s.leadSeen = min(s.leadSeen ?? left.seen, left.seen) }
-            s.members = []; s.target = nil
+            s.members = []; s.target = nil; s.owed = []
+            s.sideRuns.filter { !$0.stopped }.forEach { stopSide($0, in: s) }
+            if s.plan?.live == true || s.plan?.phase == .proposed { s.plan?.phase = .dropped }
         }
         save(s)
     }
@@ -168,11 +172,15 @@ extension AppModel {
     /// You picked @Model: start it now, while you type, so the answer doesn't wait for it to start.
     func warmGuest(_ modelId: String, in s: Session) {
         guard modelId != s.model, !s.members.contains(where: { $0.model == modelId }) else { return }
-        if let e = s.guestEngines[modelId] { e.prewarm(); return }
+        if let e = s.guestEngines[modelId] {
+            if let provider = e as? ProviderEngine, !provider.readOnly { e.shutdown() }
+            else { e.prewarm(); return }
+        }
         let g = s.guests.first { $0.model == modelId }
         let effort = g?.effort ?? (ModelChoice.efforts(for: modelId).contains { $0.0 == defaultEffort } ? defaultEffort : "medium")
         let e = makeEngine(model: modelId, effort: effort, sessionId: g?.nativeId, in: s)
         e.access = .plan
+        e.readOnly = true
         s.guestEngines[modelId] = e
         e.prewarm()
     }
@@ -200,9 +208,36 @@ extension AppModel {
 
     /// The next member in line takes its turn with everything it hasn't seen yet.
     func nextTurn(_ s: Session, files: [URL] = []) {
-        guard !s.turns.isEmpty, let m = s.members.first(where: { $0.id == s.turns.first }) else { s.turns = []; return }
-        s.turns.removeFirst()
+        guard !s.deleted else { return }
+        s.turns.removeAll { id in !s.members.contains { $0.id == id } }
+        guard !s.turns.isEmpty else { return }
+        let members = s.synced
+        let writing = s.sideRuns.contains { $0.engine?.access != .plan }
+        guard let at = s.turns.firstIndex(where: { id in
+            !s.sideRuns.contains { $0.member == id } && (!writing || members.first { $0.id == id }?.access == .plan)
+        }), var m = members.first(where: { $0.id == s.turns[at] }) else {
+            s.waitingFiles = files
+            s.state = .idle
+            return
+        }
+        s.waitingFiles = []
         load(m, in: s)
+        if let e = s.engine, s.aside.contains(where: { $0.from === e }) {
+            s.meter = nil
+            s.afterBackground = files
+            s.state = .idle
+            while let i = s.aside.firstIndex(where: { $0.from === e }) {
+                let batch = s.aside.remove(at: i)
+                handle(batch.events, in: s)
+                if s.afterBackground == nil { break }
+            }
+            return
+        }
+        s.turns.remove(at: at)
+        if let step = s.plan?.steps.first(where: { $0.state == .working && $0.owner == m.id }) {
+            s.takeoverAccess = step.takeoverAccess
+        }
+        m.access = s.turnAccess
         s.engine?.access = m.access
         // It's getting back what it handed on, so nothing more is owed to it.
         s.returned = s.owed.filter { $0.from == m.id }
@@ -217,12 +252,14 @@ extension AppModel {
             guard let s, case let .working(since, a) = s.state, a == "Starting \(m.name)" else { return }
             s.state = .working(since: since, activity: "Starting \(m.name) · connecting your tools")
         }
-        s.meter = Meter(ready: ready)
+        let turn = Meter(ready: ready)
+        s.meter = turn; s.told = nil
         s.live = ""; s.liveSteps = []; s.liveThinking = ""; s.thoughtSeconds = 0; s.thinkingSince = nil; s.liveTokens = 0
         s.liveModelName = ModelChoice.displayName(nil, fallback: s.model)
         let what = s.messages.last { $0.author == .you }?.text ?? ""
         checkpointThen(s, who: "Before \(m.name)", what: what) { [weak self] in
-            guard let self, s.isWorking, s.speaker == m.id else { return }
+            guard let self, s.isWorking, s.meter === turn, s.speaker == m.id else { return }
+            if s.stopping { self.finish(s, error: nil, stopped: true); return }
             do {
                 let prompt = [self.rest(for: m.model, in: s), self.prompt(for: m, in: s)].compactMap { $0 }.joined(separator: "\n\n")
                 // A hand-off: it reads what the others said since its last turn, not their tool work.
@@ -230,7 +267,7 @@ extension AppModel {
                 let unseen = s.messages.dropFirst(min(m.seen, s.messages.count))
                 if let h = Self.handoff(unseen, sent: prompt, own: own), !h.from.isEmpty || h.messages > 1 { s.pendingHandoff = h }
                 try self.engine(for: s).send(prompt, attachments: files)
-                s.meter?.handed = Date()
+                turn.handed = Date(); s.told = s.messages.count
             } catch {
                 self.finish(s, error: error.localizedDescription)
             }
@@ -292,6 +329,9 @@ extension AppModel {
 
     /// Who's here, what's new since this member last spoke, and that it's their turn.
     func prompt(for m: Member, in s: Session) -> String {
+        var m = m
+        if let from = s.plan?.steps.first(where: { $0.state == .working && $0.owner == m.id })?.takeoverFrom,
+           let i = s.messages.firstIndex(where: { $0.id == from }) { m.seen = min(m.seen, i) }
         let roster = s.members.map { o in
             "- \(o.name) (\(ModelChoice.displayName(nil, fallback: o.model))), \(o.once ? "asked for this one answer" : o.role.name): \(o.once ? "answers once, then leaves." : o.role.job)"
         }.joined(separator: "\n")
@@ -299,7 +339,7 @@ extension AppModel {
         // A long chat, read for the first time: the summary, older messages shortened, the latest in full.
         let brief = m.seen == 0 && unseen.count > 10
         var new = Self.lines(unseen, skipping: { msg in
-            msg.speaker == m.model && msg.role == (m.once ? "Asked once" : m.role.name)
+            m.seen > 0 && msg.speaker == m.model && msg.role == (m.once ? "Asked once" : m.role.name)
         }, brief: brief)
         if brief, let sum = s.summary?.text, !sum.isEmpty {
             let upTo = s.summary?.messages ?? 0
@@ -318,7 +358,7 @@ extension AppModel {
             \(new.joined(separator: "\n\n"))
             </collaboration>
 
-            \(step)\(m.role == .reviewer ? " Don't change files." : "")\(backToYou(m, in: s))
+            \(step)\(m.role == .reviewer || m.access == .plan ? " Don't change files." : "")\(backToYou(m, in: s))
             """
         }
         return """
@@ -333,7 +373,7 @@ extension AppModel {
 
         It's your turn. Answer the user directly, as \(m.name). Build on what the others said instead of repeating it; if you agree, say so briefly.\
         \(m.once ? " If you have nothing useful to add, reply with only PASS and it won't be shown." : Self.teamwork(m, others: s.members.filter { $0.id != m.id }))\
-        \(m.role == .reviewer ? " Don't change files." : "")\(planInstructions(for: m, in: s) ?? "")\(backToYou(m, in: s))
+        \(m.role == .reviewer || m.access == .plan ? " Don't change files." : "")\(planInstructions(for: m, in: s) ?? "")\(backToYou(m, in: s))
         """
     }
 
@@ -342,7 +382,9 @@ extension AppModel {
     func filesChanged(_ s: Session, commands: [String], _ then: @escaping (Bool) -> Void) {
         guard let root = s.gitRoot, !root.isEmpty, let before = s.checkpoints.last?.tree else {
             let writes = #"\bsed\s+-i|\btee\s|\bapply_patch\b|>>?\s*["']?[\w./~$-]+\.\w+"#
-            then(commands.contains { $0.range(of: writes, options: .regularExpression) != nil })
+            // Never at once: the turn that asked is still ending, and an answer now would start the next model twice.
+            let wrote = commands.contains { $0.range(of: writes, options: .regularExpression) != nil }
+            DispatchQueue.main.async { then(wrote) }
             return
         }
         DispatchQueue.global(qos: .userInitiated).async {
@@ -385,7 +427,7 @@ extension AppModel {
     /// one turn back, and the cap on turns still holds, so this always ends.
     @discardableResult
     func handBack(_ s: Session) -> Bool {
-        guard !s.isWorking, !closing, s.turns.isEmpty, s.plan?.phase != .running, s.hops < Self.maxHops else { return false }
+        guard !s.deleted, !s.isWorking, !closing, s.turns.isEmpty, s.plan?.phase != .running, s.hops < Self.maxHops else { return false }
         while let o = s.owed.last {
             if s.members.contains(where: { $0.id == o.from }) { s.turns = [o.from]; nextTurn(s); save(s); return true }
             s.owed.removeLast()
@@ -416,21 +458,33 @@ extension AppModel {
     }
 
     /// After a member's reply: mark what it has seen, let a once-only guest leave, then the next one goes.
-    func turnEnded(_ s: Session, stopped: Bool, failed: Bool) {
+    func turnEnded(_ s: Session, stopped: Bool, failed: Bool, background: Bool = false) {
         guard s.isCollab || s.members.count > 0, let id = s.speaker, let i = s.members.firstIndex(where: { $0.id == id }) else { return }
         s.members = s.synced
+        if background, let files = s.afterBackground {
+            s.afterBackground = nil
+            if !closing, !stopped { nextTurn(s, files: files) }
+            return
+        }
+        let reviewing = s.takeoverAccess == .plan
+        s.takeoverAccess = nil
+        if s.linkedAsk != nil {
+            s.members[i].seen = s.messages.count
+            s.turns = []
+            return
+        }
         var checking = false
         // A plan step: the plan says who goes next, not hand-offs.
         let wasStep = stepEnded(s, speaker: id, stopped: stopped, failed: failed)
         // The Lead's reply may propose a plan for the team.
-        if !wasStep, !stopped, !failed, s.members[i].role == .lead, !s.members[i].once, let last = s.messages.indices.last,
+        if !reviewing, !wasStep, !stopped, !failed, s.members[i].role == .lead, !s.members[i].once, let last = s.messages.indices.last,
            s.messages[last].author == .claude { takePlan(from: last, in: s, lead: s.members[i]) }
         // "Nothing to add": the reply is dropped rather than shown.
         if wasStep || s.messages.last?.planned == true {
         } else if let last = s.messages.last, last.author == .claude, last.speaker == s.members[i].model,
            last.text.trimmingCharacters(in: .whitespacesAndNewlines).uppercased().hasPrefix("PASS"), last.text.count < 12, (last.steps ?? []).isEmpty {
             s.messages.removeLast()
-        } else if !stopped && !failed, let last = s.messages.last, last.author == .claude {
+        } else if !reviewing && !stopped && !failed, let last = s.messages.last, last.author == .claude {
             // Who comes in next: anyone this reply handed off to with @, and the Reviewer when files changed.
             s.hops += 1
             let next = handedTo(by: whole(last, in: s), from: s.members[i], in: s)
@@ -451,34 +505,30 @@ extension AppModel {
                     checking = true
                     filesChanged(s, commands: commands) { [weak self, weak s] changed in
                         // Once the check is in, whoever handed the work on gets it back, after any review.
-                        defer { if let self, let s, !s.isWorking, s.messages.last?.author != .you { self.handBack(s) } }
-                        guard changed, let self, let s, let at = s.messages.firstIndex(where: { $0.id == last.id }),
+                        defer { if let self, let s, !s.isWorking, s.messages.last?.author != .you, s.messages.last?.error == nil { self.handBack(s) } }
+                        guard changed, let self, let s, !s.deleted, let at = s.messages.firstIndex(where: { $0.id == last.id }),
                               !s.messages[at...].contains(where: { $0.author == .you }) else { return }
-                        s.turns += idle.filter { r in !s.turns.contains(r) && s.speaker != r && s.members.contains { $0.id == r } }
+                        let due = idle.filter { r in !s.turns.contains(r) && s.speaker != r && s.members.contains { $0.id == r } }
+                        if !s.isWorking, s.messages.last?.error != nil { s.waiting += due.filter { !s.waiting.contains($0) }; self.save(s); return }
+                        s.turns += due
                         if !s.isWorking, !s.turns.isEmpty { self.nextTurn(s) }
                     }
                 }
             }
         }
-        s.members[i].seen = s.messages.count
-        // What was still to come is kept after a failure, so it can go on once that's sorted.
+        if let told = s.told, !failed, s.claudeSessionId != nil {
+            let me = s.members[i].model
+            s.members[i].seen = s.messages.indices.dropFirst(told).first { s.messages[$0].author == .claude && s.messages[$0].speaker != me } ?? s.messages.count
+        }
+        s.told = nil
+        let unasked = stopped ? s.turns : []
         if stopped || failed {
             s.waiting = failed ? s.turns : []
             if stopped { s.owed = [] }
             s.turns = []
         }
-        if s.members[i].once {
-            let lead = s.members.first { $0.role == .lead } ?? s.members[0]
-            if s.speaker == id { load(lead, in: s) }
-            // Kept, not closed: asked again, it answers from its own warm thread.
-            if var g = s.members.first(where: { $0.id == id }) {
-                g.once = true
-                s.guests.removeAll { $0.model == g.model }
-                s.guests.append(g)
-                if let e = s.engines.removeValue(forKey: id) { s.guestEngines[g.model] = e }
-            }
-            remove(id, from: s)
-        }
+        if s.members[i].once { guestLeaves(id, in: s) }
+        guestsGo(unasked, in: s)
         if closing { return }
         if !s.turns.isEmpty { nextTurn(s) }
         else if !stopped, !failed, !checking, handBack(s) {}
@@ -486,6 +536,20 @@ extension AppModel {
         else if s.plan?.phase == .running {
             later(0) { [weak self, weak s] in if let self, let s { self.runNextStep(s) } }
         }
+    }
+    func guestsGo(_ line: [UUID], in s: Session) {
+        for id in line where id != s.speaker && s.members.contains(where: { $0.id == id && $0.once }) { guestLeaves(id, in: s) }
+    }
+
+    func guestLeaves(_ id: UUID, in s: Session) {
+        guard let guest = s.synced.first(where: { $0.id == id && $0.once }) else { return }
+        if s.speaker == id, let lead = s.members.first(where: { $0.role == .lead }) ?? s.members.first(where: { !$0.once }) {
+            load(lead, in: s)
+        }
+        s.guests.removeAll { $0.model == guest.model }
+        s.guests.append(guest)
+        if let e = s.engines.removeValue(forKey: id) { s.guestEngines[guest.model] = e }
+        remove(id, from: s)
     }
 }
 
