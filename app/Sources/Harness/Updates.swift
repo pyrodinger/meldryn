@@ -287,11 +287,10 @@ struct UpdatesTab: View {
 
 /// Meldryn menu › Check for Updates…
 struct CheckForUpdatesItem: View {
-    @Environment(\.openSettings) private var openSettings
     var body: some View {
         Button("Check for Updates…") {
             UserDefaults.standard.set("updates", forKey: "settingsTab")
-            openSettings()
+            AppModel.shared.openSettings()
             Updates.shared.check(asked: true)
         }
     }

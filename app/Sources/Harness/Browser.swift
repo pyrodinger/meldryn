@@ -7,6 +7,7 @@ import WebKit
 final class BrowserTab: NSObject, WKNavigationDelegate {
     let web: WKWebView
     var url = ""
+    var addressDraft: String?
     var title = ""
     var loading = false
     var canBack = false
@@ -245,7 +246,7 @@ enum Browser {
 struct BrowserPane: View {
     @Environment(AppModel.self) private var model
     let session: Session
-    @StateObject private var address = Box("")
+    @FocusState private var editingAddress: Bool
 
     var body: some View {
         let tab = Browser.tab(for: session)
@@ -254,17 +255,21 @@ struct BrowserPane: View {
                 icon("chevron.left", on: tab.canBack, help: "Back") { tab.web.goBack() }
                 icon("chevron.right", on: tab.canForward, help: "Forward") { tab.web.goForward() }
                 icon(tab.loading ? "xmark" : "arrow.clockwise", on: true, help: tab.loading ? "Stop loading" : "Reload") { if tab.loading { tab.web.stopLoading() } else { tab.web.reload() } }
-                TextField("Address or search", text: $address.value)
+                TextField("Address or search", text: Binding(get: { tab.addressDraft ?? tab.url },
+                        set: { tab.addressDraft = $0 })).focused($editingAddress)
                     .textFieldStyle(.plain).font(Fonts.small).foregroundStyle(Palette.text)
                     .padding(.horizontal, 8).frame(height: 28)
                     .background(Palette.surface, in: RoundedRectangle(cornerRadius: 6))
                     .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Palette.border))
-                    .onSubmit { tab.open(address.value) }
+                    .onSubmit {
+                        if let value = tab.addressDraft { tab.open(value) }
+                        tab.addressDraft = nil
+                        editingAddress = false
+                    }
+                    .onExitCommand { tab.addressDraft = nil; editingAddress = false }
                 icon("arrow.up.right.square", on: !tab.url.isEmpty, help: "Open in your browser") { if let u = URL(string: tab.url) { NSWorkspace.shared.open(u) } }
             }
             .padding(.horizontal, 12).frame(height: 44)
-            .onAppear { address.value = tab.url }
-            .onChange(of: tab.url) { address.value = tab.url }
             Rectangle().fill(Palette.border).frame(height: 1)
             // While a model uses the page: who, what it's doing, and a way to take it back.
             if let who = tab.driver {

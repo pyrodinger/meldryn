@@ -40,6 +40,11 @@ enum Limits {
     /// Why a tool said no, from its words.
     static func refusal(_ words: String) -> LimitRead {
         let w = words.lowercased()
+        if w.contains("api key"), w.contains("limit") || w.contains("usage"),
+           ["unavailable", "not available", "unsupported", "not supported"].contains(where: w.contains),
+           !["invalid", "expired", "401", "unauthorized"].contains(where: w.contains) {
+            return .unavailable("no plan usage for API keys")
+        }
         if w.range(of: #"not (logged|signed) in|log ?in|sign ?in|unauthori[sz]ed|authenticat|\b401\b|credential|api key|token (has )?expired"#, options: .regularExpression) != nil { return .signedOut }
         return .unavailable(w.range(of: #"network|connect|dns|resolve|offline|timed? ?out|unreachable|fetch failed"#, options: .regularExpression) != nil
             ? "no connection to the service" : "the tool said: " + String(words.prefix(120)))

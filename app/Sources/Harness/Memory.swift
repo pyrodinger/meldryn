@@ -37,6 +37,25 @@ final class SharedMemory {
         if t.isEmpty { facts.remove(at: i) } else { facts[i].text = t }
         save()
     }
+    func importEntries(_ selection: [MemoryImport.Entry], source: String) -> [Fact] {
+        var seen = Set(facts.map { MemoryImport.key($0.text) })
+        var inserted: [Fact] = []
+        for item in selection where item.selected && MemoryImport.valid(item.text) {
+            let value = item.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if seen.insert(MemoryImport.key(value)).inserted {
+                inserted.append(Fact(text: value, by: "You · \(source) · \(item.title.prefix(60))", at: Date()))
+            }
+        }
+        if !inserted.isEmpty { facts.append(contentsOf: inserted); save() }
+        return inserted
+    }
+
+    func undoImport(_ entries: [Fact]) {
+        let imported = Dictionary(uniqueKeysWithValues: entries.map { ($0.id, $0.text) })
+        facts.removeAll { imported[$0.id] == $0.text }
+        save()
+    }
+
     func remove(_ id: UUID) { facts.removeAll { $0.id == id }; save() }
     func remove(text: String) { facts.removeAll { $0.text == text }; save() }
 
@@ -193,6 +212,8 @@ private extension String {
 
 /// Settings › Memory.
 struct MemoryTab: View {
+    var nativeOnly = false
+    @Environment(Accounts.self) private var accounts
     private var memory: SharedMemory { SharedMemory.shared }
     @StateObject private var adding = Box<String?>(nil)
     @StateObject private var editing = Box<UUID?>(nil)
@@ -203,18 +224,31 @@ struct MemoryTab: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 24) {
-                Text("What the models remember about you and your work.").font(Fonts.small).foregroundStyle(Palette.text2)
-                shared
-                section(.claude, "Claude Code · one per project", readOnly: false)
-                section(.openai, "Codex · written by Codex itself", readOnly: true)
-                section(.grok, "Grok Build · written by Grok itself", readOnly: true)
+                if nativeOnly {
+                    if accounts.connected.isEmpty {
+                        Text("Connect an account to view its memory.").font(Fonts.small).foregroundStyle(Palette.text2)
+                    }
+                    if accounts.connected.contains(.claude) { section(.claude, "Claude Code · one per project", readOnly: false) }
+                    if accounts.connected.contains(.openai) { section(.openai, "Codex · written by Codex itself", readOnly: true) }
+                    if accounts.connected.contains(.grok) { section(.grok, "Grok Build · written by Grok itself", readOnly: true) }
+                } else {
+                    MemoryImportView()
+                    shared
+                }
             }
             .padding(24)
         }
-        .onAppear {
+        .onChange(of: accounts.connected, initial: true) { _, connected in
+            guard nativeOnly else { return }
             DispatchQueue.global(qos: .userInitiated).async {
-                let all: [Provider: [NativeMemory]] = [.claude: NativeMemories.claude(), .openai: NativeMemories.codex(), .grok: NativeMemories.grok()]
-                DispatchQueue.main.async { native.value = all }
+                let all = Dictionary(uniqueKeysWithValues: connected.map { provider -> (Provider, [NativeMemory]) in
+                    switch provider {
+                    case .claude: (provider, NativeMemories.claude())
+                    case .openai: (provider, NativeMemories.codex())
+                    case .grok: (provider, NativeMemories.grok())
+                    }
+                })
+                DispatchQueue.main.async { if connected == accounts.connected { native.value = all } }
             }
         }
     }
@@ -252,7 +286,7 @@ struct MemoryTab: View {
     private func factRow(_ f: Fact) -> some View {
         HStack(spacing: 8) {
             if editing.value == f.id {
-                TextField("", text: $draft.value).textFieldStyle(.plain).font(Fonts.small).foregroundStyle(Palette.text)
+                TextField("", text: $draft.value, axis: .vertical).textFieldStyle(.plain).font(Fonts.small).foregroundStyle(Palette.text)
                     .onSubmit { memory.update(f.id, draft.value); editing.value = nil }
                     .onExitCommand { editing.value = nil }
             } else {
@@ -408,7 +442,7 @@ private struct MemoryFactRow: View {
             VStack(alignment: .leading, spacing: 0) {
                 if title { Text(fact == nil ? "Removed from memory" : "Saved to memory").font(Fonts.smallStrong).foregroundStyle(Palette.text) }
                 if editing.value, let fact {
-                    TextField("", text: $draft.value).textFieldStyle(.plain).font(Fonts.small).foregroundStyle(Palette.text)
+                    TextField("", text: $draft.value, axis: .vertical).textFieldStyle(.plain).font(Fonts.small).foregroundStyle(Palette.text)
                         .onSubmit { memory.update(fact.id, draft.value); editing.value = false }
                         .onExitCommand { editing.value = false }
                 } else {

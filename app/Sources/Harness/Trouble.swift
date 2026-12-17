@@ -75,7 +75,7 @@ extension Access {
 }
 
 extension Session {
-    var turnAccess: Access { access.limited(to: takeoverAccess).limited(to: linkedAccess) }
+    var turnAccess: Access { current?.role == .reviewer ? .plan : access.limited(to: takeoverAccess).limited(to: linkedAccess) }
 }
 
 extension AppModel {
@@ -218,7 +218,6 @@ extension AppModel {
 /// In place of a reply that didn't come: what happened, in plain words, and what you can do now.
 struct TroubleCard: View {
     @Environment(AppModel.self) private var model
-    @Environment(\.openSettings) private var openSettings
     @AppStorage("settingsTab") private var settingsTab = "accounts"
     let message: ChatMessage
     let latest: Bool
@@ -241,7 +240,7 @@ struct TroubleCard: View {
             }
             if latest, let s = model.selected {
                 HStack(spacing: 8) {
-                    if kind == .signIn || kind == .missing { SecondaryButton(label: "Open Settings") { settingsTab = "accounts"; openSettings() } }
+                    if kind == .signIn || kind == .missing { SecondaryButton(label: "Open Settings") { settingsTab = "accounts"; AppModel.shared.openSettings() } }
                     SecondaryButton(label: kind == .closed ? "Carry on" : "Try again") {
                         if !s.members.isEmpty, let sp = message.speaker { model.recover(message.id, with: sp, in: s) }
                         else if message.text.isEmpty && (message.steps ?? []).isEmpty { retry() }

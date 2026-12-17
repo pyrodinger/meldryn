@@ -12,12 +12,23 @@ struct ChangesView: View {
     @StateObject private var current = Box<String?>(nil)   // the latest review's files as they are now
     @StateObject private var trying = Box(false)
 
-    struct Edit: Identifiable { let id: String; let who: String; let provider: Provider; let date: Date; let diff: String }
+    @StateObject private var teammate = Box<String?>(nil)
+
+    struct Edit: Identifiable {
+        let id: String
+        let message: UUID?
+        let who: String
+        let provider: Provider
+        let date: Date
+        let diff: String
+    }
     struct File { let path: String; var name: String; var added = 0; var removed = 0; var edits: [Edit] = []; var providers: [Provider] = [] }
 
     var body: some View {
-        let files = chatFiles
-        let outside = git.value.entries.filter { e in !files.contains { $0.path == e.path } }
+        let authors = editAuthors
+        let filter = teammate.value.flatMap { authors.contains($0) && authors.count > 1 ? $0 : nil }
+        let files = chatFiles(by: filter)
+        let outside = filter == nil ? git.value.entries.filter { e in !files.contains { $0.path == e.path } } : []
         // Changed since this chat's first checkpoint, but not by an edit tool: a command did it.
         let byCommand = outside.filter { git.value.byChat.contains($0.path) }
         let others = outside.filter { !git.value.byChat.contains($0.path) }
@@ -41,6 +52,15 @@ struct ChangesView: View {
             if let w = session.worktree { WorktreeBlock(session: session, worktree: w) }
             if let r = session.reviews.last {
                 ReviewBlock(session: session, review: r, outdated: r.state == .done && current.value != nil && current.value != r.diff)
+            }
+            if authors.count > 1 {
+                Picker("Edited by", selection: $teammate.value) {
+                    Text("Everyone").tag(String?.none)
+                    ForEach(authors, id: \.self) { author in
+                        Text(author).tag(Optional(author))
+                    }
+                }
+                .onChange(of: teammate.value) { model.changesFile = nil }
             }
             if files.isEmpty && outside.isEmpty {
                 Text("No changes yet. Edits made in this chat show here, file by file.")
@@ -84,6 +104,13 @@ struct ChangesView: View {
                         HStack(spacing: 8) {
                             Avatar(provider: e.provider, size: 16)
                             Text("\(e.who) · \(e.date.formatted(date: .omitted, time: .shortened))").font(Fonts.small).foregroundStyle(Palette.text2)
+                            Spacer(minLength: 0)
+                            if let id = e.message {
+                                Button { session.jumpTarget = id } label: {
+                                    Image(systemName: "arrow.up.backward").frame(width: 22, height: 22)
+                                }.buttonStyle(.plain).help("Jump to message")
+                                    .accessibilityLabel("Jump to edit by \(e.who)")
+                            }
                         }
                         .padding(.horizontal, 12).padding(.top, 12).padding(.bottom, 8)
                         if e.diff.isEmpty {
@@ -121,10 +148,21 @@ struct ChangesView: View {
 
     // MARK: Chat edits, by file
 
-    private var chatFiles: [File] {
+    private var editAuthors: [String] {
+        var authors = Set(session.messages.compactMap { m -> String? in
+            guard m.author == .claude, m.steps?.contains(where: { $0.kind == .edit && !$0.failed && $0.detail?.isEmpty == false }) == true else { return nil }
+            return m.agent
+        })
+        if session.liveSteps.contains(where: { $0.kind == .edit && !$0.failed && $0.detail?.isEmpty == false }) {
+            authors.insert(session.who)
+        }
+        return authors.sorted()
+    }
+
+    private func chatFiles(by author: String?) -> [File] {
         var order: [String] = [], by: [String: File] = [:]
         let base = session.folder.path + "/"
-        func take(_ steps: [Step], who: String, provider: Provider, date: Date) {
+        func take(_ steps: [Step], who: String, provider: Provider, date: Date, message: UUID?) {
             for s in steps where s.kind == .edit && !s.failed {
                 guard let path = s.detail, !path.isEmpty else { continue }
                 if by[path] == nil {
@@ -133,15 +171,17 @@ struct ChangesView: View {
                 }
                 by[path]!.added += s.added ?? 0
                 by[path]!.removed += s.removed ?? 0
-                by[path]!.edits.append(Edit(id: s.id, who: who, provider: provider, date: date, diff: s.diff ?? ""))
+                by[path]!.edits.append(Edit(id: (message?.uuidString ?? "live") + s.id, message: message, who: who, provider: provider, date: date, diff: s.diff ?? ""))
                 if !by[path]!.providers.contains(provider) { by[path]!.providers.append(provider) }
             }
         }
         for m in session.messages where m.author == .claude {
-            let p = m.speaker.map(Provider.of) ?? session.provider
-            take(m.steps ?? [], who: [m.agent, m.role].compactMap { $0 }.joined(separator: " · "), provider: p, date: m.date)
+            guard author == nil || author == m.agent else { continue }
+            take(m.steps ?? [], who: [m.agent, m.role].compactMap { $0 }.joined(separator: " · "), provider: m.provider, date: m.date, message: m.id)
         }
-        take(session.liveSteps, who: [session.who, session.current?.role.name].compactMap { $0 }.joined(separator: " · "), provider: session.provider, date: Date())
+        if author == nil || author == session.who {
+            take(session.liveSteps, who: [session.who, session.current?.role.name].compactMap { $0 }.joined(separator: " · "), provider: session.provider, date: Date(), message: nil)
+        }
         return order.compactMap { by[$0] }
     }
 
@@ -217,8 +257,8 @@ struct ChangesView: View {
 
     /// Files changed since the chat's first checkpoint (absolute paths), whoever changed them.
     static func changedSinceStart(_ first: Checkpoint?, root: String?) -> [String]? {
-        guard let first, let root, !root.isEmpty, let now = Git.snapshot(root, message: "Harness: compare") else { return nil }
-        return Git.changes(from: first.tree, to: now.tree, in: root).map { root + "/" + $0.1 }
+        guard let first, let root, !root.isEmpty, let now = Git.workingTree(root) else { return nil }
+        return Git.changes(from: first.tree, to: now, in: root).map { root + "/" + $0.1 }
     }
 
     private func loadGit() {

@@ -425,7 +425,6 @@ import AppKit
         func send() {
             deliver(text, to: bot, from: from, unsent: unsent, done)
         }
-        if caller.access == .full { return send() }
         let id = UUID().uuidString
         let approval = Approval(id: id, tool: "grokbot_send", summary: "To Grok Bot · \(bot.name)\nFrom \(from)\n\(text)", input: Data())
         s.botApprovals[id] = { [weak s, weak caller] allow in

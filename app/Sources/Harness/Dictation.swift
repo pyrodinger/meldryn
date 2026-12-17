@@ -18,20 +18,25 @@ final class Dictation {
     @ObservationIgnored private var heard = Heard()
     @ObservationIgnored private var read: () -> String = { "" }
     @ObservationIgnored private var write: (String) -> Void = { _ in }
+    @ObservationIgnored private var authorization = 0
     @ObservationIgnored private var turn = 0            // late words from an earlier go are dropped
     @ObservationIgnored private var whenDone: (() -> Void)?
 
     /// Spoken words go after what's in the box. You can type or fix words while talking.
     func start(read: @escaping () -> String, write: @escaping (String) -> Void) {
+        authorization += 1
+        let request = authorization
         error = nil
         SFSpeechRecognizer.requestAuthorization { status in
             DispatchQueue.main.async {
+                guard request == self.authorization else { return }
                 guard status == .authorized else {
                     self.error = "Turn on Speech Recognition for Meldryn in System Settings › Privacy & Security."
                     return
                 }
                 AVCaptureDevice.requestAccess(for: .audio) { ok in
                     DispatchQueue.main.async {
+                        guard request == self.authorization else { return }
                         guard ok else { self.error = "Turn on the microphone for Meldryn in System Settings › Privacy & Security."; return }
                         self.begin(read, write)
                     }
@@ -75,6 +80,7 @@ final class Dictation {
 
     /// Stop listening. The last words are settled first, then `then` runs.
     func stop(then: (() -> Void)? = nil) {
+        authorization += 1
         guard listening else { then?(); return }
         whenDone = then
         closeMic()
@@ -83,7 +89,7 @@ final class Dictation {
     }
 
     /// Forget any words still on their way, because the message has gone.
-    func drop() { turn += 1; whenDone = nil; if listening { closeMic() } }
+    func drop() { authorization += 1; turn += 1; whenDone = nil; if listening { closeMic() } }
 
     private func ended(_ turn: Int, _ problem: String?) {
         guard turn == self.turn else { return }

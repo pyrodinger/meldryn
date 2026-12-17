@@ -261,7 +261,7 @@ enum Markdown {
 
     /// Bold, italics, links and `code`, in our type: Geist, with code in mono on a soft pill.
     static func inline(_ s: String, size: CGFloat = 14, cache useCache: Bool = true) -> AttributedString {
-        let key = "\(Int(size))|" + s
+        let key = "\(size)|" + s
         if let hit = inlineCache[key] { return hit }
         let a = style(s, size: size)
         guard useCache else { return a }
@@ -357,13 +357,13 @@ private struct BlockView: View {
     let first: Bool
     var live = false
 
-    private func inl(_ s: String, size: CGFloat = 14) -> AttributedString { Markdown.inline(s, size: size, cache: !live) }
+    private func inl(_ s: String, size: CGFloat = 14) -> AttributedString { Markdown.inline(s, size: size * ReadingPreferences.scale, cache: !live) }
 
     var body: some View {
         switch block {
         case let .heading(level, text):
             Text(inl(text, size: level == 1 ? 16 : 14))
-                .font(Font.custom("Geist", size: level == 1 ? 16 : 14).weight(.semibold)).foregroundStyle(Palette.text)
+                .font(Font.custom("Geist", size: (level == 1 ? 16 : 14) * ReadingPreferences.scale).weight(.semibold)).foregroundStyle(Palette.text)
                 .lineHeight(level == 1 ? 16 : 14, level == 1 ? 24 : 22)
                 .textSelection(.enabled)
                 .padding(.top, first ? 0 : 4)
@@ -592,7 +592,7 @@ struct TableBlock: View {
         Grid(alignment: .leading, horizontalSpacing: 0, verticalSpacing: 0) {
             GridRow {
                 ForEach(table.header.indices, id: \.self) { c in
-                    cell(table.header[c], c, style: Fonts.smallStrong, size: 12, color: Palette.text2).background(Palette.surface)
+                    cell(table.header[c], c, style: Font.custom("Geist", size: 12 * ReadingPreferences.scale).weight(.medium), size: 12, color: Palette.text2).background(Palette.surface)
                 }
             }
             ForEach(table.rows.indices, id: \.self) { r in
@@ -601,7 +601,7 @@ struct TableBlock: View {
                     (table.rows[r].first?.lowercased().replacingOccurrences(of: "*", with: "").hasPrefix("total") ?? false)
                 GridRow {
                     ForEach(table.header.indices, id: \.self) { c in
-                        cell(table.rows[r][c], c, style: total ? Fonts.bodyStrong : Fonts.body, size: 14, color: Palette.text)
+                        cell(table.rows[r][c], c, style: total ? Fonts.reading.weight(.medium) : Fonts.reading, size: 14, color: Palette.text)
                     }
                 }
             }
@@ -611,7 +611,7 @@ struct TableBlock: View {
     private func cell(_ s: String, _ c: Int, style: Font, size: CGFloat, color: Color) -> some View {
         let align = c < table.align.count ? table.align[c] : .leading
         let frame: Alignment = align == .trailing ? .trailing : align == .center ? .center : .leading
-        return Text(Markdown.inline(s, size: size)).font(style).foregroundStyle(color)
+        return Text(Markdown.inline(s, size: size * ReadingPreferences.scale)).font(style).foregroundStyle(color)
             .monospacedDigit()
             .multilineTextAlignment(align == .trailing ? .trailing : align == .center ? .center : .leading)
             .textSelection(.enabled)

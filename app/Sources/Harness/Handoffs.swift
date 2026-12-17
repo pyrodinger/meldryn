@@ -82,11 +82,18 @@ private struct SentText: View {
     }
 }
 
+private extension TokenUse {
+    @MainActor var usageLine: String {
+        let cache = reportedCache.map { " (\(DetailsPanel.k($0)) cached)" } ?? ""
+        return "\(DetailsPanel.k(read)) read\(cache) · \(DetailsPanel.k(written)) written"
+    }
+}
+
 /// Under a reply: what it used.
 struct TokenMeta: View {
     let use: TokenUse
     var body: some View {
-        Text("\(DetailsPanel.k(use.read)) read" + (use.cached > 0 ? " (\(DetailsPanel.k(use.cached)) cached)" : "") + " · \(DetailsPanel.k(use.written)) written")
+        Text(use.usageLine)
             .font(Fonts.small).foregroundStyle(Palette.text3)
             .help("Tokens this reply used, as the model’s tool reported them. Cached tokens were read before and count less against most plans.")
     }
@@ -145,7 +152,7 @@ struct TokensBlock: View {
                                 Text(r.id).font(Fonts.smallStrong).foregroundStyle(Palette.text)
                                 Text(DetailsPanel.k(r.use.total)).font(Fonts.small).foregroundStyle(Palette.text)
                             }
-                            Text("\(DetailsPanel.k(r.use.read)) read (\(DetailsPanel.k(r.use.cached)) cached) · \(DetailsPanel.k(r.use.written)) written · \(r.replies) \(r.replies == 1 ? "reply" : "replies")")
+                            Text("\(r.use.usageLine) · \(r.replies) \(r.replies == 1 ? "reply" : "replies")")
                                 .font(Fonts.small).foregroundStyle(Palette.text2).fixedSize(horizontal: false, vertical: true)
                         }
                     }
@@ -156,7 +163,7 @@ struct TokensBlock: View {
                         .font(Fonts.small).foregroundStyle(Palette.text3).fixedSize(horizontal: false, vertical: true)
                 }
                 if open.value, let b = session.background, b.total > 0 {
-                    Text("Titles and summaries, written by Haiku in the background, used ~\(DetailsPanel.k(b.total)) more.")
+                    Text("Background titles and summaries used ~\(DetailsPanel.k(b.total)) more.")
                         .font(Fonts.small).foregroundStyle(Palette.text3).fixedSize(horizontal: false, vertical: true)
                 }
                 if open.value && !handoffs.isEmpty {

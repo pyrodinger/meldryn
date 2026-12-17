@@ -10,7 +10,7 @@ enum Told {
 
     private static func mark(_ s: String) -> String { String(s.utf8.reduce(UInt64(14695981039346656037)) { ($0 ^ UInt64($1)) &* 1099511628211 }, radix: 36) }
     private static var app: String { ClaudeEngine.displayNote + "\n\n" + ClaudeEngine.scheduleNote }
-    private static var mine: String { (UserDefaults.standard.string(forKey: "instructions") ?? "").trimmingCharacters(in: .whitespacesAndNewlines) }
+    private static var mine: String { UserProfile.instructions() }
 
     static func now() -> Marks { [mark(app), mark(mine), mark(SharedMemory.shared.facts.map(\.text).joined(separator: "\n"))] }
 

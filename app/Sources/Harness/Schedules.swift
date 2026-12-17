@@ -4,6 +4,18 @@ import UserNotifications
 
 /// Something Harness does later: a reminder (a notification) or a task (a prompt run in a new chat).
 /// Harness runs them while it's open; ones that came due while it was closed run when it opens.
+struct ScheduleRun: Codable, Identifiable, Equatable {
+    enum Outcome: String, Codable {
+        case running = "Running", finished = "Finished", quiet = "Nothing new", failed = "Failed"
+        case stopped = "Stopped", reminded = "Reminder", missed = "Chat unavailable", interrupted = "Interrupted"
+    }
+    var id = UUID()
+    let date: Date
+    let session: UUID?
+    var message: UUID?
+    var result: Outcome
+}
+
 struct ScheduledTask: Codable, Identifiable, Equatable {
     enum Repeat: String, Codable, CaseIterable {
         case once, every15, every30, hourly, daily, weekdays, weekly
@@ -37,7 +49,39 @@ struct ScheduledTask: Codable, Identifiable, Equatable {
     var chat: UUID? = nil           // a check-in: runs in this chat instead of a new one
     var lastNew: Bool? = nil        // a check-in's last look found something
 
+    var reminderChat: UUID?
+    var reminderMessage: UUID?
+    var snoozedUntil: Date?
+    var history: [ScheduleRun]?
+
+    var effectiveNext: Date { snoozedUntil ?? next }
     var isReminder: Bool { (prompt ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+
+    static func reminder(title: String, session: UUID, message: UUID, at date: Date) -> Self {
+        Self(title: title, next: date, model: "", reminderChat: session, reminderMessage: message)
+    }
+
+    mutating func record(_ run: ScheduleRun) {
+        history = [run] + Array((history ?? []).prefix(29))
+        lastRun = run.date
+        snoozedUntil = nil
+        if let following = following(after: run.date) { next = following } else { on = false }
+    }
+
+    mutating func resume(at now: Date = Date()) {
+        if effectiveNext <= now {
+            next = following(after: now) ?? now.addingTimeInterval(3600)
+            snoozedUntil = nil
+        }
+        on = true
+    }
+
+    mutating func apply(_ edits: Self, original: Self) {
+        title = edits.title
+        if reminderChat == nil { prompt = edits.prompt; model = edits.model }
+        repeats = edits.repeats
+        if edits.next != original.next { next = edits.next; snoozedUntil = nil }
+    }
 
     /// "Weekdays at 08:00", "Today at 15:30 · once"
     var when: String {
@@ -127,6 +171,9 @@ extension AppModel {
     func loadSchedules() {
         if let list = Store.shared.read([ScheduledTask].self, from: schedulesFile) {
             schedules = list
+            for i in schedules.indices where schedules[i].history?.first?.result == .running {
+                schedules[i].history?[0].result = .interrupted
+            }
         }
         let timer = Timer(timeInterval: 20, repeats: true) { [weak self] _ in self?.runDueSchedules() }
         RunLoop.main.add(timer, forMode: .common)
@@ -140,6 +187,7 @@ extension AppModel {
     }
 
     func addSchedule(_ t: ScheduledTask) {
+        if let source = t.source, Workspace.shared.removedTask?.source == source { Workspace.shared.removedTask = nil }
         schedules.append(t)
         saveSchedules()
         guard Bundle.main.bundleIdentifier != nil else { return }
@@ -153,45 +201,86 @@ extension AppModel {
     }
 
     func removeSchedule(_ t: ScheduledTask) {
+        guard let current = schedules.first(where: { $0.id == t.id }) else { return }
+        Workspace.shared.removedTask = current
+        if editing?.id == t.id { editing = nil }
         schedules.removeAll { $0.id == t.id }
         saveSchedules()
     }
 
-    /// Runs whatever has come due: a reminder notifies; a task starts a new chat with its prompt.
+    func undoRemoveSchedule() {
+        guard var t = Workspace.shared.removedTask, !schedules.contains(where: {
+            $0.id == t.id || (t.source != nil && $0.source == t.source)
+        }) else { return }
+        if t.on && t.effectiveNext <= Date() { t.on = false }
+        Workspace.shared.removedTask = nil
+        addSchedule(t)
+    }
+
     func runDueSchedules() {
         let now = Date()
-        var ran = false
-        for i in schedules.indices where schedules[i].on && schedules[i].next <= now {
+        for i in schedules.indices where schedules[i].on && schedules[i].effectiveNext <= now {
             let t = schedules[i]
-            if let chat = t.chat {
-                // A check-in waits for its chat to be free; a deleted chat ends it.
-                guard let s = sessions.first(where: { $0.id == chat }) else { schedules[i].on = false; ran = true; continue }
-                if s.isWorking || !s.sideRuns.isEmpty { continue }
+            if t.history?.first?.result == .running { continue }
+            if t.isReminder || t.reminderChat != nil {
+                let id = t.reminderChat
+                let valid = id == nil || sessions.contains { s in
+                    s.id == id && s.messages.contains(where: { $0.id == t.reminderMessage })
+                }
+                schedules[i].record(ScheduleRun(date: now, session: id, message: t.reminderMessage, result: valid ? .reminded : .missed))
+                if !valid { schedules[i].on = false }
+                saveSchedules()
+                if valid {
+                    notify(title: t.title, body: id == nil ? "Reminder" : "Open message", session: id, message: t.reminderMessage, kind: .schedule)
+                }
+            } else if let chat = t.chat {
+                guard let s = sessions.first(where: { $0.id == chat }) else {
+                    schedules[i].on = false; saveSchedules(); continue
+                }
+                guard canCheckIn(s) else { continue }
+                schedules[i].record(ScheduleRun(date: now, session: chat, result: .running))
+                saveSchedules()
                 checkIn(t, in: s)
-                schedules[i].lastRun = now
-                if let next = t.following(after: now) { schedules[i].next = next } else { schedules[i].on = false }
-                ran = true
-                continue
-            }
-            if t.isReminder {
-                notify(title: t.title, body: "Reminder")
             } else {
                 let s = Session(record: SessionRecord(id: UUID(), title: t.title, updated: now, messages: [], claudeSessionId: nil,
                                                       model: t.model, effort: defaultEffort, folder: t.folder ?? scratch.path, unread: true))
                 s.titled = true
                 s.access = .acceptEdits
                 s.scheduled = true
+                schedules[i].record(ScheduleRun(date: now, session: s.id, result: .running))
+                saveSchedules()
                 sessions.insert(s, at: 0)
                 send(t.prompt ?? t.title, in: s)
             }
-            schedules[i].lastRun = now
-            if let next = t.following(after: now) { schedules[i].next = next } else { schedules[i].on = false }
-            ran = true
         }
-        if ran { saveSchedules() }
     }
 
-    func notify(title: String, body: String, session: UUID? = nil) {
+    func canCheckIn(_ s: Session) -> Bool {
+        !s.isWorking && s.sideRuns.isEmpty && s.turns.isEmpty && s.queued.isEmpty &&
+        !s.needsYou && s.plan?.live != true && s.plan?.phase != .proposed &&
+        s.linkedAsk == nil && s.replying == nil && !s.deleted
+    }
+
+    func recordScheduledReply(_ s: Session, error: String?, stopped: Bool) {
+        guard let i = schedules.firstIndex(where: {
+            $0.history?.first?.session == s.id && $0.history?.first?.result == .running
+        }) else { return }
+        schedules[i].history?[0].message = s.messages.last?.id
+        schedules[i].history?[0].result = stopped ? .stopped : error == nil ? .finished : .failed
+        saveSchedules()
+        if s.scheduled && !stopped {
+            notify(title: s.title, body: error == nil ? "Task complete" : "Task failed", session: s.id,
+                   message: s.messages.last?.id, kind: .schedule)
+        }
+    }
+
+    func notify(title: String, body: String, session: UUID? = nil, message: UUID? = nil, kind: AlertKind = .completion) {
+        if let session, Workspace.shared.index.alerts[session]?.permits(kind) == false { return }
+        let defaults = UserDefaults.standard
+        if kind == .completion && !defaults.bool(forKey: "notifyCompletions") { return }
+        if kind == .failure, defaults.object(forKey: "notifyFailures") as? Bool == false { return }
+        if kind == .request, defaults.object(forKey: "notifyRequests") as? Bool == false { return }
+        if kind == .schedule, defaults.object(forKey: "notifySchedules") as? Bool == false { return }
         lastNotification = (title, body)
         guard Bundle.main.bundleIdentifier != nil else { return }   // notifications need the app bundle
         let c = UNMutableNotificationContent()
@@ -199,6 +288,7 @@ extension AppModel {
         c.body = body
         c.sound = .default
         if let session { c.userInfo = ["session": session.uuidString] }   // clicking it opens that chat
+        if let message { c.userInfo["message"] = message.uuidString }
         UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: UUID().uuidString, content: c, trigger: nil))
     }
 
@@ -208,7 +298,7 @@ extension AppModel {
         // to miss while you read further up.
         let side = s.sideRuns.reduce(0) { $0 + $1.approvals.count + $1.questions.count }
         guard s.approvals.count + s.questions.count + s.plans.count + side == 1 else { return }
-        notify(title: title, body: [what, s.title].filter { !$0.isEmpty }.joined(separator: " · "), session: s.id)
+        notify(title: title, body: [what, s.title].filter { !$0.isEmpty }.joined(separator: " · "), session: s.id, kind: .request)
     }
 
     // MARK: Running when closed
@@ -222,7 +312,7 @@ extension AppModel {
     /// due, sets the agent for the one after, and closes again. Off: no agent.
     func updateWake() {
         let live = Bundle.main.bundleIdentifier != nil   // the app itself; test kits only write the file
-        let next = schedules.filter(\.on).map(\.next).min()
+        let next = schedules.filter(\.on).map(\.effectiveNext).min()
         guard runWhenClosed, let next else {
             if FileManager.default.fileExists(atPath: wakeFile.path) {
                 if live { _ = Git.spawn(["/bin/launchctl", "bootout", "gui/\(getuid())/\(Self.wakeLabel)"], env: [:]) }
@@ -322,6 +412,7 @@ struct SchedulesView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
                     RunWhenClosedRow()
+                    RemovedScheduleNotice()
                     if let e = model.editing {
                         ScheduleEditor(task: e).id(e.id)
                     }
@@ -333,7 +424,7 @@ struct SchedulesView: View {
                         }
                         .frame(maxWidth: 420).frame(maxWidth: .infinity).padding(.top, 80)
                     }
-                    ForEach(model.schedules.sorted { $0.next < $1.next }) { t in ScheduleRow(task: t) }
+                    ForEach(model.schedules.sorted { $0.effectiveNext < $1.effectiveNext }) { t in ScheduleRow(task: t) }
                 }
                 .frame(maxWidth: 720).padding(24).frame(maxWidth: .infinity)
             }
@@ -365,38 +456,15 @@ private struct RunWhenClosedRow: View {
     }
 }
 
-private struct ScheduleRow: View {
-    @Environment(AppModel.self) private var model
-    let task: ScheduledTask
-
-    var body: some View {
-        HStack(spacing: 12) {
-            Image(systemName: task.isReminder ? "bell" : "clock").font(.system(size: 13)).foregroundStyle(Palette.text2).frame(width: 16)
-            VStack(alignment: .leading, spacing: 0) {
-                Text(task.title).font(Fonts.smallStrong).foregroundStyle(Palette.text)
-                Text(task.when + " · " + (task.isReminder ? "Reminder" : ModelChoice.displayName(nil, fallback: task.model)))
-                    .font(Fonts.small).foregroundStyle(Palette.text2)
-            }
-            Spacer()
-            QuietButton(icon: nil, label: "Edit", color: Palette.text2) { model.editing = task }
-            QuietButton(icon: "trash", label: "Delete", color: Palette.text2) { model.removeSchedule(task) }
-            Switch(on: Binding(get: { task.on }, set: { var t = task; t.on = $0
-                if $0, t.next < Date() { t.next = t.following() ?? Date().addingTimeInterval(3600) }
-                model.updateSchedule(t) }))
-        }
-        .padding(.horizontal, 16).padding(.vertical, 12)
-        .background(Palette.surface, in: RoundedRectangle(cornerRadius: 12))
-        .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Palette.border))
-    }
-}
-
 /// Make or change a task: title, what to do (empty = just remind me), when, how often, which model.
 private struct ScheduleEditor: View {
     @Environment(AppModel.self) private var model
     @StateObject private var t: Box<ScheduledTask>
     private let isNew: Bool
+    private let original: ScheduledTask
 
     init(task: ScheduledTask) {
+        original = task
         _t = StateObject(wrappedValue: Box(task))
         isNew = !AppModel.shared.schedules.contains { $0.id == task.id }
     }
@@ -407,12 +475,14 @@ private struct ScheduleEditor: View {
             field("Title") {
                 TextField("Morning brief", text: $t.value.title).textFieldStyle(.plain).font(Fonts.small).foregroundStyle(Palette.text)
             }
-            field("What to do (leave empty for a plain reminder)") {
-                TextField("Summarise my unread email and list what needs a reply", text: Binding(get: { t.value.prompt ?? "" }, set: { t.value.prompt = $0 }), axis: .vertical)
-                    .textFieldStyle(.plain).font(Fonts.small).foregroundStyle(Palette.text).lineLimit(2...6)
+            if original.reminderChat == nil {
+                field(original.chat == nil ? "What to do (leave empty for a plain reminder)" : "What to check") {
+                    TextField("Summarise my unread email and list what needs a reply", text: Binding(get: { t.value.prompt ?? "" }, set: { t.value.prompt = $0 }), axis: .vertical)
+                        .textFieldStyle(.plain).font(Fonts.small).foregroundStyle(Palette.text).lineLimit(2...6)
+                }
             }
             HStack(spacing: 12) {
-                field("First time") {
+                field("Next time") {
                     DatePicker("", selection: $t.value.next).labelsHidden().datePickerStyle(.field)
                 }
                 field("Repeat") {
@@ -421,11 +491,13 @@ private struct ScheduleEditor: View {
                     }
                     .labelsHidden()
                 }
-                field("Model") {
-                    Picker("", selection: $t.value.model) {
-                        ForEach(ModelChoice.claude + ModelChoice.gpt) { Text($0.name).tag($0.id) }
+                if !t.value.isReminder && original.chat == nil && original.reminderChat == nil {
+                    field("Model") {
+                        Picker("", selection: $t.value.model) {
+                            ForEach(ModelChoice.claude + ModelChoice.gpt + ModelChoice.grok) { Text($0.name).tag($0.id) }
+                        }
+                        .labelsHidden()
                     }
-                    .labelsHidden()
                 }
             }
             HStack(spacing: 8) {
@@ -433,10 +505,15 @@ private struct ScheduleEditor: View {
                     var v = t.value
                     v.title = v.title.trimmingCharacters(in: .whitespacesAndNewlines)
                     guard !v.title.isEmpty else { return }
-                    v.on = true
-                    if isNew { model.addSchedule(v) } else { model.updateSchedule(v) }
+                    guard original.chat == nil || !v.isReminder else { return }
+                    if isNew { model.addSchedule(v) }
+                    else if var current = model.schedules.first(where: { $0.id == original.id }) {
+                        current.apply(v, original: original)
+                        model.updateSchedule(current)
+                    }
                     model.editing = nil
                 }
+                .disabled((original.chat != nil && t.value.isReminder) || t.value.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 SecondaryButton(label: "Cancel") { model.editing = nil }
             }
         }

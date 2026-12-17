@@ -35,6 +35,7 @@ struct Approval: Identifiable, Equatable {
     let summary: String       // the command, or the file it touches
     let input: Data           // the tool input as sent, passed back untouched when allowed
     var why: String? = nil    // the model's own words for what it's for
+    var action: RuleAction? = nil
     /// What it wants, in plain words: "publish your code", "install packages".
     var plain: String {
         switch tool {
@@ -126,7 +127,7 @@ enum Access: String, CaseIterable, Codable {
         case .acceptEdits: "Edits files on its own; asks before commands"
         case .plan: "Reads and plans; changes nothing"
         case .auto: "Does safe steps on its own; asks for risky ones"
-        case .full: "Never asks. Only for folders you trust"
+        case .full: "Skips tool approvals. Only for folders you trust"
         }
     }
 }
@@ -499,7 +500,7 @@ final class ClaudeEngine {
                     if let id = obj["uuid"] as? String { read.append(id.lowercased()) }
                     continue
                 }
-                events += Self.parse(obj)
+                events += Self.parse(obj, folder: folder)
             }
         }
         guard !events.isEmpty || !read.isEmpty else { return }
@@ -552,7 +553,7 @@ final class ClaudeEngine {
         DispatchQueue.main.asyncAfter(deadline: .now() + (expectingReplies ? 3600 : 300), execute: work)
     }
 
-    static func parse(_ d: [String: Any]) -> [EngineEvent] {
+    static func parse(_ d: [String: Any], folder: URL? = nil) -> [EngineEvent] {
         switch d["type"] as? String {
         case "system":
             if d["subtype"] as? String == "init", let id = d["session_id"] as? String {
@@ -687,7 +688,8 @@ final class ClaudeEngine {
                 : (input["command"] as? String) ?? (input["file_path"] as? String).map { URL(fileURLWithPath: $0).lastPathComponent }
                 ?? (input["url"] as? String) ?? (r["description"] as? String) ?? tool)
             return [.approval(Approval(id: id, tool: tool, summary: summary, input: (try? JSONSerialization.data(withJSONObject: input)) ?? Data("{}".utf8),
-                                       why: tool == "Bash" ? input["description"] as? String : nil))]
+                                       why: tool == "Bash" ? input["description"] as? String : nil,
+                                       action: folder.flatMap { RuleAction.make(tool, input, folder: $0) }))]
         case "control_cancel_request":
             if let id = d["request_id"] as? String { return [.approvalCancelled(id)] }
         case "rate_limit_event":
@@ -832,7 +834,7 @@ final class ClaudeEngine {
     /// and the user's own instructions from Settings.
     static var systemNote: String {
         var note = displayNote + "\n\n" + scheduleNote
-        let mine = (UserDefaults.standard.string(forKey: "instructions") ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let mine = UserProfile.instructions()
         if !mine.isEmpty { note += "\n\nThe user's own instructions, for every chat:\n" + mine }
         return note + "\n\n" + SharedMemory.shared.note
     }
@@ -931,8 +933,10 @@ enum Titler {
 
     /// Only its own one-line instruction: your settings, rules, plugins and agents are for the work, not for naming it,
     /// and reading them made each call about 4,000 tokens longer. `plain`: the usual way, for a sign-in that lives in settings.
-    static func arguments(_ prompt: String, plain: Bool = false) -> [String] {
-        ["-p", prompt, "--model", "haiku", "--tools", "", "--strict-mcp-config", "--no-session-persistence", "--output-format", "json"]
+    static func arguments(_ prompt: String? = nil, plain: Bool = false) -> [String] {
+        ["-p"] + (prompt.map { [$0] } ?? []) +
+        ["--model", "haiku", "--tools", "", "--strict-mcp-config", "--no-session-persistence",
+         "--safe-mode", "--disable-slash-commands", "--output-format", "json"]
             + (plain ? [] : ["--setting-sources", "", "--system-prompt", role])
     }
 
@@ -948,13 +952,18 @@ enum Titler {
         for plain in [false, true] {
             let p = Process()
             p.executableURL = exe
-            p.arguments = arguments(prompt, plain: plain)
+            p.arguments = arguments(plain: plain)
             p.currentDirectoryURL = folder
-            let out = Pipe()
-            p.standardInput = FileHandle.nullDevice
+            let out = Pipe(), input = Pipe()
+            p.standardInput = input
             p.standardOutput = out
             p.standardError = FileHandle.nullDevice
-            guard (try? p.run()) != nil else { return nil }
+            let writer = input.fileHandleForWriting
+            guard fcntl(writer.fileDescriptor, F_SETNOSIGPIPE, 1) != -1, (try? p.run()) != nil else { return nil }
+            DispatchQueue.global(qos: .utility).async {
+                defer { try? writer.close() }
+                try? writer.write(contentsOf: Data(prompt.utf8))
+            }
             let data = out.fileHandleForReading.readDataToEndOfFile()
             p.waitUntilExit()
             if p.terminationStatus == 0, let r = read(data) { return r }
@@ -995,7 +1004,7 @@ extension Titler {
             """
             let r = call(prompt, folder: folder)
             var raw = r?.text ?? ""
-            if let a = raw.firstIndex(of: "{"), let b = raw.lastIndex(of: "}") { raw = String(raw[a...b]) }
+            if let a = raw.firstIndex(of: "{"), let b = raw.lastIndex(of: "}"), a < b { raw = String(raw[a...b]) }
             let d = (try? JSONSerialization.jsonObject(with: Data(raw.utf8))) as? [String: Any]
             let now = (d?["now"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             let steps = (d?["done"] as? [String] ?? []).prefix(5).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }

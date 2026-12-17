@@ -46,11 +46,20 @@ struct TeamPlan: Codable, Equatable {
 }
 
 /// "Claude handed GPT 'Write tests'": a step starting.
-struct PlanPass: Codable, Equatable { var from: String; var to: String; var step: String }
+struct PlanPass: Codable, Equatable {
+    var from: String
+    var to: String
+    var step: String
+    var stepID: UUID? = nil
+}
 
 /// One card from the team: what was done, what was decided, and what needs you.
 struct TeamReport: Codable, Equatable {
-    struct Line: Codable, Equatable, Hashable { var model: String; var text: String }
+    struct Line: Codable, Equatable, Hashable {
+        var model: String
+        var text: String
+        var stepID: UUID? = nil
+    }
     var final: Bool
     var done: [Line]
     var decided: [Line]
@@ -58,6 +67,7 @@ struct TeamReport: Codable, Equatable {
     var minutes: Int
     var stepsDone: Int
     var stepsTotal: Int
+    var stepIDs: [UUID]? = nil
 }
 
 extension TeamPlan {
@@ -297,17 +307,19 @@ extension AppModel {
         p.reported = p.doneCount
         s.plan = p
         save(s)
-        if selectedId != s.id || !NSApp.isActive { notify(title: s.title, body: "The team finished: \(p.doneCount) of \(p.steps.count) steps") }
+        if selectedId != s.id || !NSApp.isActive {
+            notify(title: "Meldryn", body: "Your team report is ready.", session: s.id, message: s.messages.last?.id, kind: .completion)
+        }
     }
 
     private func report(_ p: TeamPlan, steps: [TeamPlan.Step], final: Bool, asks: [TeamReport.Line], in s: Session) -> ChatMessage {
         let model = { (st: TeamPlan.Step) in self.member(st.owner, in: s)?.model ?? s.model }
-        let done = steps.compactMap { st in st.done.map { TeamReport.Line(model: model(st), text: $0) } }
-        let decided = steps.flatMap { st in (st.decided ?? []).map { TeamReport.Line(model: model(st), text: $0) } }
+        let done = steps.compactMap { st in st.done.map { TeamReport.Line(model: model(st), text: $0, stepID: st.id) } }
+        let decided = steps.flatMap { st in (st.decided ?? []).map { TeamReport.Line(model: model(st), text: $0, stepID: st.id) } }
         let since = final ? p.started : (s.messages.last { $0.report != nil }?.date ?? p.started)
         let minutes = max(1, Int(Date().timeIntervalSince(since ?? Date()) / 60))
         var m = ChatMessage(author: .notice, text: final ? "The team finished" : "Update from the team")
-        m.report = TeamReport(final: final, done: done, decided: decided, asks: asks, minutes: minutes, stepsDone: p.doneCount, stepsTotal: p.steps.count)
+        m.report = TeamReport(final: final, done: done, decided: decided, asks: asks, minutes: minutes, stepsDone: p.doneCount, stepsTotal: p.steps.count, stepIDs: steps.map(\.id))
         return m
     }
 }
@@ -323,7 +335,7 @@ struct PlanPin: View {
     var body: some View {
         if let p = session.plan, p.live {
             VStack(alignment: .leading, spacing: 4) {
-                Button { withAnimation(.easeOut(duration: 0.15)) { open.value.toggle() } } label: {
+                Button { withAnimation(Motion.reduced ? nil : .easeOut(duration: 0.15)) { open.value.toggle() } } label: {
                     HStack(spacing: 8) {
                         Circle().stroke(Palette.surface2, lineWidth: 2)
                             .overlay(Circle().trim(from: 0, to: p.steps.isEmpty ? 0 : CGFloat(p.doneCount) / CGFloat(p.steps.count))
@@ -341,8 +353,15 @@ struct PlanPin: View {
                 }
                 .buttonStyle(.plain)
                 if open.value {
-                    ForEach(p.steps) { st in PlanStepRow(session: session, step: st, live: true) }
-                        .animation(Motion.settle, value: p.steps.map(\.state))
+                    ScrollView {
+                        VStack(spacing: 4) {
+                            ForEach(p.steps) { st in
+                                PlanStepRow(session: session, step: st, live: true) { open.value = false }
+                            }
+                        }.animation(Motion.settle, value: p.steps.map(\.state))
+                    }
+                    .frame(height: min(174, CGFloat(p.steps.count * 34)))
+                    .scrollBounceBehavior(.basedOnSize)
                     HStack(spacing: 12) {
                         Spacer()
                         if p.phase == .paused {
@@ -408,6 +427,7 @@ struct PlanStepRow: View {
     let session: Session
     let step: TeamPlan.Step
     let live: Bool
+    var onJump: (() -> Void)? = nil
     @StateObject private var hover = Box(false)
 
     var body: some View {
@@ -427,7 +447,19 @@ struct PlanStepRow: View {
                 }
             }
             .frame(width: 16)
-            Text(step.text).font(Fonts.panel).foregroundStyle(step.state == .done ? Palette.text2 : Palette.text).lineLimit(2)
+            if live, let destination = destination {
+                Button {
+                    onJump?()
+                    session.jumpTarget = destination
+                } label: {
+                    HStack(spacing: 5) {
+                        Text(step.text).lineLimit(1)
+                        Image(systemName: "arrow.up.right").font(.system(size: 10, weight: .medium))
+                    }.font(Fonts.panel).foregroundStyle(Palette.text).contentShape(Rectangle())
+                }.buttonStyle(.plain).help("Jump to this step")
+            } else {
+                Text(step.text).font(Fonts.panel).foregroundStyle(Palette.text).lineLimit(live ? 1 : 2)
+            }
             if let tag {
                 Text(tag).font(.custom("Geist", size: 11).weight(.medium)).foregroundStyle(Palette.text2)
                     .padding(.horizontal, 6).frame(height: 18).background(Palette.surface2, in: RoundedRectangle(cornerRadius: 4))
@@ -474,6 +506,12 @@ struct PlanStepRow: View {
                 Button("Start at once with the step before") { model.editPlan(session) { p in p.steps[i].needs = p.needs(i - 1) } }
             }
         }
+    }
+
+    private var destination: UUID? {
+        if step.state == .done { return session.messages.last { $0.step == step.id }?.id }
+        guard step.state == .working else { return nil }
+        return session.messages.last { $0.pass?.stepID == step.id }?.id
     }
 
     private func state(_ waiting: Bool) -> String {
@@ -545,7 +583,7 @@ struct PlanProposal: View {
 // MARK: In the chat
 
 /// Work passed from one model to another: who to whom, what for, and how it's going. Opens to what went
-/// over and what came back. Finished ones fold to a line once something newer is going on.
+/// over and what came back.
 struct PassLine: View {
     @Environment(AppModel.self) private var model
     let session: Session
@@ -554,10 +592,24 @@ struct PassLine: View {
     @StateObject private var open = Box(false)
 
     private var step: TeamPlan.Step? {
-        session.plan?.steps.first { $0.text == pass.step && model.member($0.owner, in: session)?.model == pass.to }
+        guard let plan = session.plan else { return nil }
+        if let id = pass.stepID {
+            guard let st = plan.steps.first(where: { $0.id == id }) else { return nil }
+            guard session.messages.last(where: { $0.pass?.stepID == id })?.id == message.id else { return nil }
+            return st
+        }
+        if let proposed = plan.proposedIn, let start = session.messages.firstIndex(where: { $0.id == proposed }),
+           !session.messages[start...].contains(where: { $0.id == message.id }) { return nil }
+        let matching = plan.steps.filter { $0.text == pass.step && model.member($0.owner, in: session)?.model == pass.to }
+        return matching.count == 1 ? matching.first : nil
     }
-    private var latest: Bool { session.messages.last { $0.pass != nil }?.id == message.id }
-    private var got: Handoff? { step.flatMap { st in session.messages.first { $0.step == st.id }?.handoff } }
+    private var reply: ChatMessage? {
+        guard let id = pass.stepID ?? step?.id else { return nil }
+        guard let i = session.messages.lastIndex(where: { $0.step == id && $0.speaker == pass.to }),
+              pass.stepID == nil || session.messages[..<i].last(where: { $0.pass?.stepID == id })?.id == message.id else { return nil }
+        return session.messages[i]
+    }
+    private var got: Handoff? { reply?.handoff }
     private var took: String? {
         guard let a = step?.started, let b = step?.ended else { return nil }
         return PlanStepRow.took(b.timeIntervalSince(a))
@@ -565,9 +617,9 @@ struct PassLine: View {
 
     var body: some View {
         let own = pass.from == pass.to
-        let small = !open.value && (own || step == nil || step?.state == .done && !latest)
+        let small = !open.value
         VStack(alignment: .leading, spacing: 6) {
-            Button { withAnimation(.easeOut(duration: 0.15)) { open.value.toggle() } } label: {
+            Button { withAnimation(Motion.reduced ? nil : .easeOut(duration: 0.15)) { open.value.toggle() } } label: {
                 VStack(alignment: .leading, spacing: 6) {
                     HStack(spacing: 8) {
                         if own { face(pass.to, named: true); Text("started").font(Fonts.small).foregroundStyle(Palette.text3) }
@@ -579,7 +631,7 @@ struct PassLine: View {
                         if small { Text(pass.step).font(Fonts.panel).foregroundStyle(Palette.text2).lineLimit(1) }
                         Spacer(minLength: 8)
                         state
-                        if step?.state == .done || got != nil {
+                        if step?.state == .done || reply != nil {
                             Image(systemName: "chevron.right").font(.system(size: 9, weight: .semibold)).foregroundStyle(Palette.text3)
                                 .rotationEffect(.degrees(open.value ? 90 : 0))
                         }
@@ -592,8 +644,13 @@ struct PassLine: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            if open.value, step?.state == .done || got != nil {
+            if open.value, step?.state == .done || reply != nil {
                 Rectangle().fill(Palette.border).frame(height: 1).padding(.vertical, 4)
+                if let reply {
+                    Button { session.jumpTarget = reply.id } label: {
+                        Label("View reply", systemImage: "arrow.up.right")
+                    }.buttonStyle(.plain).font(Fonts.smallStrong).foregroundStyle(Palette.accent)
+                }
                 if let got {
                     label("Passed over")
                     line("text.bubble", "\(got.messages) \(got.messages == 1 ? "message" : "messages")" + (got.from.isEmpty ? "" : " from " + ListFormatter.localizedString(byJoining: got.from)))
@@ -611,7 +668,13 @@ struct PassLine: View {
         .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(small ? .clear : waiting ? Palette.amber : Palette.border))
     }
 
-    private var waiting: Bool { step?.state == .working && session.needsYou }
+    private var waiting: Bool {
+        guard let step, step.state == .working else { return false }
+        if let run = session.sideRuns.first(where: { $0.step == step.id }) {
+            return !run.approvals.isEmpty || !run.questions.isEmpty
+        }
+        return !session.approvals.isEmpty || !session.questions.isEmpty || !session.plans.isEmpty
+    }
 
     @ViewBuilder private var state: some View {
         switch step?.state {
@@ -655,7 +718,7 @@ struct FoldedStep<Full: View>: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             VStack(alignment: .leading, spacing: 0) {
-                Button { withAnimation(.easeOut(duration: 0.15)) { open.value.toggle() } } label: {
+                Button { withAnimation(Motion.reduced ? nil : .easeOut(duration: 0.15)) { open.value.toggle() } } label: {
                     HStack(alignment: .top, spacing: 10) {
                         Avatar(provider: Provider.of(message.speaker ?? ""), size: 20)
                         VStack(alignment: .leading, spacing: 2) {
@@ -707,6 +770,7 @@ struct ReportCard: View {
     let report: TeamReport
     @StateObject private var found = Box<[MadePicture]?>(nil)
     @StateObject private var every = Box(false)
+    @StateObject private var filter = Box<String?>(nil)
     @StateObject private var width = Box<CGFloat>(648)   // inside the card, in a full-width chat
 
     var body: some View {
@@ -715,14 +779,16 @@ struct ReportCard: View {
                 Image(systemName: report.final ? "checkmark" : "waveform.path.ecg").font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(report.final ? Palette.green : Palette.text)
                 Text(report.final ? "Done" : "Update from the team").font(Fonts.bodyStrong).foregroundStyle(Palette.text)
-                Text("\(report.stepsDone) of \(report.stepsTotal) steps · \(report.minutes) min").font(Fonts.small).foregroundStyle(Palette.text3)
+                Text("\(report.stepsDone) of \(report.stepsTotal) steps · \(report.minutes) min")
+                    .font(Fonts.small).foregroundStyle(Palette.text3).lineLimit(1)
                 Spacer(minLength: 0)
+                reportTools
             }
             .background(GeometryReader { g in Color.clear
                 .onAppear { width.value = g.size.width }
                 .onChange(of: g.size.width) { _, w in width.value = w } })
-            if !report.done.isEmpty { section(report.final ? "What you have now" : "Done", report.done) }
-            if !report.decided.isEmpty { section("Decided", report.decided) }
+            section(report.final ? "What you have now" : "Done", report.done)
+            section("Decided", report.decided)
             if !report.asks.isEmpty { needs }
             if report.final {
                 // The whole team's work, so the page is here whoever started it.
@@ -750,10 +816,50 @@ struct ReportCard: View {
         .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Palette.border))
     }
 
-    /// Everything said since the last finished report: this plan's work.
+    private var replies: [ChatMessage] {
+        let ids = report.stepIDs.map { Set($0) }
+        return work.filter { m in
+            guard let id = m.step else { return false }
+            return ids?.contains(id) ?? true
+        }
+    }
+
+    @ViewBuilder private var reportTools: some View {
+        let names = Set((report.done + report.decided).map(\.model)).sorted()
+        if names.count > 1 {
+            Menu {
+                Button("All teammates") { filter.value = nil }
+                ForEach(names, id: \.self) { name in
+                    Button(ModelChoice.short(name)) { filter.value = name }
+                }
+            } label: {
+                if let name = filter.value { Text(ModelChoice.short(name)).font(Fonts.smallStrong) }
+                else { Image(systemName: "line.3.horizontal.decrease.circle") }
+            }
+            .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+            .help("Filter updates by teammate").accessibilityLabel("Filter updates by teammate")
+        }
+        let available = replies.filter { filter.value == nil || $0.speaker == filter.value }
+        if !available.isEmpty {
+            Menu {
+                ForEach(available) { m in
+                    let action = report.done.first { $0.stepID == m.step }?.text ?? m.text
+                    Button(m.agent + " · " + String(action.prefix(72))) { session.jumpTarget = m.id }
+                }
+            } label: {
+                Image(systemName: "list.bullet")
+            }
+            .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+            .help("Jump to a step").accessibilityLabel("Jump to a step")
+        }
+    }
+
     private var work: ArraySlice<ChatMessage> {
         let end = session.messages.firstIndex { $0.id == message.id } ?? session.messages.endIndex
-        let since = session.messages[..<end].lastIndex { $0.report?.final == true }.map { $0 + 1 } ?? 0
+        var since = session.messages[..<end].lastIndex { $0.report?.final == true }.map { $0 + 1 } ?? 0
+        if let start = session.messages[since..<end].lastIndex(where: { $0.planned == true }) {
+            since = session.messages[since..<start].lastIndex { $0.author == .you } ?? start
+        }
         return session.messages[since..<end]
     }
 
@@ -777,7 +883,7 @@ struct ReportCard: View {
                 }
             }
             if all.count > list.count {
-                Button("and \(all.count - list.count) more") { withAnimation(.easeOut(duration: 0.15)) { every.value = true } }
+                Button("and \(all.count - list.count) more") { withAnimation(Motion.reduced ? nil : .easeOut(duration: 0.15)) { every.value = true } }
                     .buttonStyle(.plain).font(Fonts.smallStrong).foregroundStyle(Palette.text2).hand()
             }
         }
@@ -791,13 +897,26 @@ struct ReportCard: View {
         .frame(width: wide, alignment: .leading)
     }
 
-    private func section(_ title: String, _ lines: [TeamReport.Line]) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text(title).font(Fonts.smallStrong).foregroundStyle(Palette.text3)
-            ForEach(lines, id: \.self) { l in
-                HStack(alignment: .top, spacing: 10) {
-                    Avatar(provider: Provider.of(l.model), size: 18).padding(.top, 1)
-                    Text(l.text).font(Fonts.panel).foregroundStyle(Palette.reading).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+    @ViewBuilder private func section(_ title: String, _ lines: [TeamReport.Line]) -> some View {
+        let visible = lines.filter { filter.value == nil || $0.model == filter.value }
+        if !visible.isEmpty {
+            let targets = replies
+            VStack(alignment: .leading, spacing: 6) {
+                Text(title).font(Fonts.smallStrong).foregroundStyle(Palette.text3)
+                ForEach(visible.indices, id: \.self) { i in
+                    let line = visible[i]
+                    HStack(alignment: .top, spacing: 10) {
+                        Avatar(provider: Provider.of(line.model), size: 18).padding(.top, 1)
+                        Text(line.text).font(Fonts.panel).foregroundStyle(Palette.reading)
+                            .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+                        if let id = line.stepID, let target = targets.first(where: { $0.step == id }) {
+                            Button { session.jumpTarget = target.id } label: {
+                                Image(systemName: "arrow.up.right").font(.system(size: 11, weight: .medium))
+                                    .frame(width: 20, height: 20)
+                            }.buttonStyle(.plain).foregroundStyle(Palette.text2)
+                                .help("Jump to \(target.agent)’s reply").accessibilityLabel("Jump to \(target.agent)’s reply")
+                        }
+                    }
                 }
             }
         }
@@ -839,8 +958,7 @@ struct ReportCard: View {
 
     /// Files the plan's steps changed, and what the team spent.
     @ViewBuilder private var totals: some View {
-        let stepIds = Set(session.plan?.steps.map(\.id) ?? [])
-        let msgs = session.messages.filter { $0.step.map(stepIds.contains) ?? false }
+        let msgs = replies
         let edits = msgs.flatMap { $0.steps ?? [] }.filter { $0.kind == .edit }
         let files = Set(edits.compactMap { $0.detail ?? $0.title })
         let added = edits.reduce(0) { $0 + ($1.added ?? 0) }, removed = edits.reduce(0) { $0 + ($1.removed ?? 0) }

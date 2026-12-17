@@ -51,7 +51,7 @@ final class Meter {
         return Reading(provider: s.provider.rawValue, model: s.model, effort: s.effort, role: m?.role, ready: ready,
                        prep: since(handed) ?? 0, first: since(first), text: since(text), total: since(Date()) ?? 0,
                        tools: ((tools + (self.since.map { Date().timeIntervalSince($0) } ?? 0)) * 1000).rounded() / 1000, steps: steps.count,
-                       read: t?.read, cached: t?.cached, made: t?.made, written: t?.written, thought: t?.thought,
+                       read: t?.read, cached: t?.reportedCache, made: t?.made, written: t?.written, thought: t?.thought,
                        handoff: m?.handoff?.tokens, outcome: outcome)
     }
 }

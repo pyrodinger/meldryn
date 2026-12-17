@@ -30,24 +30,49 @@ struct HarnessApp: App {
         .commands {
             CommandGroup(replacing: .appInfo) { Button("About Meldryn") { BuildInfo.about() } }
             CommandGroup(after: .appInfo) { CheckForUpdatesItem() }
+            CommandGroup(replacing: .appSettings) {
+                Button("Settings…") { model.openSettings() }.keyboardShortcut(",").disabled(model.showSetup || model.showSettings)
+            }
             CommandGroup(replacing: .newItem) {
-                Button("New Session") { model.newSession() }.keyboardShortcut("n")
+                Button("New Chat") { model.newSession() }.keyboardShortcut("n").disabled(model.showSetup || model.showSettings)
             }
             CommandGroup(after: .sidebar) {
-                Button(model.showDetails ? "Hide Details" : "Show Details") { model.showDetails.toggle() }.keyboardShortcut("i")
-                Button("Terminal") { model.showDetails && model.panelTab == .terminal ? (model.panelTab = .overview) : model.openPanel(.terminal) }.keyboardShortcut("`", modifiers: .control)
-                Button("Browser") { model.showDetails && model.panelTab == .browser ? (model.panelTab = .overview) : model.openPanel(.browser) }.keyboardShortcut("b", modifiers: [.command, .shift])
+                Button("Search chats") { Workspace.shared.sheet = .search }.keyboardShortcut("k").disabled(model.showSetup || model.showSettings)
+                Button("Recent chats") { Workspace.shared.sheet = .recent }.keyboardShortcut(.tab, modifiers: .control).disabled(model.showSetup || model.showSettings)
+                Button("Quick actions") { Workspace.shared.sheet = .actions }.keyboardShortcut("p", modifiers: [.command, .shift]).disabled(model.showSetup || model.showSettings)
+                Divider()
+                Button(model.sidebarVisible ? "Hide Sidebar" : "Show Sidebar") { model.toggleSidebar() }.keyboardShortcut("s", modifiers: [.command, .control]).disabled(model.showSetup || model.showSettings)
+                Button(model.focusMode ? "Exit Focus Mode" : "Focus Mode") { model.focusMode.toggle() }.keyboardShortcut("f", modifiers: [.command, .shift]).disabled(model.showSetup || model.showSettings)
+                Button("Larger Text") { zoom(0.1) }.keyboardShortcut("+").disabled(model.showSetup || model.showSettings)
+                Button("Smaller Text") { zoom(-0.1) }.keyboardShortcut("-").disabled(model.showSetup || model.showSettings)
+                Button("Actual Size") { zoom(0) }.keyboardShortcut("0").disabled(model.showSetup || model.showSettings)
+                Divider()
+                Button(model.showDetails ? "Hide Details" : "Show Details") { model.showDetails.toggle() }.keyboardShortcut("i").disabled(model.showSetup || model.showSettings)
+                Button("Terminal") { model.showDetails && model.panelTab == .terminal ? (model.panelTab = .overview) : model.openPanel(.terminal) }.keyboardShortcut("`", modifiers: .control).disabled(model.showSetup || model.showSettings)
+                Button("Browser") { model.showDetails && model.panelTab == .browser ? (model.panelTab = .overview) : model.openPanel(.browser) }.keyboardShortcut("b", modifiers: [.command, .shift]).disabled(model.showSetup || model.showSettings)
             }
         }
-        Settings {
-            SettingsView().environment(accounts)
-        }
+    }
+
+    private func zoom(_ by: Double) {
+        let scale = UserDefaults.standard.object(forKey: "chatTextScale") as? Double ?? 1
+        UserDefaults.standard.set(by == 0 ? 1 : max(0.8, min(1.6, scale + by)), forKey: "chatTextScale")
     }
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
     var model: AppModel?
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+    @MainActor func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard model?.sessions.contains(where: { $0.isWorking || !$0.sideRuns.isEmpty }) == true ||
+            Terminals.sets.values.contains(where: { $0.tabs.contains { !$0.exited && !$0.atPrompt } }) else { return .terminateNow }
+        let alert = NSAlert()
+        alert.messageText = "Quit while work is running?"
+        alert.informativeText = "Running replies and terminal commands will stop. Queued messages will wait for you."
+        alert.addButton(withTitle: "Keep working")
+        alert.addButton(withTitle: "Quit")
+        return alert.runModal() == .alertSecondButtonReturn ? .terminateNow : .terminateCancel
+    }
     func applicationWillTerminate(_ notification: Notification) {
         model?.shutdownAll()
         Store.shared.flush()   // queued saves finish, and anything unsaved gets one more go, before quitting
@@ -73,14 +98,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
 
     /// Clicking a notification opens its chat.
     func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse, withCompletionHandler done: @escaping () -> Void) {
-        let model = AppModel.shared
-        if let id = (response.notification.request.content.userInfo["session"] as? String).flatMap(UUID.init(uuidString:)),
-           let s = model.sessions.first(where: { $0.id == id }) {
-            model.showSchedules = false
-            model.select(s)
-            NSApp.activate(ignoringOtherApps: true)
+        let info = response.notification.request.content.userInfo
+        let chat = (info["session"] as? String).flatMap(UUID.init(uuidString:))
+        let message = (info["message"] as? String).flatMap(UUID.init(uuidString:))
+        DispatchQueue.main.async {
+            let model = AppModel.shared
+            if let chat, let s = model.sessions.first(where: { $0.id == chat }) {
+                s.jumpTarget = message
+                model.select(s)
+                NSApp.activate(ignoringOtherApps: true)
+            }
+            done()
         }
-        done()
     }
 
     /// Shown even while Harness is in front, since it's about another chat.
@@ -92,35 +121,123 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
 struct RootView: View {
     @Environment(AppModel.self) private var model
 
+    @Environment(Accounts.self) private var accounts
+    @AppStorage("sidebarWidth") private var sidebarWidth = 232.0
+    @StateObject private var drag = Box<Double?>(nil)
+
+    private func checkSelectedModel() {
+        guard let s = model.selected, model.isPlaceholder(s), !model.showSetup,
+              !accounts.connected.contains(s.provider), !accounts.connected.isEmpty else { return }
+        let (choice, notice) = ModelPreferences.newChat(fixed: s.model, accounts: accounts.byProvider)
+        model.setModel(s, model: choice, effort: ModelPreferences.supportedEffort(choice))
+        model.banner = notice
+    }
+
     var body: some View {
-        HStack(spacing: 0) {
-            Sidebar().frame(width: 232)
+        @Bindable var app = model
+        @Bindable var workspace = Workspace.shared
+        GeometryReader { geo in
+            let details = model.showDetails && !model.focusMode && !model.showSchedules && workspace.page == nil
+            let width = min(sidebarWidth, max(200, geo.size.width - (details ? 850 : 540)))
+            let sidebar = model.sidebarVisible
             HStack(spacing: 0) {
-            if model.showSchedules {
-                SchedulesView()
-            } else if let s = model.selected {
-                ChatView(session: s).id(s.id)
-                if model.showDetails { DetailsPanel(session: s) }
-            } else {
-                VStack(spacing: 12) {
-                    Text("No session open").font(Fonts.bodyStrong).foregroundStyle(Palette.text)
-                    PrimaryButton(label: "New session", icon: "plus") { model.newSession() }
+                if sidebar {
+                    Sidebar().frame(width: width)
+                        .overlay(alignment: .trailing) {
+                            Color.clear.frame(width: 6).contentShape(Rectangle())
+                                .onHover { $0 ? NSCursor.resizeLeftRight.push() : NSCursor.pop() }
+                                .gesture(DragGesture(minimumDistance: 1, coordinateSpace: .global)
+                                    .onChanged { value in
+                                        if drag.value == nil { drag.value = width }
+                                        sidebarWidth = min(380, max(200, (drag.value ?? width) + value.translation.width))
+                                    }.onEnded { _ in drag.value = nil })
+                        }
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                VStack(spacing: 0) {
+                    if !sidebar {
+                        HStack {
+                            Button { model.toggleSidebar() } label: { Image(systemName: "sidebar.left") }
+                                .buttonStyle(.plain).accessibilityLabel("Show sidebar")
+                            Spacer()
+                            Button { model.newSession() } label: { Image(systemName: "square.and.pencil") }
+                                .buttonStyle(.plain).accessibilityLabel("New chat")
+                        }.padding(.leading, 80).padding(.trailing, 16).frame(height: 32)
+                    }
+                    if let notice = model.banner {
+                        HStack {
+                            Text(notice).font(Fonts.small).foregroundStyle(Palette.text2)
+                            if model.undoRule != nil { Button("Undo") { model.undoPermission() }.buttonStyle(.link) }
+                            Button { model.banner = nil } label: { Image(systemName: "xmark") }
+                                .buttonStyle(.plain).accessibilityLabel("Dismiss")
+                        }.padding(8)
+                    }
+                    HStack(spacing: 0) {
+                        if model.showSchedules { SchedulesView() }
+                        else if let page = workspace.page { WorkspacePageView(page: page) }
+                        else if let s = model.selected {
+                            ChatView(session: s).id(s.id)
+                            if details {
+                                DetailsPanel(session: s, maximumWidth: min(760, max(300, geo.size.width - (sidebar ? width : 0) - 510))).id(s.id)
+                            }
+                        } else {
+                            PrimaryButton(label: "New chat", icon: "plus") { model.newSession() }
+                        }
+                    }.frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+                .background(Palette.bg)
+                .clipShape(RoundedRectangle(cornerRadius: 10))
+                .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Palette.border).allowsHitTesting(false))
+                .padding(.vertical, 8).padding(.trailing, 8).padding(.leading, sidebar ? 0 : 8)
             }
-            }
-            // The open chat sits in its own panel, a step above the sidebar.
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(Palette.bg)
-            .clipShape(RoundedRectangle(cornerRadius: 10))
-            .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Palette.border).allowsHitTesting(false))
-            .padding(.vertical, 8).padding(.trailing, 8)
         }
         .background(Palette.sidebar)
         .overlay(alignment: .top) { StoreBanner() }
         .overlay { MenuLayer() }
         .overlay { PictureLayer() }
+        .disabled(model.showSetup || model.showSettings)
+        .allowsHitTesting(!model.showSetup && !model.showSettings)
+        .accessibilityHidden(model.showSetup || model.showSettings)
+        .overlay {
+            if model.showSetup {
+                SetupView(close: {
+                    model.showSetup = false
+                    if model.selected == nil { model.newSession() }
+                    checkSelectedModel()
+                    NotificationCenter.default.post(name: .focusComposer, object: nil)
+                })
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(Palette.bg)
+            } else if model.showSettings {
+                ZStack {
+                    Color.black.opacity(0.42).onTapGesture { model.showSettings = false }
+                    SettingsView(close: { model.showSettings = false }, setup: {
+                        model.showSetup = true
+                        model.showSettings = false
+                    })
+                    .contentShape(Rectangle())
+                    .sheet(isPresented: $app.showReport) { ReportPreview() }
+                }
+                .onAppear { NSApp.keyWindow?.makeFirstResponder(nil) }
+                .onDisappear {
+                    if !model.showSetup { NotificationCenter.default.post(name: .focusComposer, object: nil) }
+                }
+            }
+        }
         .ignoresSafeArea()
-        .onAppear { if model.sessions.isEmpty { model.newSession() } }
+        .onAppear {
+            guard !CommandLine.arguments.contains("--wake") else { return }
+            if !model.sessions.isEmpty || !model.trashed.isEmpty {
+                UserDefaults.standard.set(true, forKey: "setupComplete")
+            }
+            model.showSetup = SetupView.shouldPresent(completed: UserDefaults.standard.bool(forKey: "setupComplete"),
+                                                       hasChats: !model.sessions.isEmpty || !model.trashed.isEmpty, wake: false)
+            if model.selected == nil && !model.showSetup { model.newSession() }
+        }
+        .onChange(of: accounts.byProvider) {
+            model.refreshLimits(force: true)
+            ModelPreferences.refresh(accounts.byProvider)
+            checkSelectedModel()
+        }
+        .sheet(item: $workspace.sheet) { WorkspaceSheetView(sheet: $0).environment(model) }
     }
 }

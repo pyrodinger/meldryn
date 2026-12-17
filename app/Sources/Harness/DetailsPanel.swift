@@ -6,7 +6,9 @@ import SwiftUI
 struct DetailsPanel: View {
     @Environment(AppModel.self) private var model
     let session: Session
+    var maximumWidth: Double = 760
     @StateObject private var dragFrom = Box<Double?>(nil)
+    @StateObject private var showContext = Box(false)
 
     /// One scroll of sections, like Claude's; Browser, Terminal and Changes open in place with a way
     /// back. Its width is yours: drag the left edge. Nothing in it changes the width.
@@ -24,7 +26,7 @@ struct DetailsPanel: View {
                 }
             }
         }
-        .frame(width: model.panelWidth)
+        .frame(width: min(maximumWidth, model.panelWidth))
         .background(Palette.bg)
         .overlay(alignment: .leading) {
             Rectangle().fill(Palette.border).frame(width: 1)
@@ -36,7 +38,7 @@ struct DetailsPanel: View {
                             .onChanged { g in
                                 let start = dragFrom.value ?? model.panelWidth
                                 if dragFrom.value == nil { dragFrom.value = start }
-                                model.panelWidth = min(760, max(300, start - g.translation.width))
+                                model.panelWidth = min(maximumWidth, max(300, start - g.translation.width))
                             }
                             .onEnded { _ in dragFrom.value = nil })
                 }
@@ -53,7 +55,13 @@ struct DetailsPanel: View {
                     } else {
                         ModelCard(session: session)
                     }
+                    PanelRow(systemImage: "eye", title: "Context preview", action: { showContext.value = true }) {
+                        Image(systemName: "chevron.right").font(.caption).foregroundStyle(Palette.text3)
+                    }
+                    .sheet(isPresented: $showContext.value) { ContextPreview(session: session) }
                 }
+                line
+                ChatFilesView(session: session)
                 line
                 WhereBlock(session: session)
                 line

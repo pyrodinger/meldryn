@@ -84,12 +84,12 @@ struct WhereBlock: View {
     private var waiting: [Wait] {
         let who = session.who
         var out: [Wait] = []
-        let show = { NotificationCenter.default.post(name: .scrollChatToEnd, object: nil) }
+        func show(_ id: String) -> () -> Void { { NotificationCenter.default.post(name: .jumpToRequest, object: id) } }
         for a in session.approvals {
-            out.append(Wait(id: "a" + a.id, text: "\(who) needs your OK to \(a.plain)", button: "Show", action: show))
+            out.append(Wait(id: "a" + a.id, text: "\(who) needs your OK to \(a.plain)", button: "Show", action: show(a.id)))
         }
-        for q in session.questions { out.append(Wait(id: "q" + q.id, text: "\(who) has a question", button: "Answer", action: show)) }
-        for p in session.plans { out.append(Wait(id: "p" + p.id, text: "A plan is ready for you", button: "Review", action: show)) }
+        for q in session.questions { out.append(Wait(id: "q" + q.id, text: "\(who) has a question", button: "Answer", action: show(q.id))) }
+        for p in session.plans { out.append(Wait(id: "p" + p.id, text: "A plan is ready for you", button: "Review", action: show(p.id))) }
         for c in session.setup?.connections ?? [] where c.status == "needs-auth" && !c.id.isEmpty {
             let busy = model.signingIn.contains(c.id)
             out.append(Wait(id: "c" + c.id, text: busy ? "\(c.name): finish in your browser" : "\(c.name) needs sign-in",

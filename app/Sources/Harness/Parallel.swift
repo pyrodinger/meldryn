@@ -72,7 +72,7 @@ extension AppModel {
         let who = before.id == owner.id ? "\(MemberChips.label(owner, in: s)) started"
             : "\(MemberChips.label(before, in: s)) handed \(MemberChips.label(owner, in: s))"
         var line = ChatMessage(author: .notice, text: "\(who) “\(p.steps[i].text)”")
-        line.pass = PlanPass(from: before.model, to: owner.model, step: p.steps[i].text)
+        line.pass = PlanPass(from: before.model, to: owner.model, step: p.steps[i].text, stepID: p.steps[i].id)
         s.messages.append(line)
     }
 
@@ -93,7 +93,7 @@ extension AppModel {
         e.recap = { [weak s] in s.map { Self.transcript($0, lost: true) } ?? "" }
         e.chatId = UUID()
         (e as? ClaudeEngine)?.tools = s.tools
-        e.access = m.access
+        e.access = m.role == .reviewer ? .plan : m.access
         e.readOnly = e.access == .plan
         run.engine = e
         run.seenAt = s.messages.count
@@ -126,7 +126,6 @@ extension AppModel {
                 }
             case let .approval(a):
                 if run.engine?.access == .plan { run.engine?.answer(a, allow: false) }
-                else if s.allowedThisSession.contains(run.model + "|" + a.tool) { run.engine?.answer(a, allow: true) }
                 else { run.approvals.append(a); waiting(s, "\(ModelChoice.short(run.model)) needs your OK", "It wants to \(a.plain)") }
             case let .approvalCancelled(id): run.approvals.removeAll { $0.id == id }
             case let .question(q): run.questions.append(q); waiting(s, "\(ModelChoice.short(run.model)) has a question for you", q.items.first?.question ?? "")
@@ -141,9 +140,9 @@ extension AppModel {
     }
 
     func answerSide(_ a: Approval, run: SideRun, allow: Bool, forSession: Bool = false, in s: Session) {
+        guard !run.finished, run.approvals.contains(a) else { return }
         run.approvals.removeAll { $0.id == a.id }
-        if allow && forSession { s.allowedThisSession.insert(run.model + "|" + a.tool); save(s) }
-        run.engine?.answer(a, allow: allow)
+        run.engine?.answer(a, allow: allow && run.engine?.access != .plan)
     }
 
     func answerSide(_ q: Question, run: SideRun, answers: [String: String]) {
@@ -268,7 +267,6 @@ struct SideRunCard: View {
                         .font(Fonts.small).foregroundStyle(Palette.text).lineLimit(1).truncationMode(.middle)
                     Spacer(minLength: 8)
                     small("Deny") { model.answerSide(a, run: run, allow: false, in: session) }
-                    small("Allow for this chat") { model.answerSide(a, run: run, allow: true, forSession: true, in: session) }
                     small("Allow", primary: true) { model.answerSide(a, run: run, allow: true, in: session) }
                 }
             }

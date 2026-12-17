@@ -145,22 +145,39 @@ struct ToolChoice: Codable, Equatable {
 struct TokenUse: Codable, Equatable {
     var read = 0            // everything read, cached or not
     var cached = 0          // of that, read from the cache
+    private var cacheReported: Bool?
     var written = 0
     var made: Int?          // of what was read, put into the cache for next time (Claude says)
     var thought: Int?       // of what was written, thinking (GPT and Grok say)
     var total: Int { read + written }
+    var reportedCache: Int? {
+        guard cacheReported ?? (cached > 0), cached >= 0, cached <= read else { return nil }
+        return cached
+    }
+
+    init(read: Int = 0, cached: Int? = nil, written: Int = 0, made: Int? = nil, thought: Int? = nil) {
+        self.read = read
+        self.cached = cached ?? 0
+        cacheReported = cached != nil
+        self.written = written
+        self.made = made
+        self.thought = thought
+    }
+
     static func + (a: TokenUse, b: TokenUse) -> TokenUse {
         func sum(_ x: Int?, _ y: Int?) -> Int? { x == nil && y == nil ? nil : (x ?? 0) + (y ?? 0) }
-        return TokenUse(read: a.read + b.read, cached: a.cached + b.cached, written: a.written + b.written, made: sum(a.made, b.made), thought: sum(a.thought, b.thought))
+        let complete = (a.read == 0 || a.reportedCache != nil) && (b.read == 0 || b.reportedCache != nil)
+        let cache = complete ? sum(a.reportedCache, b.reportedCache) : nil
+        return TokenUse(read: a.read + b.read, cached: cache, written: a.written + b.written, made: sum(a.made, b.made), thought: sum(a.thought, b.thought))
     }
 }
 extension TokenUse {
     /// From Claude's own usage report.
     init(claude u: [String: Any]) {
-        cached = u["cache_read_input_tokens"] as? Int ?? 0
-        made = u["cache_creation_input_tokens"] as? Int
-        read = (u["input_tokens"] as? Int ?? 0) + cached + (made ?? 0)
-        written = u["output_tokens"] as? Int ?? 0
+        let cached = u["cache_read_input_tokens"] as? Int
+        let made = u["cache_creation_input_tokens"] as? Int
+        let read = (u["input_tokens"] as? Int ?? 0) + (cached ?? 0) + (made ?? 0)
+        self.init(read: read, cached: cached, written: u["output_tokens"] as? Int ?? 0, made: made)
     }
 }
 
@@ -266,6 +283,8 @@ struct SessionRecord: Codable {
     var owed: [Owed]? = nil
     var waiting: [UUID]? = nil
     var interruptedAccess: Access?
+    var chatState: ChatState? = nil
+    var inTrash: Bool? = nil
 }
 
 /// A hand-off with a string attached: whoever passed the work on gets the turn back when it's done.
@@ -280,6 +299,20 @@ struct QueuedMessage: Codable, Hashable {
     var text: String
     var files: [String]? = nil
     var held: Bool? = nil
+    var replying: UUID? = nil
+    var target: UUID? = nil
+    var recipient: Mention? = nil
+    var additional: [Mention]? = nil
+    var explicitTarget: Bool? = nil
+
+    mutating func retarget(_ member: UUID?) {
+        target = member
+        explicitTarget = true
+        replying = nil
+        recipient = nil
+        additional = nil
+    }
+
     var urls: [URL] { (files ?? []).map { URL(fileURLWithPath: $0) } }
 }
 
@@ -310,6 +343,20 @@ final class Session: Identifiable {
     var members: [Member] = []     // two or more = a collaboration; the speaker's settings are the session's own
     var speaker: UUID?             // the member whose model, engine and session id are loaded
     var target: UUID?              // who your next message goes to; nil = everyone
+    var chatState = ChatState()
+    var inTrash = false
+    var draftText: String {
+        get { chatState.draft ?? "" }
+        set { chatState.draft = newValue.isEmpty ? nil : newValue }
+    }
+    var bookmarks: Set<UUID> {
+        get { chatState.bookmarks ?? [] }
+        set { chatState.bookmarks = newValue.isEmpty ? nil : newValue }
+    }
+    var hasDraft: Bool { !draftText.isEmpty || !attachments.isEmpty || chatState.mention != nil }
+    var jumpTarget: UUID?
+    var requestTarget: String?
+    var showBookmarks = false
     var replying: UUID?            // the message your next one replies to
     var turns: [UUID] = []         // who speaks next, in order
     var hops = 0                   // turns taken since your last message, so hand-offs can't loop
@@ -406,6 +453,8 @@ final class Session: Identifiable {
         access = r.access ?? .ask; titled = r.titled ?? false
         pinned = r.pinned ?? false; archived = r.archived ?? false
         members = r.members ?? []; speaker = r.speaker; summary = r.summary; background = r.background; leadSeen = r.leadSeen
+        for i in members.indices where members[i].role == .reviewer { members[i].access = .plan }
+        if current?.role == .reviewer { access = .plan }
         // A review that was running when Harness closed can be retried.
         checkpoints = r.checkpoints ?? []; worktree = r.worktree
         // A new chat starts with its folder's choice, else your last one.
@@ -413,7 +462,11 @@ final class Session: Identifiable {
         queued = (r.queued ?? []).map { var q = $0; q.held = true; return q }
         owed = r.owed ?? []; waiting = r.waiting ?? []
         interruptedAccess = r.interruptedAccess
+        chatState = r.chatState ?? ChatState()
+        replying = chatState.replying
+        target = chatState.target
         untangle()
+        inTrash = r.inTrash == true
         resumeAt = r.resumeAt; guests = r.guests ?? []; allowedThisSession = Set(r.allowed ?? [])
         // A plan that was running when Meldryn closed waits for you to resume it.
         plan = r.plan.map { p in
@@ -441,7 +494,7 @@ final class Session: Identifiable {
                       tools: tools == ToolChoice() ? nil : tools, allowed: allowedThisSession.isEmpty ? nil : allowedThisSession.sorted(),
                       guests: guests.isEmpty ? nil : guests, resumeAt: resumeAt, plan: plan,
                       owed: owed.isEmpty ? nil : owed, waiting: upNext.isEmpty ? nil : upNext,
-                      interruptedAccess: isWorking ? turnAccess : nil)
+                      interruptedAccess: isWorking ? turnAccess : nil, chatState: savedChatState, inTrash: inTrash ? true : nil)
     }
 
     /// Version 0.2.0 could save one model's thread under another company's model, which then can't open it.
@@ -481,9 +534,26 @@ struct ModelChoice: Identifiable {
     ]
     static let efforts = [("low", "Low"), ("medium", "Medium"), ("high", "High"), ("xhigh", "X-High"), ("max", "Max")]
 
+    static func catalogKey(_ p: Provider) -> String { p == .grok ? "grokModels" : "gptModels" }
+
+    static func catalogRows(_ p: Provider) -> [[String]]? {
+        guard let data = UserDefaults.standard.data(forKey: catalogKey(p)) else { return nil }
+        guard let raw = try? JSONDecoder().decode([[String]].self, from: data) else { return [] }
+        return validatedCatalog(raw, provider: p)
+    }
+
+    static func validatedCatalog(_ raw: [[String]], provider p: Provider) -> [[String]] {
+        var seen = Set<String>()
+        return raw.compactMap { row in
+            guard row.count >= 3, !row[0].isEmpty, !row[0].contains(where: { $0.isWhitespace }),
+                  Provider.of(row[0]) == p, seen.insert(row[0]).inserted else { return nil }
+            return [row[0], row[1].isEmpty ? row[0] : row[1], row[2], row.count > 3 ? row[3] : ""]
+        }
+    }
+
     /// GPT models as Codex lists them (refreshed from Codex whenever it starts), newest first.
     static var gpt: [ModelChoice] {
-        if let data = UserDefaults.standard.data(forKey: "gptModels"), let list = try? JSONDecoder().decode([[String]].self, from: data) {
+        if let list = catalogRows(.openai) {
             let current = list.filter { !$0[2].hasPrefix("Previous generation") && !$0[2].hasPrefix("Legacy") }
             let models = (current.isEmpty ? list : current).map { ModelChoice(id: $0[0], name: $0[1].replacingOccurrences(of: "-", with: " "), hint: $0[2].trimmingCharacters(in: .whitespaces)) }
             if !models.isEmpty { return models }
@@ -498,7 +568,7 @@ struct ModelChoice: Identifiable {
 
     /// Grok's models as Grok Build lists them (refreshed whenever it starts).
     static var grok: [ModelChoice] {
-        if let data = UserDefaults.standard.data(forKey: "grokModels"), let list = try? JSONDecoder().decode([[String]].self, from: data), !list.isEmpty {
+        if let list = catalogRows(.grok), !list.isEmpty {
             return list.map { ModelChoice(id: $0[0], name: $0[1], hint: $0[2].isEmpty ? "" : $0[2].hasSuffix(".") ? $0[2] : $0[2] + ".") }
         }
         return [
@@ -509,7 +579,6 @@ struct ModelChoice: Identifiable {
         ]
     }
 
-    /// The model a company is brought in with: its everyday one.
     static func everyday(_ p: Provider) -> String {
         switch p {
         case .openai: (gpt.first { $0.id.contains("sol") } ?? gpt[0]).id
@@ -524,7 +593,7 @@ struct ModelChoice: Identifiable {
     static func efforts(for model: String) -> [(String, String)] {
         if Provider.of(model) == .grok {
             let names = ["low": "Low", "medium": "Medium", "high": "High", "xhigh": "Extra High"]
-            if let data = UserDefaults.standard.data(forKey: "grokModels"), let list = try? JSONDecoder().decode([[String]].self, from: data),
+            if let list = catalogRows(.grok),
                let m = list.first(where: { $0[0] == model }) {
                 let ids = m[3].split(separator: ",").map(String.init).filter { names[$0] != nil }
                 if !ids.isEmpty { return ["low", "medium", "high", "xhigh"].filter { ids.contains($0) }.map { ($0, names[$0]!) } }
@@ -533,7 +602,7 @@ struct ModelChoice: Identifiable {
         }
         guard Provider.of(model) == .openai else { return efforts }
         let names = ["low": "Low", "medium": "Medium", "high": "High", "xhigh": "X-High", "max": "Max", "ultra": "Ultra"]
-        if let data = UserDefaults.standard.data(forKey: "gptModels"), let list = try? JSONDecoder().decode([[String]].self, from: data),
+        if let list = catalogRows(.openai),
            let m = list.first(where: { $0[0] == model }) {
             let ids = m[3].split(separator: ",").map(String.init).filter { names[$0] != nil }
             if !ids.isEmpty { return ids.map { ($0, names[$0]!) } }

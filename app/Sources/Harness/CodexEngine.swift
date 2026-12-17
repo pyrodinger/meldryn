@@ -440,6 +440,27 @@ final class CodexEngine: ProviderEngine {
 
     // MARK: Process
 
+    private static var catalog: CodexEngine?
+    private var catalogOnly = false
+
+    static func cancelCatalogRefresh() {
+        catalog?.shutdown()
+        catalog = nil
+    }
+
+    static func refreshCatalog() {
+        guard executable != nil, catalog == nil else { return }
+        let probe = CodexEngine(sessionId: nil, model: "", effort: "", folder: FileManager.default.temporaryDirectory) { _ in }
+        probe.catalogOnly = true
+        catalog = probe
+        do { try probe.start() } catch { catalog = nil; return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 8) { [weak probe] in
+            guard let probe, catalog === probe else { return }
+            probe.shutdown()
+            catalog = nil
+        }
+    }
+
     private func start() throws {
         if process != nil { shutdown() }
         guard let exe = Self.executable else { throw CodexMissing() }
@@ -461,11 +482,13 @@ final class CodexEngine: ProviderEngine {
         input = inPipe.fileHandleForWriting
         ready = false; pluginsIn = false; pluginsWait = nil
 
+        let generation = ModelPreferences.generation(.openai)
         request("initialize", ["clientInfo": ["name": "harness", "title": "Harness", "version": "0.1"],
                                "capabilities": ["experimentalApi": true]], failed: rejected) { [weak self] _ in
             guard let self else { return }
             self.notify("initialized")
-            self.request("model/list", [:]) { [weak self] r in self?.models(r) }
+            self.readCatalog(generation: generation)
+            if self.catalogOnly { return }
             self.loadHarness()
             var params: [String: Any] = ["model": self.model, "cwd": self.folder.path,
                                          "developerInstructions": ClaudeEngine.systemNote]
@@ -619,7 +642,12 @@ final class CodexEngine: ProviderEngine {
         switch method {
         case "item/commandExecution/requestApproval":
             let cmd = Self.plain(p["command"] as? String ?? "a command")
-            return [.approval(Approval(id: id, tool: "Bash", summary: cmd, input: Data(), why: p["reason"] as? String))]
+            var action: RuleAction?
+            if let raw = p["command"] as? String, let cwd = p["cwd"] as? String,
+               p["additionalPermissions"] == nil, p["networkApprovalContext"] == nil, p["proposedNetworkPolicyAmendments"] == nil {
+                action = RuleAction.make("Bash", ["command": raw, "cwd": cwd], folder: folder)
+            }
+            return [.approval(Approval(id: id, tool: "Bash", summary: cmd, input: Data(), why: p["reason"] as? String, action: action))]
         case "item/fileChange/requestApproval":
             let step = edits[p["itemId"] as? String ?? ""]
             let summary = step?.detail.map { URL(fileURLWithPath: $0).lastPathComponent } ?? (p["reason"] as? String ?? "Files in this folder")
@@ -695,7 +723,7 @@ final class CodexEngine: ProviderEngine {
             let total = (u?["total"] as? [String: Any])?["totalTokens"] as? Int
             if let last, total != lastTotal {
                 lastTotal = total
-                turnUse = turnUse + TokenUse(read: last["inputTokens"] as? Int ?? 0, cached: last["cachedInputTokens"] as? Int ?? 0,
+                turnUse = turnUse + TokenUse(read: last["inputTokens"] as? Int ?? 0, cached: last["cachedInputTokens"] as? Int,
                                              written: last["outputTokens"] as? Int ?? 0, thought: last["reasoningOutputTokens"] as? Int)
             }
             return [.context(used: last?["totalTokens"] as? Int, window: u?["modelContextWindow"] as? Int)]
@@ -862,12 +890,27 @@ final class CodexEngine: ProviderEngine {
         return command
     }
 
-    private func models(_ r: [String: Any]) {
-        let list = (r["data"] as? [[String: Any]] ?? []).filter { !($0["hidden"] as? Bool ?? false) }.map { m in
-            [m["id"] as? String ?? "", m["displayName"] as? String ?? "", m["description"] as? String ?? "",
-             (m["supportedReasoningEfforts"] as? [[String: Any]] ?? []).compactMap { $0["reasoningEffort"] as? String }.joined(separator: ",")]
+    private func readCatalog(generation: Int, pages: Set<String> = [], cursor: String? = nil,
+                             prior: [[String]] = []) {
+        let finish = { [weak self] in
+            if let self, self.catalogOnly, Self.catalog === self { Self.cancelCatalogRefresh() }
         }
-        if !list.isEmpty, let data = try? JSONEncoder().encode(list) { UserDefaults.standard.set(data, forKey: "gptModels") }
+        request("model/list", cursor.map { ["cursor": $0] } ?? [:], failed: { _ in finish() }) { [weak self] response in
+            guard let self, let data = response["data"] as? [[String: Any]],
+                  generation == ModelPreferences.generation(.openai) else { finish(); return }
+            let list: [[String]] = data.filter { !($0["hidden"] as? Bool ?? false) }.map { m in
+                let efforts = (m["supportedReasoningEfforts"] as? [[String: Any]] ?? []).compactMap { $0["reasoningEffort"] as? String }
+                return [m["id"] as? String ?? "", m["displayName"] as? String ?? "",
+                        m["description"] as? String ?? "", efforts.joined(separator: ",")]
+            }
+            if let next = response["nextCursor"] as? String, !next.isEmpty {
+                guard !pages.contains(next), pages.count < 64 else { finish(); return }
+                self.readCatalog(generation: generation, pages: pages.union([next]), cursor: next, prior: prior + list)
+                return
+            }
+            ModelPreferences.update(prior + list, for: .openai, generation: generation)
+            finish()
+        }
     }
 }
 

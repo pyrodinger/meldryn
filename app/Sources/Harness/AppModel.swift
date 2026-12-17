@@ -10,7 +10,34 @@ final class AppModel {
     var sessions: [Session] = []
     var selectedId: UUID?
     var schedules: [ScheduledTask] = []
-    var showSchedules = false
+    var showSchedules = false { didSet { if showSchedules { Workspace.shared.page = nil } } }
+    var trashed: [Session] = []
+    var showSettings = false
+    var showSetup = false
+    var showReport = false
+    var focusMode = false
+    var sidebarVisible: Bool { !focusMode && sidebarEnabled }
+    var sidebarEnabled = UserDefaults.standard.object(forKey: "sidebarEnabled") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(sidebarEnabled, forKey: "sidebarEnabled") }
+    }
+    var banner: String? { didSet { undoRule = nil } }
+    var undoRule: PermissionRule?
+    func undoPermission() {
+        if let rule = undoRule { PermissionRule.saved.removeAll { $0 == rule } }
+        banner = nil
+    }
+    private var panels: [UUID: (PanelTab, String?, Bool, Double)] = [:]
+    func toggleSidebar() {
+        if focusMode { focusMode = false; sidebarEnabled = true }
+        else { sidebarEnabled.toggle() }
+    }
+    func openSettings(_ tab: String? = nil) {
+        FloatingMenu.shared.close()
+        Workspace.shared.sheet = nil
+        if let tab { UserDefaults.standard.set(tab, forKey: "settingsTab") }
+        showSettings = true
+    }
+    func reportProblem() { showReport = true }
     /// Harness opens in the background at a task's time when it's closed (a launchd agent).
     var runWhenClosed = UserDefaults.standard.bool(forKey: "runWhenClosed") {
         didSet { UserDefaults.standard.set(runWhenClosed, forKey: "runWhenClosed"); updateWake() }
@@ -22,7 +49,7 @@ final class AppModel {
     var grokUsage: Usage?
     @ObservationIgnored private var limitsRead = Date.distantPast
     var search = ""
-    var showDetails = UserDefaults.standard.object(forKey: "showDetails") as? Bool ?? true {
+    var showDetails = UserDefaults.standard.object(forKey: "showDetails") as? Bool ?? false {
         didSet { UserDefaults.standard.set(showDetails, forKey: "showDetails") }
     }
 
@@ -52,7 +79,7 @@ final class AppModel {
         didSet { UserDefaults.standard.set(panelWidth, forKey: "panelWidth") }
     }
     /// Opens a page of the side panel: Browser, Terminal or Changes.
-    func openPanel(_ tab: PanelTab) { showDetails = true; panelTab = tab }
+    func openPanel(_ tab: PanelTab) { focusMode = false; showDetails = true; panelTab = tab }
     var changesFile: String?                  // the file open in Changes
     var grokCommands: [SlashCommand] = []     // Grok's commands and skills, as Grok Build lists them
     /// A company's plan limits, when its tool reports them (Grok Build doesn't, outside its own app).
@@ -60,8 +87,14 @@ final class AppModel {
     /// How the last look at each plan went, so a limit that can't be read says why instead of showing old numbers as new.
     var limitReads: [Provider: LimitRead] = [:]
 
-    /// Keeps numbers that were really read; anything else only changes what we say about them.
-    func took(_ r: LimitRead, for p: Provider) {
+    /// Offline reads retain the last numbers. A rejected sign-in invalidates them immediately.
+    func took(_ r: LimitRead, for p: Provider, accounts: Accounts = .shared) {
+        if r == .signedOut {
+            resetUsage(for: p)
+            accounts.reject(p)
+        } else if accounts.byProvider[p]?.signedIn == false {
+            return
+        }
         limitReads[p] = r
         guard let u = r.usage else { return }
         switch p { case .claude: claudeUsage = u; case .openai: gptUsage = u; case .grok: grokUsage = u }
@@ -72,10 +105,28 @@ final class AppModel {
     /// 5 minutes while it's open; never more than once a minute.
     func refreshLimits(force: Bool = false) {
         guard force || Date().timeIntervalSince(limitsRead) > 60 else { return }
+        guard ProcessInfo.processInfo.environment["HARNESS_NO_LIMITS"] == nil else { return }
         limitsRead = Date()
-        Limits.claude { [weak self] in self?.took($0, for: .claude) }
-        Limits.gpt { [weak self] in self?.took($0, for: .openai) }
-        Limits.grok { [weak self] in self?.took($0, for: .grok) }
+        for p in ModelPreferences.providers where Accounts.shared.byProvider[p]?.signedIn == true {
+            readLimits(for: p) { [weak self] in self?.took($0, for: p) }
+        }
+    }
+    func readLimits(for p: Provider, done: @escaping (LimitRead) -> Void) {
+        guard ProcessInfo.processInfo.environment["HARNESS_NO_LIMITS"] == nil else { return }
+        let epoch = usageEpoch[p, default: 0]
+        let receive: (LimitRead) -> Void = { [weak self] r in
+            guard let self, self.usageEpoch[p, default: 0] == epoch else { return }
+            done(r)
+        }
+        switch p { case .claude: Limits.claude { receive($0) }; case .openai: Limits.gpt { receive($0) }; case .grok: Limits.grok { receive($0) } }
+    }
+    private var usageEpoch: [Provider: Int] = [:]
+    func resetUsage(for p: Provider) {
+        usageEpoch[p, default: 0] += 1
+        limitReads[p] = nil
+        switch p { case .openai: gptUsage = nil; case .claude: claudeUsage = nil; case .grok: grokUsage = nil }
+        UserDefaults.standard.removeObject(forKey: p == .openai ? "gptUsage" : p == .grok ? "grokUsage" : "claudeUsage")
+        limitsRead = .distantPast
     }
     func commands(for p: Provider) -> [SlashCommand] { p == .openai ? gptCommands : p == .grok ? grokCommands : commands }
 
@@ -119,7 +170,10 @@ final class AppModel {
             .compactMap { Store.shared.read(SessionRecord.self, from: $0) }
             .map(Session.init(record:))
             .sorted { $0.updated > $1.updated }
-        selectedId = sessions.first?.id
+        trashed = sessions.filter { $0.inTrash }
+        trashed.forEach { $0.deleted = true }
+        sessions.removeAll { $0.inTrash }
+        selectedId = sessions.first { !$0.archived }?.id
         pickUpUnfinished()
     }
 
@@ -133,12 +187,14 @@ final class AppModel {
 
     @discardableResult
     func newSession() -> Session {
-        if let empty = sessions.first(where: { $0.messages.isEmpty && !$0.isWorking }) {
+        if let empty = sessions.first(where: { isPlaceholder($0) }) {
             select(empty)
             return empty
         }
+        let (choice, notice) = ModelPreferences.newChat(fixed: defaultModel, accounts: Accounts.shared.byProvider)
+        banner = notice
         let s = Session(record: SessionRecord(id: UUID(), title: "New session", updated: Date(), messages: [],
-                                              claudeSessionId: nil, model: defaultModel, effort: defaultEffort,
+                                              claudeSessionId: nil, model: choice, effort: ModelPreferences.supportedEffort(choice),
                                               folder: scratch.path, unread: false))
         s.access = Access(rawValue: UserDefaults.standard.string(forKey: "defaultAccess") ?? "") ?? .ask
         sessions.insert(s, at: 0)
@@ -146,9 +202,25 @@ final class AppModel {
         return s
     }
 
+    func isPlaceholder(_ s: Session) -> Bool {
+        s.messages.isEmpty && !s.isWorking && !s.hasDraft && s.queued.isEmpty && s.members.isEmpty &&
+        !s.pinned && !s.archived && !s.titled && s.chatState.continuedFrom == nil && s.folder == scratch &&
+        Workspace.shared.index.membership[s.id] == nil
+    }
+
     func select(_ s: Session) {
+        guard !s.deleted else { return }
+        Workspace.shared.page = nil
+        Workspace.shared.didSelect(s.id)
+        if selectedId != s.id {
+            if let id = selectedId { panels[id] = (panelTab, changesFile, showDetails, panelWidth) }
+            let saved = panels[s.id]
+            panelTab = saved?.0 ?? .overview
+            changesFile = saved?.1
+            if let saved { showDetails = saved.2; panelWidth = saved.3 }
+        }
         // A new chat you left without writing anything goes away, as in ChatGPT and Claude.
-        for other in sessions where other.id != s.id && other.messages.isEmpty && !other.isWorking && other.queued.isEmpty {
+        for other in sessions where other.id != s.id && isPlaceholder(other) {
             delete(other)
         }
         selectedId = s.id
@@ -162,7 +234,40 @@ final class AppModel {
         if s.unread { s.unread = false; save(s) }
     }
 
+    func trash(_ s: Session) {
+        guard !s.deleted, !s.isWorking, s.sideRuns.isEmpty else {
+            banner = "Stop the running work before moving this chat to Trash."
+            return
+        }
+        for i in schedules.indices where schedules[i].chat == s.id || schedules[i].reminderChat == s.id { schedules[i].on = false }
+        saveSchedules()
+        for i in s.queued.indices { s.queued[i].held = true }
+        s.inTrash = true
+        save(s)
+        trashed.insert(s, at: 0)
+        closeChat(s)
+    }
+
+    func restoreChat(_ s: Session) {
+        guard trashed.contains(where: { $0 === s }) else { return }
+        let restored = Session(record: s.record)
+        restored.inTrash = false
+        trashed.removeAll { $0 === s }
+        sessions.insert(restored, at: 0)
+        save(restored)
+        select(restored)
+    }
+
     func delete(_ s: Session) {
+        guard sessions.contains(where: { $0 === s }) || trashed.contains(where: { $0 === s }) else { return }
+        closeChat(s)
+        trashed.removeAll { $0 === s }
+        Workspace.shared.forget(s.id)
+        Store.shared.remove(dir.appendingPathComponent("\(s.id.uuidString).json"))
+        Store.shared.remove(draftFile(s))
+    }
+
+    private func closeChat(_ s: Session) {
         s.deleted = true
         s.linkedAsk?.finish(.failure(LinkProblem("The chat was closed.")))
         s.linkedAsk = nil
@@ -176,11 +281,14 @@ final class AppModel {
         s.guestEngines.values.forEach { $0.shutdown() }
         s.engine?.shutdown()
         s.engines.values.forEach { $0.shutdown() }
-        let url = dir.appendingPathComponent("\(s.id.uuidString).json")
-        Store.shared.remove(url)   // after any save still queued
-        Store.shared.remove(draftFile(s))
-        sessions.removeAll { $0.id == s.id }
-        if selectedId == s.id { selectedId = sessions.first?.id }
+        sessions.removeAll { $0 === s }
+        panels[s.id] = nil
+        if selectedId == s.id {
+            selectedId = nil
+            changesFile = nil
+            panelTab = .overview
+            if Workspace.shared.page == nil, !showSchedules { selectedId = sessions.first(where: { !$0.archived })?.id }
+        }
     }
 
     /// "/pstack:bro make it short" → the bro skill, when it's one Claude Code has.
@@ -258,6 +366,11 @@ final class AppModel {
     }
 
     func setModel(_ s: Session, model: String? = nil, effort: String? = nil) {
+        guard !s.isWorking, s.sideRuns.isEmpty, s.approvals.isEmpty else {
+            banner = "Wait for this reply to finish before changing the model."
+            return
+        }
+        if let model { ModelPreferences.last = model }
         if let model, Provider.of(model) != s.provider {
             // Another company's model runs in its own tool. It starts fresh, and the next message
             // brings the chat so far, so it carries on where the other left off.
@@ -302,6 +415,7 @@ final class AppModel {
         }
         // Every tool this app started goes with it, so none is left running on its own.
         for s in sessions {
+            if !isPlaceholder(s) { save(s) }
             s.engine?.shutdown()
             (Array(s.engines.values) + Array(s.guestEngines.values) + s.sideRuns.compactMap(\.engine)).forEach { $0.shutdown() }
         }
@@ -322,25 +436,28 @@ final class AppModel {
     }
 
     func setAccess(_ s: Session, _ a: Access) {
-        s.access = a
+        s.access = s.current?.role == .reviewer ? .plan : a
         s.engine?.access = s.turnAccess
         save(s)
     }
 
     /// Your answer to a waiting tool request.
-    func answer(_ a: Approval, in s: Session, allow: Bool, forSession: Bool = false, note: String? = nil) {
+    func answer(_ a: Approval, in s: Session, allow: Bool, forSession: Bool = false, always: Bool = false, note: String? = nil) {
+        guard !s.deleted, s.approvals.contains(a) else { return }
+        let allow = allow && !s.restricted && s.current?.role != .reviewer
         if a.tool == "grokbot_send" {
             s.approvals.removeAll { $0.id == a.id }
             s.botApprovals.removeValue(forKey: a.id)?(allow)
             return
         }
-        if allow && forSession {
-            s.allowedThisSession.insert(s.allowKey(a.tool))
-            save(s)
-            // Anything else already waiting that this covers goes through too.
-            for other in s.approvals where other.id != a.id && s.allowKey(other.tool) == s.allowKey(a.tool) {
-                s.approvals.removeAll { $0.id == other.id }
-                s.engine?.answer(other, allow: true)
+        if allow, let rule = PermissionRule.matching(a, in: s) {
+            if always && rule.project != scratch.resolvingSymlinksInPath().path {
+                if !PermissionRule.saved.contains(rule) { PermissionRule.saved.append(rule) }
+                banner = "Allowed \(rule.label) for \(ModelChoice.short(rule.model)) in this project."
+                undoRule = rule
+            } else if forSession || always {
+                s.allowedThisSession.insert(rule.id)
+                save(s)
             }
         }
         s.approvals.removeAll { $0.id == a.id }
@@ -384,7 +501,7 @@ final class AppModel {
         guard canBranch(m, in: s), let i = s.messages.firstIndex(where: { $0.id == m.id }) else { return }
         var r = s.record
         r.id = UUID(); r.title = s.title; r.updated = Date()
-        r.messages = Array(s.messages[...i]); r.queued = nil; r.attachments = nil; r.reviews = nil
+        r.chatState = nil; r.allowed = nil; r.messages = Array(s.messages[...i]); r.queued = nil; r.attachments = nil; r.reviews = nil
         r.pinned = false; r.archived = false; r.unread = false
         r.resumeAt = m.mark ?? "recap"
         let b = Session(record: r)
@@ -394,23 +511,37 @@ final class AppModel {
         select(b)
     }
 
-    /// Runs your last message again, in place of the last reply.
-    /// The model goes back to before your message too, so it answers fresh rather than a second time.
     func retry(_ s: Session) {
-        guard !s.isWorking, let last = s.messages.lastIndex(where: { $0.author == .you }) else { return }
-        guard s.messages[last].linked != true else { return }
-        if let reply = s.messages.last, let speaker = reply.speaker, reply.retryAccess != nil {
+        guard !s.isWorking, !s.deleted, let last = s.messages.lastIndex(where: { $0.author == .you }),
+              let reply = s.messages.last, reply.author == .claude,
+              reply.linked != true, s.messages[last].linked != true else { return }
+        if let speaker = reply.speaker, reply.retryAccess != nil {
             recover(reply.id, with: speaker, in: s)
             return
         }
-        if canEdit(s.messages[last], in: s), let (text, files) = edit(s.messages[last], in: s) {
-            s.attachments = []
-            send(text, in: s, files: files)
+        let mine = s.messages[last]
+        guard var branch = LongChat.edited(s, before: mine.id, text: mine.text) else {
+            banner = "Finish the current task before retrying."
             return
         }
-        let text = s.messages[last].text
-        s.messages.removeSubrange(last...)
-        send(text, in: s)
+        branch.title = s.title + " · Retry"
+        branch.access = s.access.limited(to: reply.retryAccess)
+        branch.chatState?.replying = mine.replyTo
+        if let speaker = reply.speaker {
+            branch.chatState?.target = branch.members?.first { $0.model == speaker }?.id
+        }
+        let urls = (mine.files ?? []).map { URL(fileURLWithPath: $0) }
+        let missing = urls.contains { !FileManager.default.fileExists(atPath: $0.path) }
+        let needsTarget = reply.speaker != nil && branch.chatState?.target == nil
+        guard !missing, !needsTarget else {
+            openDerivedChat(branch, from: s)
+            banner = missing ? "A file is missing. Review the draft before sending." : "Choose who to ask before sending."
+            return
+        }
+        branch.attachments = nil
+        branch.chatState?.draft = nil
+        guard let fresh = openDerivedChat(branch, from: s) else { return }
+        send(mine.text, in: fresh, files: urls)
     }
 
     /// Your message as it goes in the chat, and who it replies to: a reply carries what it quotes, and in a
@@ -451,13 +582,15 @@ final class AppModel {
         s.hops = 0
         s.updated = Date()
         save(s)
+        let fallback = QueuedMessage(text: text, files: mine.files, replying: mine.replyTo,
+                                     target: s.speaker ?? s.target, explicitTarget: true)
         e.steer(mine.forModel, attachments: files) { [weak self, weak s] heard in
             guard let self, let s, let i = s.messages.firstIndex(where: { $0.id == mine.id }) else { return }
             if heard { s.messages[i].heard = true; self.save(s); return }
             // The reply ended just before this reached it: send it the usual way.
             s.messages.remove(at: i)
-            if s.isWorking { s.queued.insert(QueuedMessage(text: text, files: files.isEmpty ? nil : files.map(\.path)), at: 0); self.save(s) }
-            else { self.send(text, in: s, files: files) }
+            if s.isWorking || !s.turns.isEmpty { s.queued.insert(fallback, at: 0); self.save(s) }
+            else { self.dispatchQueued(fallback, in: s) }
         }
         return true
     }
@@ -491,18 +624,42 @@ final class AppModel {
         s.liveSteps = still.map { var st = $0; st.at = 0; return st }
     }
 
-    func send(_ text: String, in s: Session, files waited: [URL]? = nil) {
-        let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    func send(_ text: String, in s: Session, files waited: [URL]? = nil,
+              recipient: Mention? = nil, additional: [Mention] = [], explicitTarget: Bool = false) {
+        guard !s.deleted else { return }
+        var text = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let files = waited ?? s.attachments
         guard !text.isEmpty || !files.isEmpty else { return }
-        if s.linkedAsk == nil, s.isWorking, steer(text, files, in: s, keep: waited != nil) { return }
-        if s.isWorking || !s.turns.isEmpty {
+        if waited == nil, s.linkedAsk == nil, !s.scheduled { ModelPreferences.last = s.model }
+        if !explicitTarget, recipient == nil, additional.isEmpty, s.linkedAsk == nil, s.isWorking, steer(text, files, in: s, keep: waited != nil) { return }
+        let missing = ([recipient].compactMap { $0 } + additional).contains { pick in
+            guard let id = pick.member else { return false }
+            return !s.synced.contains { $0.id == id && $0.model == pick.model }
+        }
+        if s.isWorking || !s.turns.isEmpty || missing {
             // It waits with its own files, so they go with it and not with whatever you type next.
-            s.queued.append(QueuedMessage(text: text, files: files.isEmpty ? nil : files.map(\.path)))
+            s.queued.append(QueuedMessage(text: text, files: files.isEmpty ? nil : files.map(\.path),
+                                          held: missing ? true : nil, replying: s.replying, target: recipient == nil ? s.target : nil,
+                                          recipient: recipient, additional: additional.isEmpty ? nil : additional,
+                                          explicitTarget: explicitTarget ? true : nil))
+            if missing { banner = "The selected model changed. Choose another recipient in the queue." }
+            s.replying = nil
             if waited == nil { s.attachments = [] }
             save(s)
             return
         }
+        var direct: [UUID] = []
+        let opening = Self.openingTags(text)
+        let selections = [recipient].compactMap { $0 } + additional
+        for pick in selections where !pick.everyone && !pick.here {
+            let existing = s.synced.first { member in pick.member.map { $0 == member.id } ?? (member.model == pick.model) }
+            if existing == nil && s.model == pick.model { continue }
+            let m = existing ?? invite(pick.model, to: s, once: !pick.stay)
+            if (pick == recipient || Member.tagged([pick.name], in: opening)), !direct.contains(m.id) {
+                direct.append(m.id)
+            }
+        }
+        text = (recipient.map { "@" + $0.name + " " } ?? "") + text
         if s.messages.isEmpty && !s.titled { s.title = Self.title(from: text) }   // a scheduled task keeps its own name
         let (mine, replyTarget) = compose(text, files, in: s)
         s.replying = nil
@@ -531,14 +688,20 @@ final class AppModel {
             s.liveSteps = [step]
         }
         // A collaboration: whoever is up answers, one at a time, each with what it hasn't seen.
-        if s.linkedAsk == nil {
-            askOnceIfNamed(text, in: s)
+        if !explicitTarget, s.linkedAsk == nil {
+            if selections.isEmpty || recipient?.everyone == true { askOnceIfNamed(text, in: s) }
             takeRoles(from: text, in: s)
         }
         if !s.members.isEmpty {
             let guests = s.members.filter(\.once).map(\.id)
             let named = order(for: text, in: s)
-            s.turns = !guests.isEmpty ? guests : replyTarget == nil || !Self.openingTags(text).isEmpty || text.lowercased().contains("@everyone") ? named : [replyTarget!]
+            if explicitTarget {
+                s.turns = order(for: "", in: s)
+            } else if !direct.isEmpty && recipient?.everyone != true && !Member.tagged(["everyone"], in: opening) {
+                s.turns = direct + guests.filter { !direct.contains($0) }
+            } else {
+                s.turns = !guests.isEmpty ? guests : replyTarget == nil || !Self.openingTags(text).isEmpty || text.lowercased().contains("@everyone") ? named : [replyTarget!]
+            }
             if s.linkedAsk != nil { s.turns = Array(s.turns.prefix(1)) }
             s.hops = 0
             s.carryOver = false
@@ -579,14 +742,32 @@ final class AppModel {
         save(s)
     }
 
+    private func dispatchQueued(_ item: QueuedMessage, in s: Session) {
+        if let target = item.target, !s.members.contains(where: { $0.id == target }) {
+            var held = item
+            held.held = true
+            s.queued.insert(held, at: 0)
+            banner = "This model left the chat. Edit the queued message to choose another."
+            save(s)
+            return
+        }
+        let draft = (s.replying, s.target)
+        s.replying = item.replying
+        s.target = item.target
+        send(item.text, in: s, files: item.urls, recipient: item.recipient, additional: item.additional ?? [],
+             explicitTarget: item.explicitTarget == true)
+        (s.replying, s.target) = draft
+        save(s)
+    }
+
     /// Stops the current reply; the chosen waiting message goes first once it has stopped.
     func sendNow(_ i: Int, in s: Session) {
         guard s.queued.indices.contains(i) else { return }
-        // Held after a restart: sending one lets the rest follow in order.
-        for j in s.queued.indices { s.queued[j].held = nil }
-        let q = s.queued.remove(at: i)
-        if !s.isWorking { send(q.text, in: s, files: q.urls); return }
+        var q = s.queued.remove(at: i)
+        q.held = nil
+        if !s.isWorking { dispatchQueued(q, in: s); return }
         s.queued.insert(q, at: 0)
+        save(s)
         s.stopping = true
         if s.meter == nil || s.meter?.handed != nil { s.engine?.stop() }
     }
@@ -610,6 +791,8 @@ final class AppModel {
 
     /// Approve the plan (and choose how much Claude may then do alone), or send it back.
     func answer(_ p: PlanRequest, in s: Session, approve: Bool, then mode: Access = .ask, note: String? = nil) {
+        guard !s.deleted, s.plans.contains(where: { $0.id == p.id }) else { return }
+        let approve = approve && !s.restricted && s.linkedAsk == nil && s.takeoverAccess == nil
         s.plans.removeAll { $0.id == p.id }
         s.engine?.answer(p, approve: approve, then: approve ? mode : nil, note: note)
         if approve { s.access = mode; save(s) }
@@ -623,7 +806,8 @@ final class AppModel {
     func stop(_ s: Session) {
         guard s.isWorking else { return }
         s.stopping = true
-        s.queued.removeAll()
+        for i in s.queued.indices { s.queued[i].held = true }
+        save(s)
         guestsGo(s.turns + s.waiting, in: s)
         s.turns.removeAll(); s.owed = []; s.waiting = []; s.waitingFiles = []
         if s.meter == nil || s.meter?.handed != nil { s.engine?.stop() }
@@ -650,9 +834,14 @@ final class AppModel {
     /// only notes its thread, so a guest starting early can't touch the chat you see.
     func makeEngine(model: String, effort: String, sessionId: String?, in s: Session) -> any ProviderEngine {
         weak var me: (any ModelEngine)?
+        let provider = Provider.of(model)
+        let epoch = usageEpoch[provider, default: 0]
         let report: ([EngineEvent]) -> Void = { [weak self, weak s] events in
             guard let self, let s else { return }
-            if let me, !s.deleted { self.hear(events, from: me, in: s) }
+            if let me, !s.deleted {
+                let current = self.usageEpoch[provider, default: 0] == epoch
+                self.hear(current ? events : events.filter { if case .usage = $0 { return false }; return true }, from: me, in: s)
+            }
         }
         let e: any ProviderEngine = switch Provider.of(model) {
         case .openai: CodexEngine(sessionId: sessionId, model: model, effort: effort, folder: s.folder, onEvents: report)
@@ -806,8 +995,8 @@ final class AppModel {
                 s.liveTokens += n
             case .usage, .commands: _ = noteTool(event, for: s.provider)
             case let .approval(a):
-                if s.restricted { s.engine?.answer(a, allow: false) }
-                else if s.turnAccess != .plan && s.allowedThisSession.contains(s.allowKey(a.tool)) { s.engine?.answer(a, allow: true) }
+                if s.restricted || s.current?.role == .reviewer { s.engine?.answer(a, allow: false) }
+                else if PermissionRule.permits(a, in: s) { s.engine?.answer(a, allow: true) }
                 else {
                     s.approvals.append(a)
                     waiting(s, "\(s.who) needs your OK", "It wants to \(a.plain)")
@@ -916,14 +1105,9 @@ final class AppModel {
         flushLive(s)
         guard s.isWorking else { return }
         let byItself = s.selfStarted
-        if s.selfStarted {
-            s.selfStarted = false
-            if selectedId != s.id || !NSApp.isActive { notify(title: s.title, body: String(s.live.prefix(120))) }
-        }
-        if s.scheduled {
-            s.scheduled = false
-            notify(title: s.title, body: error == nil ? "Done. Open Meldryn to see it." : "Didn’t finish: \(error!)")
-        }
+        s.selfStarted = false
+        let scheduled = s.scheduled
+        let checkIn = s.messages.last(where: { $0.author == .you })?.checkIn != nil
         // <memory> tags become saved facts and a card under the reply.
         let (text, saved, forgot) = memoryChanges(s)
         // Where each step happened, in the saved text: the same trimming and memory tags taken out.
@@ -977,17 +1161,23 @@ final class AppModel {
         s.plans = []
         s.updated = Date()
         Store.shared.remove(draftFile(s))
-        if s.linkedAsk == nil, !s.titled, !closing, error == nil, !text.isEmpty, let ask = s.messages.last(where: { $0.author == .you })?.text {
+        if s.linkedAsk == nil, canUseTitleTool(s), !s.titled, !closing, error == nil, !text.isEmpty, let ask = s.messages.last(where: { $0.author == .you })?.text {
             s.titled = true
+            let originalTitle = s.title
             Titler.make(question: ask, answer: text, folder: scratch) { [weak self, weak s] title, use in
                 guard let self, let s else { return }
                 s.background = (s.background ?? TokenUse()) + use
-                if let title { s.title = title }
+                if let title, s.title == originalTitle { s.title = title }
                 self.save(s)
             }
         }
         if selectedId != s.id || !NSApp.isActive { s.unread = selectedId != s.id }
         checkInEnded(s, error: error, stopped: stopped)
+        recordScheduledReply(s, error: error, stopped: stopped)
+        s.scheduled = false
+        if s.unread, s.chatState.firstUnread == nil, s.messages.last?.author == .claude {
+            s.chatState.firstUnread = s.messages.last?.id
+        }
         let linked = s.linkedAsk
         if !s.members.isEmpty { turnEnded(s, stopped: stopped, failed: error != nil, background: byItself) }
         if let linked {
@@ -1003,8 +1193,12 @@ final class AppModel {
         if s.isWorking || !s.turns.isEmpty { return }
         if let next = s.queued.first, next.held != true {
             s.queued.removeFirst()
-            send(next.text, in: s, files: next.urls)
+            dispatchQueued(next, in: s)
             return
+        }
+        if !scheduled, !checkIn, !stopped, linked == nil, s.plan?.live != true, s.sideRuns.isEmpty, selectedId != s.id || !NSApp.isActive {
+            notify(title: "Meldryn", body: error == nil ? "Your reply is ready." : "A reply needs attention.",
+                   session: s.id, message: s.messages.last?.id, kind: error == nil ? .completion : .failure)
         }
         // The chat is free: what a parked model said meanwhile.
         if error == nil { playAside(s) }
@@ -1103,12 +1297,22 @@ extension AppModel {
 // MARK: Where we are
 
 extension AppModel {
+    private func canUseTitleTool(_ s: Session) -> Bool {
+        if Titler.standIn != nil { return true }
+        return BackgroundWork.canUseHaiku(s, connected: Accounts.shared.connected)
+    }
+
     /// Rewrites the chat's summary once a reply (or a round of replies) is done.
     func summarize(_ s: Session) {
         let count = s.messages.count
-        guard s.messages.contains(where: { $0.author == .claude }), count != (s.summary?.messages ?? 0) else { return }
-        // One at a time; what happened meanwhile gets its own go when this one is back.
+        guard !s.deleted, s.messages.contains(where: { $0.author == .claude }), count != (s.summary?.messages ?? 0) else { return }
         guard !s.summarizing else { s.summarizeAgain = true; return }
+        let local = BackgroundWork.extract(s.messages)
+        guard canUseTitleTool(s) else {
+            s.summary = local
+            save(s)
+            return
+        }
         s.summarizing = true; s.summarizeAgain = false
         let lines = s.messages.suffix(30).compactMap { m -> String? in
             switch m.author {
@@ -1127,10 +1331,10 @@ extension AppModel {
             guard let self, let s else { return }
             s.summarizing = false
             s.background = (s.background ?? TokenUse()) + use
-            if let out {
-                s.summary = Summary(text: out.0, done: out.1, at: Date(), messages: count)
-                self.save(s)
+            if s.messages.count == count {
+                s.summary = out.map { Summary(text: $0.0, done: $0.1, at: Date(), messages: count) } ?? local
             }
+            self.save(s)
             if s.summarizeAgain, !s.isWorking { self.summarize(s) }
         }
     }

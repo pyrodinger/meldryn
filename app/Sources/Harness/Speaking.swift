@@ -1,12 +1,7 @@
 import AppKit
 import SwiftUI
 
-// Who's talking and who's doing what, in a chat with several models: each reply has its model's name and a
-// coloured edge, and one line above the message bar always says who is working, who's next, or that it's
-// your turn.
-
 extension Provider {
-    /// The colour a model's name and edge take in a shared chat.
     var nameTint: Color {
         tint
     }
@@ -69,8 +64,6 @@ extension Session {
     var who: String { ModelChoice.short(model) }
 }
 
-/// A reply in a shared chat: the model's name in its colour, its role, and a line down the side for as
-/// long as it speaks.
 struct Spoken<Content: View>: View {
     let provider: Provider
     let name: String
@@ -80,22 +73,15 @@ struct Spoken<Content: View>: View {
 
     var body: some View {
         HStack(alignment: .top, spacing: 12) {
-        VStack(spacing: 6) {
             Avatar(provider: provider, size: 24)
-            RoundedRectangle(cornerRadius: 1).fill(provider.nameTint).frame(width: 2).frame(maxHeight: .infinity)
-        }
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 8) {
-                ModelName(name: name, provider: provider, size: 14)
-                Text(role).font(Fonts.small).foregroundStyle(Palette.text3)
-                Spacer(minLength: 8)
-                if let date { Text(date, format: .dateTime.hour().minute()).font(Fonts.small).foregroundStyle(Palette.text3) }
+            VStack(alignment: .leading, spacing: 6) {
+                Text(ModelName.split(name).0).font(Fonts.bodyStrong).foregroundStyle(provider.tint)
+                    .frame(height: 24)
+                    .help([name, role, date?.formatted(date: .omitted, time: .shortened) ?? ""].filter { !$0.isEmpty }.joined(separator: " · "))
+                    .accessibilityLabel(name).accessibilityValue(role)
+                content()
             }
-            .frame(height: 24)
-            .accessibilityElement(children: .combine)
-            content()
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
         .fixedSize(horizontal: false, vertical: true)
     }
@@ -106,7 +92,7 @@ struct TeamStatus: View {
     @Environment(AppModel.self) private var model
     let session: Session
 
-    enum Now: Equatable { case needsYou(String), plan, paused, working, yourTurn, nothing }
+    enum Now: Equatable { case needsYou(String), plan, paused, working, nothing }
 
     static func now(_ s: Session) -> Now {
         let side = s.sideRuns.first { !$0.approvals.isEmpty || !$0.questions.isEmpty }
@@ -117,7 +103,7 @@ struct TeamStatus: View {
         if s.isWorking || !s.sideRuns.isEmpty { return .working }
         if s.plan?.phase == .proposed { return .plan }
         if s.plan?.phase == .paused { return .paused }
-        return s.messages.contains { $0.author == .claude } ? .yourTurn : .nothing
+        return .nothing
     }
 
     /// The row holds Stop while a team works; otherwise it sits by Send.
@@ -131,7 +117,8 @@ struct TeamStatus: View {
                 case let .needsYou(what):
                     dot(Palette.amber)
                     Text(what).font(Fonts.smallStrong).foregroundStyle(Palette.text)
-                    button("Show") { NotificationCenter.default.post(name: .scrollChatToEnd, object: nil) }
+                    button("Show") { let id = session.approvals.first?.id ?? session.questions.first?.id ?? session.plans.first?.id
+                        NotificationCenter.default.post(name: id == nil ? .scrollChatToEnd : .jumpToRequest, object: id) }
                 case .plan:
                     dot(Palette.amber)
                     Text("The plan is ready to start").font(Fonts.smallStrong).foregroundStyle(Palette.text)
@@ -141,19 +128,11 @@ struct TeamStatus: View {
                     Text("Nobody is working · the plan is paused").font(Fonts.small).foregroundStyle(Palette.text2)
                     button("Resume") { model.startPlan(session) }
                 case .working: working
-                case .yourTurn:
-                    dot(Palette.text3)
-                    // A reply that failed has its own buttons, which pick up the same turn.
-                    if session.didntAnswer { Text("Nobody is working · the last reply didn’t finish").font(Fonts.small).foregroundStyle(Palette.text2) }
-                    else {
-                        Text("Nobody is working · waiting for you").font(Fonts.small).foregroundStyle(Palette.text2)
-                        button("Carry on") { model.send("Carry on.", in: session) }
-                    }
                 case .nothing: EmptyView()
                 }
                 if now != .working { Spacer(minLength: 0) }
                 if Self.hasStop(session) {
-                    Button { model.stop(session) } label: {
+                    Button { NotificationCenter.default.post(name: .stopCurrentReply, object: session.id) } label: {
                         HStack(spacing: 6) {
                             Image(systemName: "stop.fill").font(.system(size: 8, weight: .bold))
                             Text("Stop").font(Fonts.smallStrong)
@@ -162,7 +141,7 @@ struct TeamStatus: View {
                         .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Palette.borderStrong))
                         .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain).keyboardShortcut(.cancelAction).help("Stop (esc)")
+                    .buttonStyle(.plain).help("Stop (esc)")
                     .disabled(PictureViewer.shared.isOpen)
                 }
             }

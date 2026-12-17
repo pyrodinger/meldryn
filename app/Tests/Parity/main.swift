@@ -59,6 +59,13 @@ MainActor.assumeIsolated {
     }
 
     let app = AppModel.shared
+    if kit("chat", paid: false) { chatParity() }
+    if kit("workspace", paid: false) { workspaceParity() }
+    if kit("settings", paid: false) { settingsParity() }
+    if kit("report", paid: false) { reportParity() }
+    if kit("background", paid: false) { backgroundParity() }
+    if kit("catalog", paid: false) { catalogParity() }
+    if kit("beta", paid: false) { betaParity(app, work: work) }
 
     /// Waits for the session to go quiet, allowing every approval and picking the first answer to questions.
     func settle(_ s: Session, _ secs: Double = 240) {
@@ -211,10 +218,13 @@ MainActor.assumeIsolated {
         let a = c.members.isEmpty ? app.invite(G, to: c, once: false) : c.members[1]
         let lead = c.members[0]
         c.speaker = lead.id
-        app.answer(Approval(id: "t1", tool: "Bash", summary: "ls", input: Data()), in: c, allow: true, forSession: true)
-        let leadHas = c.allowedThisSession.contains(c.allowKey("Bash"))
+        let approval = Approval(id: "t1", tool: "Bash", summary: "ls", input: Data(),
+                                action: RuleAction.make("Bash", ["command": "ls", "cwd": c.folder.path], folder: c.folder))
+        c.approvals = [approval]
+        app.answer(approval, in: c, allow: true, forSession: true)
+        let leadHas = PermissionRule.permits(approval, in: c)
         c.speaker = a.id
-        let otherHas = c.allowedThisSession.contains(c.allowKey("Bash"))
+        let otherHas = PermissionRule.permits(approval, in: c)
         check("safety: Allow for this session stays with the agent that asked", leadHas && !otherHas, "lead=\(leadHas) other=\(otherHas)")
         app.delete(c)
 

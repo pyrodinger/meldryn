@@ -450,6 +450,10 @@ private final class Lines {
             let n = min(Self.piece, at), b = bytes(at - n, n)
             guard b.count == n else { return }
             at -= n
+            if !b.withUnsafeBytes({ memchr($0.baseAddress!, 0x0A, $0.count) != nil }) {
+                later.append(b[...])
+                continue
+            }
             var to = b.count
             while let nl = b[..<to].lastIndex(of: 0x0A) {
                 let line = whole(b[(nl + 1)..<to])

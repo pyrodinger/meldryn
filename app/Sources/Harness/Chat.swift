@@ -4,28 +4,68 @@ import UniformTypeIdentifiers
 struct ChatView: View {
     /// What happens to a waiting message next.
     static func queuedLabel(_ i: Int, _ q: QueuedMessage, in s: Session) -> String {
+        if let m = q.recipient {
+            return (q.held == true ? "On hold · " : "To ") + (m.everyone ? m.name : ModelChoice.short(m.model))
+        }
+        if q.held == true { return "On hold" }
         if i > 0 { return "Sends after the one above" }
-        return q.held == true ? "Not sent · Meldryn closed first" : "\(s.who) gets this when it finishes"
+        return "\(s.who) gets this when it finishes"
     }
 
     @Environment(AppModel.self) private var model
     let session: Session
 
+    @AppStorage("confirmStop") private var confirmStop = true
+    @StateObject private var stopAlert = Box(false)
+    @StateObject private var canGoBack = Box(false)
+
     var body: some View {
         VStack(spacing: 0) {
             Header(session: session)
-            let empty = session.messages.isEmpty && !session.isWorking
+            LinkedChats(session: session)
+            let empty = session.messages.isEmpty && !session.isWorking && session.queued.isEmpty
             if empty {
-                Text("What are we making?").font(Font.custom("Geist", size: 24).weight(.semibold)).foregroundStyle(Palette.text)
-                    .padding(.bottom, 20).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+                Spacer(minLength: 8)
+                Text("What are we making?").font(Font.custom("Geist", size: 24).weight(.medium))
+                    .foregroundStyle(Palette.text).frame(height: 28).padding(.bottom, 28)
             } else {
-                Conversation(session: session)
+                Conversation(session: session, canGoBack: $canGoBack.value)
             }
             ToolHintSlot(session: session)
+            if !empty { LongChatHint(session: session) }
             Composer(session: session)
-            if empty { Color.clear.frame(maxWidth: .infinity, maxHeight: .infinity) }
+            if empty {
+                if session.attachments.isEmpty && !session.draftText.contains("\n") {
+                    FirstChatStarters(session: session)
+                        .opacity(session.hasDraft ? 0 : 1)
+                        .allowsHitTesting(!session.hasDraft).accessibilityHidden(session.hasDraft)
+                }
+                Spacer(minLength: 8)
+            }
         }
         .frame(maxWidth: .infinity)
+        .onReceive(NotificationCenter.default.publisher(for: .stopCurrentReply)) { n in
+            guard n.object as? UUID == session.id, session.isWorking else { return }
+            if confirmStop { stopAlert.value = true } else { model.stop(session) }
+        }
+        .onKeyPress(.escape) {
+            guard !PictureViewer.shared.isOpen, !session.stopping,
+                  NSApp.keyWindow?.sheetParent == nil, NSApp.keyWindow?.attachedSheet == nil,
+                  !model.showSetup, !model.showSettings, !model.showReport,
+                  Workspace.shared.sheet == nil, session.replying == nil else { return .ignored }
+            if canGoBack.value {
+                NotificationCenter.default.post(name: .returnToReading, object: nil)
+                return .handled
+            }
+            guard session.isWorking else { return .ignored }
+            if confirmStop { stopAlert.value = true } else { model.stop(session) }
+            return .handled
+        }
+        .alert("Stop this reply?", isPresented: $stopAlert.value) {
+            Button("Keep working", role: .cancel) {}
+            Button("Stop", role: .destructive) { if session.isWorking { model.stop(session) } }
+        }
+        .onChange(of: session.isWorking) { if !session.isWorking { stopAlert.value = false } }
         // File paths in replies open in your editor, at the line when there is one.
         .environment(\.openURL, OpenURLAction { url in
             guard url.scheme == PathLink.scheme else { return .systemAction }
@@ -40,28 +80,49 @@ private struct Header: View {
     let session: Session
 
     var body: some View {
-        HStack(spacing: 8) {
-            HStack(spacing: 8) {
-                if session.folder != model.scratch {
-                    Text(session.folder.lastPathComponent).foregroundStyle(Palette.text3).layoutPriority(-1)
-                        .help(session.folder.path)
-                    Image(systemName: "chevron.right").font(.system(size: 9, weight: .semibold)).foregroundStyle(Palette.text3)
-                }
-                Text(session.title).fontWeight(.medium).foregroundStyle(Palette.text)
+        HStack(spacing: 6) {
+            let fresh = session.messages.isEmpty && !session.titled && !session.isCollab && session.folder == model.scratch
+            if fresh {
+                Text("New chat").font(Fonts.bodyStrong).foregroundStyle(Palette.text)
+            } else {
+                Menu {
+                    Button("Find in chat") { NotificationCenter.default.post(name: .findInConversation, object: nil) }
+                    Button("Bookmarks") { session.showBookmarks = true }
+                    Button("Select messages") { NotificationCenter.default.post(name: .selectChatMessages, object: nil) }
+                    Button("Go to first message") { session.jumpTarget = session.messages.first?.id }
+                    if let m = session.messages.last(where: { $0.report != nil }) {
+                        Button("Latest team report") { session.jumpTarget = m.id }
+                    }
+                    if session.isCollab && !session.didntAnswer && LongChat.betweenTasks(session) {
+                        Button("Carry on") { model.send("Carry on.", in: session) }
+                    }
+                    Divider()
+                    Button("Move to project…") { Workspace.shared.sheet = .move(session.id) }
+                    Button("Notifications…") { Workspace.shared.sheet = .notifications(session.id) }
+                    Button("Export…") { Workspace.shared.sheet = .export(session.id) }
+                    Divider()
+                    Button(model.focusMode ? "Exit focus mode" : "Focus mode") { model.focusMode.toggle() }
+                    if session.folder != model.scratch {
+                        Button("Show folder in Finder") { NSWorkspace.shared.open(session.folder) }
+                    }
+                } label: {
+                    Text(session.title).font(Fonts.bodyStrong).foregroundStyle(Palette.text).lineLimit(1)
+                }.menuStyle(.borderlessButton).menuIndicator(.visible)
+                    .frame(minWidth: 36, maxWidth: 260, alignment: .leading).help(session.folder.path)
             }
-            .font(Fonts.panel).lineLimit(1)
-            .frame(minWidth: 160, alignment: .leading)   // the title keeps room; member chips shrink to logos first
-            Spacer(minLength: 16)
+            Spacer(minLength: 0)
             MemberChips(session: session).layoutPriority(1)
-            Button { model.showDetails.toggle() } label: {
-                Image(systemName: "sidebar.right").font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(model.showDetails ? Palette.text : Palette.text2)
-                    .frame(width: 28, height: 28)
-                    .background(model.showDetails ? Palette.surface2 : .clear, in: RoundedRectangle(cornerRadius: 6))
-                    .contentShape(Rectangle())
+            if !fresh || model.showDetails || model.focusMode {
+                Button { if model.focusMode { model.focusMode = false; model.showDetails = true } else { model.showDetails.toggle() } } label: {
+                    Image(systemName: "sidebar.right").font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(model.showDetails ? Palette.text : Palette.text2)
+                        .frame(width: 28, height: 28)
+                        .background(model.showDetails ? Palette.surface2 : .clear, in: RoundedRectangle(cornerRadius: 6))
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help(model.showDetails ? "Hide details (⌘I)" : "Show details (⌘I)")
             }
-            .buttonStyle(.plain)
-            .help(model.showDetails ? "Hide details (⌘I)" : "Show details (⌘I)")
         }
         .padding(.leading, 16).padding(.trailing, 12)
         .frame(height: 48)
@@ -72,8 +133,10 @@ private struct Header: View {
 private struct Conversation: View {
     @Environment(AppModel.self) private var model
     let session: Session
+    @Binding var canGoBack: Bool
     /// Follow the reply as it streams, but only while you're at the bottom; scrolling up to read stops the follow.
     @StateObject private var following = Box(true)
+    @StateObject private var overflows = Box(false)
     @StateObject private var room = Box<CGFloat>(0)   // how tall the visible part is
 
     // Find in chat (⌘F), as in Claude and ChatGPT: the matching message is scrolled to and marked.
@@ -105,8 +168,7 @@ private struct Conversation: View {
         let m = matches
         guard !m.isEmpty else { return }
         pick.value = (i % m.count + m.count) % m.count
-        following.value = false
-        withAnimation(.easeOut(duration: 0.2)) { proxy.scrollTo(m[pick.value], anchor: .center) }
+        jump(m[pick.value], proxy)
     }
 
     private func findBar(_ proxy: ScrollViewProxy) -> some View {
@@ -118,7 +180,7 @@ private struct Conversation: View {
                 .focused($findFocused)
                 .onSubmit { show(pick.value + 1, proxy) }
                 .onChange(of: query.value) { pick.value = 0; show(0, proxy) }
-                .onKeyPress(.escape) { finding.value = false; query.value = ""; return .handled }
+                .onKeyPress(.escape) { finding.value = false; query.value = ""; highlighted.value = nil; return .handled }
             if !query.value.isEmpty {
                 Text(m.isEmpty ? "No results" : "\(pick.value + 1) of \(m.count)").font(Fonts.small).foregroundStyle(Palette.text2).monospacedDigit()
             }
@@ -127,7 +189,7 @@ private struct Conversation: View {
                 .keyboardShortcut(.return, modifiers: .shift)
             Button { show(pick.value + 1, proxy) } label: { Image(systemName: "chevron.down").font(.system(size: 11, weight: .semibold)).frame(width: 24, height: 24) }
                 .buttonStyle(.plain).foregroundStyle(Palette.text2).disabled(m.isEmpty).help("Next (↩)")
-            Button { finding.value = false; query.value = "" } label: { Image(systemName: "xmark").font(.system(size: 11, weight: .semibold)).frame(width: 24, height: 24) }
+            Button { finding.value = false; query.value = ""; highlighted.value = nil } label: { Image(systemName: "xmark").font(.system(size: 11, weight: .semibold)).frame(width: 24, height: 24) }
                 .buttonStyle(.plain).foregroundStyle(Palette.text2).help("Close (Esc)")
         }
         .padding(.leading, 12).padding(.trailing, 4).frame(width: 360, height: 40)
@@ -137,84 +199,323 @@ private struct Conversation: View {
         .padding(12)
     }
 
+    @AppStorage("reduceMotion") private var reduceMotion = false
+    @AppStorage("announceReplies") private var announce = true
+    @StateObject private var top = Box<UUID?>(nil)
+    @StateObject private var back = Box<UUID?>(nil)
+    @StateObject private var selected = Box<Set<UUID>?>(nil)
+    @StateObject private var editing = Box<ChatMessage?>(nil)
+    @StateObject private var highlighted = Box<UUID?>(nil)
+    @StateObject private var expanded = Box(false)
+    @StateObject private var restored = Box(false)
+
+    private var prompts: [ChatMessage] { session.messages.filter { $0.author == .you && $0.checkIn == nil } }
+
+    private func scroll<ID: Hashable>(_ id: ID, proxy: ScrollViewProxy, anchor: UnitPoint = .top) {
+        withAnimation(Motion.reduced ? nil : .easeOut(duration: 0.16)) { proxy.scrollTo(id, anchor: anchor) }
+    }
+
+    private func jump(_ id: UUID, _ proxy: ScrollViewProxy, remember: Bool = true) {
+        guard session.messages.contains(where: { $0.id == id }) else { return }
+        if remember && back.value == nil { back.value = top.value }
+        following.value = false
+        highlighted.value = id
+        scroll(id, proxy: proxy)
+    }
+
+    private func request(_ id: String, _ proxy: ScrollViewProxy) {
+        if back.value == nil { back.value = top.value }
+        following.value = false
+        scroll(id, proxy: proxy, anchor: .center)
+    }
+
     private func toEnd(_ proxy: ScrollViewProxy) {
         following.value = true
-        withAnimation(.easeOut(duration: 0.2)) { proxy.scrollTo("end", anchor: .bottom) }
+        back.value = nil
+        highlighted.value = nil
+        scroll("end", proxy: proxy, anchor: .bottom)
+        markRead()
+    }
+
+    private func markRead() {
+        if session.chatState.firstUnread != nil || session.chatState.anchor != nil {
+            session.chatState.firstUnread = nil
+            session.chatState.anchor = nil
+            model.save(session)
+        }
+    }
+
+    private func savePlace() {
+        guard restored.value else { return }
+        session.chatState.anchor = following.value ? nil : top.value
+        model.save(session)
+    }
+
+    private func restore(_ proxy: ScrollViewProxy) {
+        guard !restored.value else { return }
+        let id = session.jumpTarget ?? session.chatState.anchor ?? session.chatState.firstUnread
+        let pending = session.requestTarget
+        session.jumpTarget = nil
+        session.requestTarget = nil
+        if let pending { request(pending, proxy) }
+        else if let id { jump(id, proxy, remember: false) }
+        restored.value = true
+    }
+
+    private func changed(_ oldCount: Int, _ proxy: ScrollViewProxy) {
+        if following.value {
+            follow(proxy)
+        } else if session.chatState.firstUnread == nil, oldCount < session.messages.count {
+            session.chatState.firstUnread = session.messages.dropFirst(oldCount).first { $0.author == .claude }?.id
+        }
+        if announce, let m = session.messages.last, m.author == .claude, m.part != true, NSApp.isActive {
+            NSAccessibility.post(element: NSApp as Any, notification: .announcementRequested,
+                                 userInfo: [.announcement: "\(m.agent) replied", .priority: NSAccessibilityPriorityLevel.medium.rawValue])
+        }
+    }
+
+    private func handle(_ key: KeyPress, _ proxy: ScrollViewProxy) -> KeyPress.Result {
+        let up = key.key == .upArrow
+        if key.modifiers.contains(.command) {
+            if up, let first = session.messages.first { jump(first.id, proxy) } else { toEnd(proxy) }
+            return .handled
+        }
+        guard key.modifiers.contains(.option),
+              let i = session.messages.firstIndex(where: { $0.id == top.value }) else { return .ignored }
+        let m = up ? session.messages[..<i].last { $0.author == .you } : session.messages.dropFirst(i + 1).first { $0.author == .you }
+        if let m { jump(m.id, proxy) } else if !up { toEnd(proxy) }
+        return .handled
+    }
+
+    private func toggleBookmark(_ id: UUID) {
+        if session.bookmarks.contains(id) { session.bookmarks.remove(id) }
+        else { session.bookmarks.insert(id) }
+        model.save(session)
+    }
+
+    private func toggleSelection(_ id: UUID) {
+        var ids = selected.value ?? []
+        if !ids.insert(id).inserted { ids.remove(id) }
+        selected.value = ids
+    }
+
+    private func copy(_ messages: [ChatMessage]) {
+        let content = messages.map { m in
+            messages.count > 1 ? "\(m.author == .you ? "You" : m.agent)\n\(m.text)" : m.text
+        }.joined(separator: "\n\n")
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(content, forType: .string)
+    }
+
+    @ViewBuilder private var selectionBar: some View {
+        if let ids = selected.value {
+            HStack(spacing: 14) {
+                Text("\(ids.count) selected").font(Fonts.smallStrong)
+                Spacer()
+                Button("Copy") {
+                    copy(session.messages.filter { ids.contains($0.id) })
+                    selected.value = nil
+                }.disabled(ids.isEmpty)
+                Button("Bookmark") {
+                    session.bookmarks.formUnion(ids)
+                    model.save(session)
+                    selected.value = nil
+                }.disabled(ids.isEmpty)
+                Button("Done") { selected.value = nil }
+            }
+            .font(Fonts.small).foregroundStyle(Palette.text)
+            .padding(10).frame(maxWidth: 680)
+        }
+    }
+
+    @ViewBuilder private func menu(_ m: ChatMessage) -> some View {
+        Button("Copy") { copy([m]) }.disabled(m.text.isEmpty)
+        Button("Select messages") { toggleSelection(m.id) }
+        Button(session.bookmarks.contains(m.id) ? "Remove bookmark" : "Bookmark") { toggleBookmark(m.id) }
+        Button("Remind me…") { Workspace.shared.sheet = .remind(session.id, m.id) }
+        if m.author == .you && m.linked != true {
+            Button("Edit in new branch…") { editing.value = m }.disabled(!LongChat.betweenTasks(session))
+        }
+        if m.author == .claude {
+            Button("Reply") { session.replying = m.id; NotificationCenter.default.post(name: .focusComposer, object: nil) }
+        }
+        if m.step != nil { Button(expanded.value ? "Collapse all steps" : "Expand all steps") { expanded.value.toggle() } }
+    }
+
+    private func divider(_ title: String, accent: Bool = false) -> some View {
+        HStack(spacing: 12) {
+            Rectangle().frame(height: 1)
+            Text(title).font(Fonts.small).fixedSize()
+            Rectangle().frame(height: 1)
+        }.foregroundStyle(accent ? Palette.accent : Palette.text3.opacity(0.75))
+    }
+
+    private func cell(_ m: ChatMessage, named: Bool, date: Bool, found: Bool, proxy: ScrollViewProxy) -> some View {
+        VStack(alignment: .leading, spacing: 14) {
+            if date { divider(m.date.formatted(date: .abbreviated, time: .omitted)) }
+            if m.id == session.chatState.firstUnread { divider("New replies", accent: true) }
+            HStack(alignment: .top, spacing: 8) {
+                if let ids = selected.value {
+                    Button { toggleSelection(m.id) } label: {
+                        Image(systemName: ids.contains(m.id) ? "checkmark.circle.fill" : "circle")
+                    }.buttonStyle(.plain).foregroundStyle(Palette.accent).accessibilityLabel("Select message")
+                }
+                teamRow(m, proxy) {
+                    MessageRow(message: m, named: named,
+                               isLast: m.id == session.messages.last?.id && !session.isWorking,
+                               found: found,
+                               retry: { model.retry(session) },
+                               reply: { session.replying = m.id; NotificationCenter.default.post(name: .focusComposer, object: nil) },
+                               jump: { id in jump(id, proxy) },
+                               edit: m.author == .you && m.linked != true && LongChat.betweenTasks(session) ? { editing.value = m } : nil,
+                               branch: model.canBranch(m, in: session) ? { model.branch(m, in: session) } : nil,
+                               bookmark: session.bookmarks.contains(m.id) ? nil : { toggleBookmark(m.id) })
+                        .equatable()
+                }
+                if session.bookmarks.contains(m.id) {
+                    Button { toggleBookmark(m.id) } label: { Image(systemName: "bookmark.fill") }
+                        .buttonStyle(.plain).font(Fonts.small).foregroundStyle(Palette.accent).accessibilityLabel("Remove bookmark")
+                }
+            }
+            .contentShape(Rectangle()).contextMenu { menu(m) }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(GeometryReader { g in
+            Color.clear.preference(key: MessageFrames.self, value: [m.id: g.frame(in: .named(session.id))])
+        })
+        .id(m.id)
+    }
+
+    private func content(_ proxy: ScrollViewProxy) -> some View {
+        let named = named
+        let all = session.messages
+        let results = matches
+        let found = results.indices.contains(pick.value) ? results[pick.value] : highlighted.value
+        return LazyVStack(alignment: .leading, spacing: 24) {
+            ForEach(Array(all.enumerated()), id: \.element.id) { index, m in
+                cell(m, named: named, date: index > 0 && !Calendar.current.isDate(m.date, inSameDayAs: all[index - 1].date),
+                     found: m.id == found, proxy: proxy)
+            }
+            ForEach(session.sideRuns) { r in SideRunCard(session: session, run: r) }
+            if session.isWorking, !session.isCollab || LiveReply.started(session) {
+                LiveReply(session: session, named: named)
+            }
+            ForEach(session.approvals) { a in ApprovalCard(session: session, approval: a).id(a.id) }
+            ForEach(session.questions) { q in QuestionCard(session: session, question: q).id(q.id) }
+            ForEach(session.plans) { p in PlanCard(session: session, plan: p).id(p.id) }
+            QueuedList(session: session)
+            Color.clear.frame(height: 1).id("end")
+        }
+        .animation(reduceMotion ? nil : Motion.settle, value: shape)
+        .frame(maxWidth: 680)
+        .padding(.horizontal, 28).padding(.top, 36).padding(.bottom, 32)
+        .frame(maxWidth: .infinity)
+        .frame(minHeight: room.value, alignment: .top)
+        .background(GeometryReader { g in
+            let frame = g.frame(in: .named(session.id))
+            Color.clear
+                .onChange(of: frame.height > room.value + 1, initial: true) { _, large in overflows.value = large }
+                .onChange(of: frame) { before, after in
+                guard restored.value, room.value > 0 else { return }
+                if after.maxY <= room.value + 20 {
+                    following.value = true
+                    markRead()
+                } else if after.minY > before.minY + 0.1 && abs(after.height - before.height) < 1 {
+                    following.value = false
+                }
+            }
+        })
+    }
+
+    @ViewBuilder private func bottom(_ proxy: ScrollViewProxy) -> some View {
+        if !following.value || back.value != nil {
+            let unread = session.chatState.firstUnread
+            let count = session.messages.firstIndex { $0.id == unread }.map {
+                session.messages[$0...].filter { $0.author == .claude }.count
+            } ?? 0
+            ReadingControls(count: count, resume: back.value.map { id in
+                { back.value = nil; jump(id, proxy, remember: false) }
+            }, firstUnread: unread.map { id in { jump(id, proxy) } }, end: { toEnd(proxy) })
+        }
+    }
+
+    private func timeline(_ proxy: ScrollViewProxy) -> some View {
+        ScrollView { content(proxy) }
+            .coordinateSpace(name: session.id)
+            .onPreferenceChange(MessageFrames.self) { frames in
+                let first = frames.filter { $0.value.maxY > 2 && $0.value.minY < room.value }
+                    .min { $0.value.minY < $1.value.minY }?.key
+                if let first, first != top.value { top.value = first }
+            }
+            .background(GeometryReader { g in Color.clear
+                .onAppear { room.value = g.size.height }
+                .onChange(of: g.size.height) { _, h in room.value = h } })
+            .scrollIndicators(.hidden)
+            .defaultScrollAnchor(.bottom)
+            .focusable()
+            .onKeyPress(keys: [.upArrow, .downArrow]) { handle($0, proxy) }
+            .safeAreaInset(edge: .top, spacing: 0) {
+                VStack(spacing: 0) {
+                    selectionBar
+                    CheckInBar(session: session)
+                    PlanPin(session: session).id(session.plan?.proposedIn)
+                }.background(Palette.bg)
+            }
+            .overlay(alignment: .bottom) { bottom(proxy) }
+            .overlay(alignment: .trailing) {
+                if overflows.value, !prompts.isEmpty, room.value > 130 {
+                    PromptRail(prompts: prompts, current: top.value, jump: { jump($0, proxy) }) {
+                        if let first = session.messages.first { jump(first.id, proxy) }
+                    }
+                }
+            }
+            .overlay(alignment: .topTrailing) { if finding.value { findBar(proxy) } }
+            .onReceive(NotificationCenter.default.publisher(for: .scrollChatToEnd)) { _ in toEnd(proxy) }
+            .onReceive(NotificationCenter.default.publisher(for: .jumpToRequest)) { n in
+                if let id = n.object as? String { request(id, proxy) }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .findInConversation)) { _ in openFind() }
+            .onReceive(NotificationCenter.default.publisher(for: .returnToReading)) { _ in
+                if finding.value { finding.value = false; query.value = ""; highlighted.value = nil }
+                else if selected.value != nil { selected.value = nil }
+                else if let id = back.value { back.value = nil; jump(id, proxy, remember: false) }
+            }
+            .onChange(of: finding.value || selected.value != nil || back.value != nil) { _, active in canGoBack = active }
+            .onReceive(NotificationCenter.default.publisher(for: .selectChatMessages)) { _ in selected.value = [] }
+            .background(Button("") { openFind() }.keyboardShortcut("f").opacity(0).allowsHitTesting(false))
+    }
+
+    private func openFind() {
+        finding.value = true
+        DispatchQueue.main.async { findFocused = true }
     }
 
     var body: some View {
+        @Bindable var chat = session
         ScrollViewReader { proxy in
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: session.isCollab ? 16 : 24) {
-                        let named = named
-                        ForEach(session.messages) { m in
-                            teamRow(m, proxy) {
-                            MessageRow(message: m, named: named, isLast: m.id == session.messages.last?.id && !session.isWorking,
-                                       found: finding.value && matches.indices.contains(pick.value) && matches[pick.value] == m.id,
-                                       retry: { model.retry(session) },
-                                       reply: { session.replying = m.id; NotificationCenter.default.post(name: .focusComposer, object: nil) },
-                                       jump: { id in withAnimation(.easeOut(duration: 0.2)) { proxy.scrollTo(id, anchor: .center) } },
-                                       edit: model.canEdit(m, in: session) ? {
-                                           if let (text, _) = model.edit(m, in: session) {
-                                               NotificationCenter.default.post(name: .fillComposer, object: text)
-                                           }
-                                       } : nil,
-                                       branch: model.canBranch(m, in: session) ? { model.branch(m, in: session) } : nil)
-                                .equatable()
-                            }
-                            .id(m.id)
-                            .transition(.opacity)
-                        }
-                        ForEach(session.sideRuns) { r in SideRunCard(session: session, run: r).transition(.opacity) }
-                        // In a team the message bar says who's working, so the chat waits for the first words.
-                        if session.isWorking, !session.isCollab || LiveReply.started(session) { LiveReply(session: session, named: named).transition(.opacity) }
-                        ForEach(session.approvals) { a in ApprovalCard(session: session, approval: a).transition(.opacity) }
-                        ForEach(session.questions) { q in QuestionCard(session: session, question: q).transition(.opacity) }
-                        ForEach(session.plans) { p in PlanCard(session: session, plan: p).transition(.opacity) }
-                        QueuedList(session: session)
-                        // A tall invisible marker over the last 200pt: still on screen while new text arrives,
-                        // gone only when you scroll up to read. That decides whether to keep following.
-                        Color.clear.frame(height: 200).padding(.top, -200)
-                            .onAppear { following.value = true }
-                            .onDisappear { following.value = false }
-                        Color.clear.frame(height: 1).id("end")
-                            .onReceive(NotificationCenter.default.publisher(for: .scrollChatToEnd)) { _ in toEnd(proxy) }
-                    }
-                    .animation(Motion.settle, value: shape)
-                    .frame(maxWidth: 680)
-                    .padding(.horizontal, 24).padding(.top, 24).padding(.bottom, 40)
-                    .frame(maxWidth: .infinity)
-                    // A short chat fills the window from the top, so there's nothing to scroll.
-                    .frame(minHeight: room.value, alignment: .top)
+            timeline(proxy)
+                .sheet(item: $editing.value) { EditChatPrompt(session: session, message: $0) }
+                .sheet(isPresented: $chat.showBookmarks) { ChatIndex(session: session) { jump($0, proxy) } }
+                .onAppear { DispatchQueue.main.async { restore(proxy) } }
+                .onDisappear { savePlace(); canGoBack = false }
+                .onReceive(NotificationCenter.default.publisher(for: NSApplication.willResignActiveNotification)) { _ in savePlace() }
+                .onChange(of: session.jumpTarget) {
+                    if let id = session.jumpTarget { session.jumpTarget = nil; jump(id, proxy) }
                 }
-                .background(GeometryReader { g in Color.clear
-                    .onAppear { room.value = g.size.height }
-                    .onChange(of: g.size.height) { _, h in room.value = h } })
-                .scrollIndicators(.hidden)
-                .defaultScrollAnchor(.bottom)
-                // The team's plan stays in sight over the chat while it runs. Each plan starts folded, whatever the last one was.
-                .safeAreaInset(edge: .top, spacing: 0) {
-                    VStack(spacing: 0) { CheckInBar(session: session); PlanPin(session: session).id(session.plan?.proposedIn) }.background(Palette.bg)
-                        .animation(Motion.settle, value: session.plan?.live)
+                .onChange(of: session.requestTarget) {
+                    if let id = session.requestTarget { session.requestTarget = nil; request(id, proxy) }
                 }
-                // Text fades out above the message bar instead of running into it.
-                .overlay(alignment: .bottom) {
-                    LinearGradient(colors: [Palette.bg.opacity(0), Palette.bg], startPoint: .top, endPoint: .bottom)
-                        .frame(height: 32).allowsHitTesting(false)
-                }
-                .overlay(alignment: .topTrailing) { if finding.value { findBar(proxy) } }
-                .background(Button("") { finding.value = true; findFocused = true }.keyboardShortcut("f").opacity(0).allowsHitTesting(false))
-            .onChange(of: session.messages.count) { following.value = true; withAnimation(Motion.settle) { proxy.scrollTo("end", anchor: .bottom) } }
-            .onChange(of: session.live.count) { follow(proxy) }
-            .onChange(of: session.approvals.count) { follow(proxy) }
-            .onChange(of: session.questions.count + session.plans.count) { follow(proxy) }
-            .onChange(of: session.queued.count) { follow(proxy) }
-            .onChange(of: session.liveSteps.count) { follow(proxy) }
+                .onChange(of: session.messages.count) { old, _ in changed(old, proxy) }
+                .onChange(of: session.live.count) { follow(proxy) }
+                .onChange(of: session.approvals.count) { follow(proxy) }
+                .onChange(of: session.questions.count + session.plans.count) { follow(proxy) }
+                .onChange(of: session.queued.count) { follow(proxy) }
+                .onChange(of: session.liveSteps.count) { follow(proxy) }
         }
     }
 
     private func follow(_ proxy: ScrollViewProxy) {
-        if following.value { withAnimation(Motion.follow) { proxy.scrollTo("end", anchor: .bottom) } }
+        if following.value { withAnimation(reduceMotion ? nil : Motion.follow) { proxy.scrollTo("end", anchor: .bottom) } }
     }
 
     /// What's in the chat, not how long it is: streaming words don't count as a change of shape.
@@ -231,7 +532,7 @@ private struct Conversation: View {
             PassLine(session: session, message: m, pass: p)
         } else if let r = m.report {
             ReportCard(session: session, message: m, report: r)
-        } else if let id = m.step {
+        } else if let id = m.step, !expanded.value && m.id != highlighted.value {
             FoldedStep(message: m, step: session.plan?.steps.first { $0.id == id }, full: row)
         } else if m.planned == true, session.plan?.proposedIn == m.id, session.plan?.phase == .proposed {
             VStack(alignment: .leading, spacing: 12) {
@@ -256,12 +557,14 @@ struct MessageRow: View, Equatable {
     var jump: (UUID) -> Void = { _ in }
     var edit: (() -> Void)? = nil      // only when the model can go back to before this message
     var branch: (() -> Void)? = nil
+    var bookmark: (() -> Void)? = nil
     @StateObject private var hover = Box(false)
     @StateObject private var copied = Box(false)
-    @StateObject private var showEdits = Box(false)
+    @AppStorage("chatTextScale") private var chatTextScale = 1.0
+    @StateObject private var expanded = Box(false)
 
     static func == (a: MessageRow, b: MessageRow) -> Bool {
-        a.message == b.message && a.named == b.named && a.isLast == b.isLast && a.found == b.found && (a.edit == nil) == (b.edit == nil) && (a.branch == nil) == (b.branch == nil)
+        a.message == b.message && a.named == b.named && a.isLast == b.isLast && a.found == b.found && (a.edit == nil) == (b.edit == nil) && (a.branch == nil) == (b.branch == nil) && (a.bookmark == nil) == (b.bookmark == nil)
     }
 
     /// "/pstack:bro make it short" → ("pstack:bro", "make it short")
@@ -316,7 +619,11 @@ struct MessageRow: View, Equatable {
                                 let rest = Mention.versioned(rest)
                                 Text(rest).font(Fonts.reading).foregroundStyle(Palette.reading).lineHeight(14, 22)
                                     .textSelection(.enabled)
-                                    .overlay(alignment: .topLeading) { TagOverlay(text: rest, spacing: 22 - 14 * 1.2, ground: Palette.surface2) }
+                                    .overlay(alignment: .topLeading) {
+                                        if chatTextScale == 1 {
+                                            TagOverlay(text: rest, spacing: 22 - 14 * 1.2, ground: Palette.surface2)
+                                        }
+                                    }
                             }
                         }
                         .padding(.horizontal, 14).padding(.vertical, 8)
@@ -350,6 +657,7 @@ struct MessageRow: View, Equatable {
     private var mine: some View {
         HStack(spacing: 0) {
             time.padding(.trailing, 4)
+            if let bookmark { Action(icon: "bookmark", label: "Bookmark", action: bookmark) }
             Action(icon: copied.value ? "checkmark" : "doc.on.doc", label: copied.value ? "Copied" : "Copy", action: copy)
             if let edit { Action(icon: "pencil", label: "Edit", action: edit) }
         }
@@ -358,7 +666,7 @@ struct MessageRow: View, Equatable {
     /// What you can do with a reply, while the mouse is on it.
     private var actions: some View {
         HStack(spacing: 0) {
-            if let t = message.tokens { TokenMeta(use: t).padding(.trailing, 4) }
+            if let bookmark { Action(icon: "bookmark", label: "Bookmark", action: bookmark) }
             Action(icon: copied.value ? "checkmark" : "doc.on.doc", label: copied.value ? "Copied" : "Copy", action: copy)
             Action(icon: "arrowshape.turn.up.left", label: "Reply", action: reply)
             if let branch { Action(icon: "arrow.triangle.branch", label: "Branch", action: branch) }
@@ -366,15 +674,44 @@ struct MessageRow: View, Equatable {
         }
     }
 
+    private func activity(_ steps: [Step]) -> String {
+        let files = EditCards.total(steps).files
+        let others = steps.filter { $0.kind != .edit || $0.failed }
+        let failed = others.filter(\.failed).count
+        var parts: [String] = []
+        if files > 0 { parts.append(files == 1 ? "1 file changed" : "\(files) files changed") }
+        if failed > 0 {
+            parts.append("\(failed) failed")
+        } else if !others.isEmpty {
+            let noun = others.allSatisfy { $0.kind == .command } ? "command" : "step"
+            parts.append("\(others.count) \(noun)" + (others.count == 1 ? "" : "s"))
+        }
+        return parts.isEmpty ? "Details" : parts.joined(separator: " · ")
+    }
+
     private var said: some View {
             VStack(alignment: .leading, spacing: 8) {
-                if let h = message.handoff { HandoffLine(handoff: h, agent: message.agent) }
                 let steps = message.steps ?? []
-                ReplyBody(text: Mention.versioned(message.text), steps: steps, thoughtSeconds: message.thoughtSeconds, thinking: message.thinking)
+                ReplyBody(text: Mention.versioned(message.text), steps: [], live: false).id(chatTextScale)
+                if !steps.isEmpty || message.handoff != nil || message.tokens != nil || message.thoughtSeconds != nil {
+                    HStack(spacing: 5) {
+                        Button { expanded.value.toggle() } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: expanded.value ? "chevron.down" : "chevron.right").font(.system(size: 9))
+                                Text(activity(steps)).lineLimit(1)
+                            }
+                        }.buttonStyle(.plain).accessibilityLabel(expanded.value ? "Hide reply details" : "Show reply details")
+                        if expanded.value, let use = message.tokens { TokenMeta(use: use) }
+                    }.font(Fonts.small).foregroundStyle(Palette.text3)
+                    if expanded.value {
+                        if let h = message.handoff { HandoffLine(handoff: h, agent: message.agent) }
+                        ReplyBody(text: "", steps: steps, thoughtSeconds: message.thoughtSeconds, thinking: message.thinking)
+                    }
+                }
                 if let mems = message.memories, !mems.isEmpty { SavedMemoryCard(texts: mems) }
-                if steps.contains(where: { $0.kind == .edit }), showEdits.value { EditCards(steps: steps) }
+                if expanded.value, steps.contains(where: { $0.kind == .edit && !$0.failed }) { EditCards(steps: steps) }
                 let pages = steps.filter { $0.kind == .web }.flatMap { $0.urls ?? [] }
-                if !pages.isEmpty {
+                if expanded.value, !pages.isEmpty {
                     VStack(alignment: .leading, spacing: 8) {
                         Text("Sources").font(Fonts.smallStrong).foregroundStyle(Palette.text2)
                         Sources(urls: Array(NSOrderedSet(array: pages).array as? [String] ?? pages))
@@ -390,37 +727,17 @@ struct MessageRow: View, Equatable {
                 }
                 // Cut off by your message: the rest, with its buttons, is in the next part.
                 if message.part != true {
-                let edits = EditCards.total(steps)
-                SeeIt(text: message.text, steps: steps, latest: isLast)
-                if !named || edits.files > 0 {
-                HStack(spacing: 6) {
-                    // One-on-one, the model signs its reply quietly, so you always know which one this was.
+                    SeeIt(text: message.text, steps: steps, latest: isLast)
                     if !named {
-                        Avatar(provider: message.provider, size: 16)
-                        Text(message.agent).font(Fonts.small).foregroundStyle(Palette.text2)
-                        time
+                        HStack(spacing: 6) {
+                            Avatar(provider: message.provider, size: 16)
+                            Text(message.agent).font(Fonts.small).foregroundStyle(Palette.text2)
+                            time
+                            if hover.value { actions }
+                        }.frame(height: 20)
                     }
-                    if edits.files > 0 {
-                        Button { showEdits.value.toggle() } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: "doc").font(.system(size: 10))
-                                Text(edits.files == 1 ? "1 file" : "\(edits.files) files")
-                                Text("+\(edits.added) −\(edits.removed)").foregroundStyle(Palette.text3).monospacedDigit()
-                                Image(systemName: "chevron.right").font(.system(size: 8, weight: .semibold)).foregroundStyle(Palette.text3)
-                                    .rotationEffect(.degrees(showEdits.value ? 90 : 0))
-                            }
-                            .font(Fonts.small).foregroundStyle(Palette.text2)
-                            .padding(.leading, named ? 0 : 6).contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain).help("See what changed")
-                    }
-                    if !named, hover.value { actions }
-                }
-                .frame(height: 20)
-                }
                 }
             }
-            .padding(.bottom, named ? 12 : 0)
     }
 
     private var time: some View {
@@ -453,6 +770,7 @@ private struct LiveReply: View {
     let session: Session
     var named = false
 
+    @StateObject private var details = Box(false)
     static func started(_ s: Session) -> Bool { !s.live.isEmpty || !s.liveSteps.isEmpty || !s.liveThinking.isEmpty }
 
     var body: some View {
@@ -463,9 +781,13 @@ private struct LiveReply: View {
 
     private var reply: some View {
         VStack(alignment: .leading, spacing: 8) {
-            ReplyBody(text: Mention.versioned(session.isCollab ? TeamPlan.hide(SharedMemory.hide(session.live), inStep: session.plan?.phase == .running) : SharedMemory.hide(session.live)), steps: session.liveSteps,
-                      thoughtSeconds: session.thoughtSeconds > 0 ? session.thoughtSeconds : nil,
-                      thinking: session.liveThinking.isEmpty ? nil : session.liveThinking, live: true, stop: { model.stop(session) })
+            ReplyBody(text: Mention.versioned(session.isCollab ? TeamPlan.hide(SharedMemory.hide(session.live), inStep: session.plan?.phase == .running) : SharedMemory.hide(session.live)), steps: details.value ? session.liveSteps : [],
+                      thoughtSeconds: details.value && session.thoughtSeconds > 0 ? session.thoughtSeconds : nil,
+                      thinking: session.liveThinking.isEmpty ? nil : session.liveThinking, live: true, stop: { NotificationCenter.default.post(name: .stopCurrentReply, object: session.id) })
+            if !session.liveSteps.isEmpty || session.thoughtSeconds > 0 {
+                Button(details.value ? "Hide activity" : "Show activity") { details.value.toggle() }
+                    .buttonStyle(.plain).font(Fonts.small).foregroundStyle(Palette.text3)
+            }
             // One status line: here for one model, in the message bar for a team (with Stop and who's next).
             if !session.isCollab, case let .working(since, activity) = session.state {
                 ActivityLine(since: since, tokens: session.liveTokens, activity: activity, tint: session.provider.tint)
@@ -509,18 +831,7 @@ private struct ApprovalCard: View {
                         .buttonStyle(.plain).font(Fonts.smallStrong).foregroundStyle(Palette.accent)
                 }
             }
-            HStack(spacing: 8) {
-                PrimaryButton(label: "Allow once") { model.answer(approval, in: session, allow: true) }
-                    .keyboardShortcut(.return, modifiers: .command)
-                if approval.tool != "grokbot_send" {
-                    SecondaryButton(label: session.isCollab ? "Allow \(session.who) for this session" : "Allow for this session") {
-                        model.answer(approval, in: session, allow: true, forSession: true)
-                    }
-                    .help("Only \(session.who) gets this. Other models in the chat still ask.")
-                }
-                Spacer()
-                GhostButton(label: "No") { model.answer(approval, in: session, allow: false) }
-            }
+            ApprovalControls(session: session, approval: approval)
             TextField("Or type what it should do instead, and press Return", text: $instead.value)
                 .textFieldStyle(.plain).font(Fonts.small).foregroundStyle(Palette.text)
                 .onSubmit {
@@ -612,6 +923,53 @@ private struct Composer: View {
     @FocusState private var focused: Bool
     @StateObject private var pasteWatch = Box<Any?>(nil)
     @StateObject private var dropping = Box(false)
+    @StateObject private var writing = Box(false)
+    @StateObject private var compact = Box(false)
+    @StateObject private var removedFile = Box<URL?>(nil)
+    @StateObject private var pendingSave = Box<Task<Void, Never>?>(nil)
+
+    private func rememberDraft(flush: Bool = false) {
+        pendingSave.value?.cancel()
+        session.draftText = text.value
+        session.chatState.mention = mention.value
+        session.chatState.inline = inline.value.isEmpty ? nil : inline.value
+        if flush { model.save(session); return }
+        pendingSave.value = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(400))
+            guard !Task.isCancelled else { return }
+            model.save(session)
+        }
+    }
+
+    private func remove(_ url: URL) {
+        session.attachments.removeAll { $0 == url }
+        removedFile.value = url
+        model.save(session)
+    }
+
+    private var editor: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Text(mention.value.map { "Ask " + $0.name } ?? session.title)
+                    .font(.headline).lineLimit(1)
+                Spacer()
+                Button("Done") { writing.value = false }.keyboardShortcut(.cancelAction)
+            }
+            TextEditor(text: $text.value).font(Fonts.reading).scrollContentBackground(.hidden)
+                .padding(12).background(Palette.surface, in: RoundedRectangle(cornerRadius: 10))
+            if !session.attachments.isEmpty {
+                Text(session.attachments.map(\.lastPathComponent).joined(separator: " · "))
+                    .font(Fonts.small).foregroundStyle(Palette.text2).lineLimit(2)
+            }
+            HStack {
+                Button("Attach…") { attach() }
+                Spacer()
+                Text("\(text.value.count) characters").font(Fonts.small).foregroundStyle(Palette.text2).monospacedDigit()
+                Button(session.isWorking ? sendHint : "Send") { writing.value = false; submit() }
+                    .keyboardShortcut(.return, modifiers: .command).disabled(empty && session.attachments.isEmpty)
+            }
+        }.padding(22).frame(width: 560, height: 460).foregroundStyle(Palette.text).background(Palette.bg)
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -622,6 +980,20 @@ private struct Composer: View {
                 MentionMenu(items: mentionItems, selected: min(mentionPick.value, mentionItems.count - 1)) { pickMention($0, stay: $1) }
             }
             VStack(spacing: 0) {
+            if let file = removedFile.value {
+                HStack(spacing: 10) {
+                    Text("Removed " + file.lastPathComponent).lineLimit(1)
+                    Spacer()
+                    Button("Undo") {
+                        if !session.attachments.contains(file) { session.attachments.append(file) }
+                        removedFile.value = nil
+                        model.save(session)
+                    }.foregroundStyle(Palette.accent)
+                    Button { removedFile.value = nil } label: { Image(systemName: "xmark") }
+                        .accessibilityLabel("Dismiss")
+                }
+                .font(Fonts.small).foregroundStyle(Palette.text2).buttonStyle(.plain).padding(.horizontal, 14).padding(.top, 10)
+            }
             TeamStatus(session: session)
             VStack(alignment: .leading, spacing: 8) {
                 // Pictures show as themselves, a tile above the text, as in ChatGPT and Claude.
@@ -630,7 +1002,7 @@ private struct Composer: View {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 8) {
                             ForEach(pictures, id: \.self) { url in
-                                PictureTile(url: url) { session.attachments.removeAll { $0 == url }; model.save(session) }
+                                PictureTile(url: url) { remove(url) }
                             }
                         }
                         .padding(.top, 4)
@@ -648,7 +1020,7 @@ private struct Composer: View {
                                     Image(systemName: Self.isImage(url) ? "photo" : "doc").font(.system(size: 10)).foregroundStyle(Palette.text2)
                                 }
                                 Text(url.lastPathComponent).font(Fonts.small).foregroundStyle(Palette.text).lineLimit(1)
-                                Button { session.attachments.removeAll { $0 == url }; model.save(session) } label: {
+                                Button { remove(url) } label: {
                                     Image(systemName: "xmark").font(.system(size: 8, weight: .bold)).foregroundStyle(Palette.text2)
                                 }
                                 .buttonStyle(.plain).help("Remove")
@@ -663,7 +1035,7 @@ private struct Composer: View {
                 }
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
                 if let m = mention.value {
-                    ModelTag(name: m.stay ? "\(m.name) · joins" : m.name) { mention.value = nil }
+                    ModelTag(name: m.everyone ? m.name : ModelChoice.short(m.model) + (m.stay ? " · joins" : m.member == nil ? " · once" : "")) { mention.value = nil }
                         .alignmentGuide(.firstTextBaseline) { $0[VerticalAlignment.center] + 5 }
                         .help(m.stay ? "\(m.name) joins this chat and answers" : "\(m.name) answers this one message, then leaves")
                 }
@@ -713,18 +1085,26 @@ private struct Composer: View {
                     }
                     .onChange(of: text.value) { old, new in
                         slashPick.value = 0; slashClosed.value = false; mentionPick.value = 0; mentionClosed.value = false
+                        rememberDraft()
                         // Starting to type starts the tool, so it's ready by the time you send.
                         if old.isEmpty && !new.isEmpty { model.prewarm(session) }
                     }
                     .onReceive(NotificationCenter.default.publisher(for: .focusComposer)) { _ in focused = true }
+                    .onReceive(NotificationCenter.default.publisher(for: .inviteOnce)) { n in
+                        guard n.object as? UUID == session.id, let picked = n.userInfo?["mention"] as? Mention else { return }
+                        mention.value = picked
+                        session.target = nil
+                        focused = true
+                    }
                     .onReceive(NotificationCenter.default.publisher(for: .fillComposer)) { n in
-                        if let t = n.object as? String { text.value = t; focused = true }
+                        if let t = n.object as? String { text.value += (text.value.isEmpty ? "" : "\n") + t; focused = true }
                     }
                 }
-                .padding(.top, 4)
+                .frame(minHeight: 22, alignment: .leading)
+                .padding(.leading, 6).padding(.trailing, 6).padding(.vertical, 4)
                 controls
             }
-            .padding(.leading, 14).padding(.trailing, 8).padding(.top, 10).padding(.bottom, 8)
+            .padding(.horizontal, 9).padding(.top, 9).padding(.bottom, 9)
             }
             .background(Palette.surface, in: RoundedRectangle(cornerRadius: 12))
             .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(dictation.listening || dropping.value ? Palette.accent : Palette.borderStrong))
@@ -735,22 +1115,39 @@ private struct Composer: View {
         .frame(maxWidth: 680)
         .padding(.horizontal, 24).padding(.bottom, 16)
         .frame(maxWidth: .infinity)
+        .background(GeometryReader { geo in
+            Color.clear.onChange(of: geo.size.width < 540, initial: true) { _, small in compact.value = small }
+        })
+        .sheet(isPresented: $writing.value, onDismiss: { focused = true }) { editor }
+        .onChange(of: mention.value) { rememberDraft() }
+        .onChange(of: inline.value) { rememberDraft() }
+        .onChange(of: session.replying) { rememberDraft() }
+        .onChange(of: session.target) { rememberDraft() }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.willResignActiveNotification)) { _ in rememberDraft(flush: true) }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in rememberDraft(flush: true) }
         .onAppear {
+            text.value = session.draftText
+            mention.value = session.chatState.mention
+            inline.value = session.chatState.inline ?? []
             focused = true
             // ⌘V with a picture or files on the clipboard attaches them, as in Claude and ChatGPT.
             // Text pastes as before.
             pasteWatch.value = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { e in
-                guard focused, e.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command,
+                guard focused, !model.showSetup, !model.showSettings, Workspace.shared.sheet == nil, e.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command,
                       e.charactersIgnoringModifiers == "v", pasteAttachments() else { return e }
                 return nil
             }
         }
-        .onDisappear { dictation.stop(); if let m = pasteWatch.value { NSEvent.removeMonitor(m) }; pasteWatch.value = nil }
+        .onChange(of: model.showSettings || model.showSetup || writing.value || Workspace.shared.sheet != nil) { _, covered in
+            if covered { dictation.stop() }
+        }
+        .onDisappear { dictation.stop(); rememberDraft(flush: true); if let m = pasteWatch.value { NSEvent.removeMonitor(m) }; pasteWatch.value = nil }
         .background {
             // Keyboard shortcuts from Claude: ⌘⇧M permissions, ⌘⇧I model, ⌘U attach.
             Group {
                 Button("") { open.value = "access" }.keyboardShortcut("m", modifiers: [.command, .shift])
                 Button("") { open.value = "model" }.keyboardShortcut("i", modifiers: [.command, .shift])
+                Button("") { writing.value = true }.keyboardShortcut("e", modifiers: [.command, .shift])
                 Button("") { attach() }.keyboardShortcut("u", modifiers: .command)
             }
             .opacity(0).allowsHitTesting(false)
@@ -770,26 +1167,30 @@ private struct Composer: View {
                         Text("Listening · \(ActivityLine.elapsed(ctx.date.timeIntervalSince(dictation.started)))")
                             .font(Fonts.smallStrong).foregroundStyle(Palette.text).monospacedDigit()
                     }
-                    Text("On this Mac").font(Fonts.small).foregroundStyle(Palette.text2)
+                    if !compact.value { Text("On this Mac").font(Fonts.small).foregroundStyle(Palette.text2) }
                 }
                 .padding(.horizontal, 8).frame(height: 32)
                 .background(Palette.surface2, in: RoundedRectangle(cornerRadius: 8))
                 Spacer(minLength: 8)
                 SecondaryButton(label: "Done talking", icon: "checkmark") { dictation.stop(); focused = true }
             } else {
-                BarButton(icon: "plus", nudge: true, help: "Attach files, plan first, commands") { open.value = "add" }
+                BarButton(icon: "plus", help: "Attach files, plan first, commands") { open.value = "add" }
                     .popover(isPresented: menu("add"), arrowEdge: .top) { addMenu }
                     .background(Color.clear.popover(isPresented: menu("tools"), arrowEdge: .top) { ToolsMenu(session: session) })
-                BarButton(icon: "shield", label: session.isCollab ? (CollabAccessMenu.summary(session.synced.filter { !$0.once })?.name ?? "Mixed access") : session.access.name, chevron: true,
-                          help: session.isCollab ? "What each model can do without asking (⌘⇧M)" : "What \(session.who) can do without asking (⌘⇧M)") { open.value = "access" }
+                let accessName = session.isCollab ? (CollabAccessMenu.summary(session.synced.filter { !$0.once })?.name ?? "Mixed access") : session.access.name
+                BarButton(icon: "shield", label: compact.value ? nil : accessName, chevron: !compact.value,
+                          help: "Permissions · \(accessName) (⌘⇧M)") { open.value = "access" }
                     .popover(isPresented: menu("access"), arrowEdge: .top) { accessMenu }
                 Spacer(minLength: 8)
                 if session.isCollab {
-                    BarButton(label: targetName, provider: targetProvider, chevron: true, help: "Who your message goes to") { open.value = "target" }
+                    BarButton(label: targetName, detail: compact.value ? nil : targetEffort, provider: targetMember?.provider, chevron: true, help: "Who your message goes to") { open.value = "target" }
                         .popover(isPresented: menu("target"), arrowEdge: .top) { TargetMenu(session: session) { open.value = nil } }
                 } else {
-                    BarButton(label: session.who, detail: effortName, provider: session.provider, chevron: true, help: "Model and thinking (⌘⇧I)") { open.value = "model" }
+                    BarButton(label: session.who, detail: compact.value ? nil : effortName, provider: session.provider, chevron: true, help: "\(session.who) · \(effortName) (⌘⇧I)") { open.value = "model" }
                         .popover(isPresented: menu("model"), arrowEdge: .top) { ModelPicker(session: session) }
+                }
+                if !empty {
+                    BarButton(icon: "arrow.up.left.and.arrow.down.right", help: "Expand draft (⇧⌘E)") { writing.value = true }
                 }
                 BarButton(icon: "mic", help: "Dictate") {
                     let text = text   // the box itself, so late words land in the right chat
@@ -804,11 +1205,11 @@ private struct Composer: View {
         // Stop stays put while you type: sending adds to what it's doing, stopping ends it.
         // In a team the row above says who's working and holds Stop.
         if session.isWorking && !TeamStatus.hasStop(session) {
-            Button { model.stop(session) } label: {
+            Button { NotificationCenter.default.post(name: .stopCurrentReply, object: session.id) } label: {
                 Image(systemName: "stop.fill").font(.system(size: 10, weight: .bold)).foregroundStyle(Palette.onColor)
                     .frame(width: 28, height: 28).background(Palette.accentFill, in: RoundedRectangle(cornerRadius: 7))
             }
-            .buttonStyle(.plain).keyboardShortcut(.cancelAction).help("Stop (esc)")
+            .buttonStyle(.plain).help("Stop (Esc)")
             .disabled(PictureViewer.shared.isOpen)   // Esc closes the picture, not the reply
         }
         if !session.isWorking || !empty || !session.attachments.isEmpty || dictation.listening {
@@ -816,9 +1217,16 @@ private struct Composer: View {
                 Image(systemName: "arrow.up").font(.system(size: 12, weight: .bold)).foregroundStyle(Palette.onColor)
                     .frame(width: 28, height: 28).background(Palette.accentFill, in: RoundedRectangle(cornerRadius: 7))
             }
-            .buttonStyle(.plain)
+            .buttonStyle(SendStyle())
             .disabled(empty && session.attachments.isEmpty)
+            .accessibilityLabel(session.isWorking ? sendHint : "Send")
             .help(session.isWorking ? sendHint : "Send")
+        }
+    }
+
+    private struct SendStyle: ButtonStyle {
+        func makeBody(configuration: Configuration) -> some View {
+            configuration.label.opacity(configuration.isPressed ? 0.8 : 1)
         }
     }
 
@@ -946,7 +1354,8 @@ private struct Composer: View {
     private var mentionItems: [Mention] {
         guard let q = mentionQuery else { return [] }
         return Mention.matches(Mention.options(for: session) { p in
-            PlanLimit.full(model.usage(for: p)).map { "used up until \(PlanLimit.when($0.until))" }
+            guard Accounts.shared.byProvider[p]?.signedIn == true else { return nil }
+            return PlanLimit.full(model.usage(for: p)).map { "used up until \(PlanLimit.when($0.until))" }
                 ?? UsagePanel.tightest(model.usage(for: p)).map { "\($0.0)% left" }
         }, query: q)
     }
@@ -981,16 +1390,24 @@ private struct Composer: View {
             if session.target == nil { return session.isWorking ? "Add something while \(ModelChoice.family(session.model)) works…" : "Message the team…" }
             return session.isWorking ? "Message \(name)…" : "Message \(name)…"
         }
-        if session.messages.isEmpty { return "Ask anything, or type @ to bring in another model" }
+        if session.messages.isEmpty { return "Message \(ModelChoice.family(session.model))…" }
         guard session.isWorking else { return "Reply to \(session.who)…" }
         return session.provider == .grok ? "Queue a message for when Grok finishes…" : "Add something while \(ModelChoice.family(session.model)) works…"
     }
     private var sendHint: String { session.engine?.canSteer == true ? "Send now: \(session.who) reads it while it works" : "Sends when \(session.who) finishes" }
-    private var targetName: String {
-        session.target.flatMap { t in session.members.first { $0.id == t } }.map { "To \(MemberChips.label($0, in: session))" } ?? (session.members.first { $0.role == .lead } ?? session.members.first { $0.role == .builder }).map { "To \($0.name)" } ?? "To the team"
+    private var targetMember: Member? {
+        let members = session.synced.filter { !$0.once }
+        if let id = session.target { return members.first { $0.id == id } }
+        return members.first { $0.role == .lead } ?? members.first { $0.role == .builder }
     }
-    private var targetProvider: Provider? {
-        (session.target.flatMap { t in session.members.first { $0.id == t } } ?? session.members.first { $0.role == .lead } ?? session.members.first { $0.role == .builder })?.provider
+    private var targetName: String {
+        guard let member = targetMember else { return "To the team" }
+        let name = MemberChips.label(member, in: session)
+        return session.target == nil ? name : "To \(name)"
+    }
+    private var targetEffort: String? {
+        guard let member = targetMember, session.target == nil else { return nil }
+        return ModelChoice.efforts(for: member.model).first { $0.0 == member.effort }?.1
     }
     private var effortName: String { ModelChoice.efforts(for: session.model).first { $0.0 == session.effort }?.1 ?? session.effort }
     private var empty: Bool { text.value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
@@ -1001,23 +1418,30 @@ private struct Composer: View {
         dictation.drop()
         let t = text.value
         guard !empty || !session.attachments.isEmpty else { return }
+        pendingSave.value?.cancel()
+        removedFile.value = nil
+        session.draftText = ""
+        session.chatState.mention = nil
+        session.chatState.inline = nil
         text.value = ""
+        NotificationCenter.default.post(name: .scrollChatToEnd, object: nil)
         // Picked models that aren't here yet come in with the message, if their tag is still in it.
         let tagged = TagOverlay.tags(in: t).map(\.name)
-        for m in inline.value where m.member == nil && !m.everyone && m.model != mention.value?.model && tagged.contains(m.name)
-            && !session.members.contains(where: { $0.model == m.model }) { model.invite(m.model, to: session, once: !m.stay) }
+        let picks = inline.value.filter { $0.model != mention.value?.model && tagged.contains($0.name) }
+        let selected = mention.value
         inline.value = []
-        if let m = mention.value {
-            mention.value = nil
-            if m.member == nil && !m.everyone { model.invite(m.model, to: session, once: !m.stay) }
-            model.send("@\(m.name) " + t, in: session)
-            return
-        }
-        model.send(t, in: session)
+        mention.value = nil
+        model.send(t, in: session, recipient: selected, additional: picks)
     }
 }
 
 extension Notification.Name {
+    static let stopCurrentReply = Notification.Name("stopCurrentReply")
+    static let inviteOnce = Notification.Name("inviteOnce")
+    static let jumpToRequest = Notification.Name("jumpToRequest")
+    static let findInConversation = Notification.Name("findInConversation")
+    static let returnToReading = Notification.Name("returnToReading")
+    static let selectChatMessages = Notification.Name("selectChatMessages")
     static let focusComposer = Notification.Name("focusComposer")
     static let fillComposer = Notification.Name("fillComposer")    // an edited message's words, back in the bar
 }
@@ -1056,7 +1480,6 @@ private struct BarButton: View {
     var label: String?
     var detail: String?
     var provider: Provider?
-    var nudge = false          // lines its icon up with the text above
     var chevron = false
     let help: String
     let action: () -> Void
@@ -1067,17 +1490,16 @@ private struct BarButton: View {
             HStack(spacing: 6) {
                 if let provider { Avatar(provider: provider, size: 16) }
                 if let icon { Image(systemName: icon).font(.system(size: 13, weight: .medium)).foregroundStyle(Palette.text2) }
-                if let label { Text(detail.map { "\(label) · \($0)" } ?? label).font(Fonts.small).foregroundStyle(Palette.text2) }
+                if let label { Text(detail.map { "\(label) · \($0)" } ?? label).font(Fonts.small).lineLimit(1).foregroundStyle(Palette.text2) }
                 if chevron { Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold)).foregroundStyle(Palette.text2) }
             }
-            .padding(.horizontal, 8).frame(minWidth: 28, minHeight: 28)
+            .padding(.horizontal, label == nil ? 0 : 8).frame(minWidth: 28, minHeight: 28)
             .background(hover.value ? Palette.surface2 : .clear, in: RoundedRectangle(cornerRadius: 6))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .padding(.leading, nudge ? -8 : 0)
         .onHover { hover.value = $0 }
-        .help(help)
+        .help(help).accessibilityLabel(help)
     }
 }
 
@@ -1228,6 +1650,9 @@ private struct ModelPicker: View {
                 Text("Applies to this session").font(Fonts.small).foregroundStyle(Palette.text2)
                 Spacer()
                 GhostButton(label: "Make default") {
+                    ModelPreferences.followLast = false
+                    ModelPreferences.setPreferred(session.model, for: session.provider)
+                    ModelPreferences.setEffort(session.effort, for: session.provider)
                     model.defaultModel = session.model
                     model.defaultEffort = session.effort
                 }
@@ -1246,12 +1671,12 @@ private struct ModelPicker: View {
 
     private func usageLine(_ p: Provider) -> String {
         let tool = "via \(p.tool)"
-        guard let (left, window) = UsagePanel.tightest(model.usage(for: p)) else { return tool }
+        guard Accounts.shared.byProvider[p]?.signedIn == true, let (left, window) = UsagePanel.tightest(model.usage(for: p)) else { return tool }
         return "\(left)% left · \(window) · \(tool)"
     }
 
     private func companyLine(_ p: Provider) -> String {
-        guard let (left, _) = UsagePanel.tightest(model.usage(for: p)) else { return p.tool }
+        guard Accounts.shared.byProvider[p]?.signedIn == true, let (left, _) = UsagePanel.tightest(model.usage(for: p)) else { return p.tool }
         return "\(p.tool) · \(left)% left"
     }
     private var divider: some View { Rectangle().fill(Palette.border).frame(height: 1).padding(.vertical, 0) }
@@ -1264,41 +1689,185 @@ private struct ModelPicker: View {
 private struct QueuedList: View {
     let session: Session
     @Environment(AppModel.self) private var model
+    @StateObject private var editing = Box<QueueEntry?>(nil)
+    @StateObject private var removed = Box<QueueEntry?>(nil)
+    @StateObject private var interrupt = Box<QueueEntry?>(nil)
+
+    private var held: Bool { session.queued.contains { $0.held == true } }
+
+    private func pause() {
+        for i in session.queued.indices { session.queued[i].held = true }
+        model.save(session)
+    }
+
+    private func resume() {
+        guard !session.queued.isEmpty else { return }
+        for i in session.queued.indices { session.queued[i].held = nil }
+        model.save(session)
+        if !session.isWorking && session.turns.isEmpty { model.sendNow(0, in: session) }
+    }
+
+    private func reorder(_ entry: QueueEntry, by offset: Int) {
+        let other = entry.index + offset
+        guard entry.current(in: session), session.queued.indices.contains(other) else { return }
+        session.queued.swapAt(entry.index, other)
+        model.save(session)
+    }
 
     var body: some View {
-        ForEach(Array(session.queued.enumerated()), id: \.offset) { i, q in
-            QueuedRow(message: q, label: ChatView.queuedLabel(i, q, in: session),
-                      sendNow: { model.sendNow(i, in: session) }, remove: { model.removeQueued(i, in: session) })
+        if !session.queued.isEmpty || removed.value != nil {
+            VStack(spacing: 10) {
+                if !session.queued.isEmpty {
+                    HStack {
+                        Label("\(session.queued.count) queued", systemImage: "tray")
+                        Spacer()
+                        if held { Button("Resume all", action: resume) }
+                        if session.queued.contains(where: { $0.held != true }) {
+                            Button("Pause all", action: pause)
+                        }
+                    }.buttonStyle(.plain).font(Fonts.smallStrong).foregroundStyle(Palette.text2)
+                }
+                ForEach(Array(session.queued.enumerated()), id: \.offset) { i, q in
+                    row(QueueEntry(index: i, message: q))
+                }
+                if let entry = removed.value {
+                    HStack {
+                        Text("Removed from queue")
+                        Spacer()
+                        Button("Undo") {
+                            var item = entry.message
+                            item.held = true
+                            session.queued.insert(item, at: min(entry.index, session.queued.count))
+                            removed.value = nil
+                            model.save(session)
+                        }
+                        Button { removed.value = nil } label: { Image(systemName: "xmark") }.accessibilityLabel("Dismiss")
+                    }.font(Fonts.small).buttonStyle(.plain).foregroundStyle(Palette.text2)
+                }
+            }
+            .padding(12).background(Palette.surface, in: RoundedRectangle(cornerRadius: 12))
+            .sheet(item: $editing.value) { entry in QueueEditor(session: session, entry: entry) }
+            .alert("Stop the current reply and send this message?", isPresented: Binding(
+                get: { interrupt.value != nil }, set: { if !$0 { interrupt.value = nil } }
+            ), presenting: interrupt.value) { entry in
+                Button("Cancel", role: .cancel) {}
+                Button("Stop and send", role: .destructive) {
+                    if entry.current(in: session) { model.sendNow(entry.index, in: session) }
+                }
+            }
         }
+    }
+
+    private func row(_ entry: QueueEntry) -> some View {
+        let q = entry.message
+        let i = entry.index
+        return VStack(alignment: .leading, spacing: 6) {
+            if let files = q.files { Attached(files: files) }
+            if !q.text.isEmpty {
+                Text(q.text).font(Fonts.body).foregroundStyle(Palette.text).lineLimit(3).textSelection(.enabled)
+            }
+            HStack(spacing: 10) {
+                Text(ChatView.queuedLabel(i, q, in: session)).foregroundStyle(Palette.text3).lineLimit(1)
+                Spacer(minLength: 4)
+                Button { reorder(entry, by: -1) } label: { Image(systemName: "arrow.up") }
+                    .disabled(i == 0).accessibilityLabel("Move up")
+                Button { reorder(entry, by: 1) } label: { Image(systemName: "arrow.down") }
+                    .disabled(i + 1 >= session.queued.count).accessibilityLabel("Move down")
+                Button {
+                    guard entry.current(in: session) else { return }
+                    pause()
+                    editing.value = QueueEntry(index: i, message: session.queued[i])
+                } label: { Image(systemName: "pencil") }.help("Pause and edit").accessibilityLabel("Pause and edit")
+                Button {
+                    guard entry.current(in: session) else { return }
+                    removed.value = entry
+                    model.removeQueued(i, in: session)
+                } label: { Image(systemName: "xmark") }.accessibilityLabel("Remove from queue")
+                Button(session.isWorking ? "Send now" : "Send") {
+                    guard entry.current(in: session) else { return }
+                    if session.isWorking { interrupt.value = entry }
+                    else { model.sendNow(i, in: session) }
+                }.foregroundStyle(Palette.accent)
+            }.buttonStyle(.plain).font(Fonts.small).foregroundStyle(Palette.text2)
+        }.padding(10).background(Palette.surface2, in: RoundedRectangle(cornerRadius: 8))
     }
 }
 
-/// A message you sent while Claude was working. It sits in the chat like any other,
-/// faded until Claude reads it. Send now stops the current reply and sends it straight away.
-private struct QueuedRow: View {
+private struct QueueEntry: Identifiable {
+    var id = UUID()
+    let index: Int
     let message: QueuedMessage
-    let label: String
-    let sendNow: () -> Void
-    let remove: () -> Void
+    func current(in s: Session) -> Bool {
+        s.queued.indices.contains(index) && s.queued[index] == message
+    }
+}
+
+private struct QueueEditor: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.dismiss) private var dismiss
+    let session: Session
+    let entry: QueueEntry
+    @StateObject private var clearPicks = Box(false)
+    @StateObject private var text = Box("")
+    @StateObject private var target = Box<UUID?>(nil)
 
     var body: some View {
-        VStack(alignment: .trailing, spacing: 8) {
-            if let files = message.files { Attached(files: files) }
-            if !message.text.isEmpty { HStack {
-                Spacer(minLength: 80)
-                Text(message.text).font(Fonts.body).foregroundStyle(Palette.text2).lineHeight(14, 20)
-                    .textSelection(.enabled)
-                    .padding(.horizontal, 16).padding(.vertical, 8)
-                    .background(RoundedRectangle(cornerRadius: 12).strokeBorder(Palette.borderStrong, style: StrokeStyle(lineWidth: 1, dash: [4, 3])))
-            } }
-            HStack(spacing: 12) {
-                Text(label).font(Fonts.small).foregroundStyle(Palette.text3)
-                Button(message.held == true ? "Send" : "Send now", action: sendNow).buttonStyle(.plain).font(Fonts.smallStrong).foregroundStyle(Palette.accent)
-                    .help(message.held == true ? "Send this now" : "Stop the current reply and send this now")
-                Button("Remove", action: remove).buttonStyle(.plain).font(Fonts.small).foregroundStyle(Palette.text2)
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Edit queued message").font(.title2.weight(.semibold))
+            Text("Queue paused. Resume when you’re ready.").font(Fonts.small).foregroundStyle(Palette.text2)
+            TextEditor(text: $text.value).font(Fonts.body).scrollContentBackground(.hidden).padding(10)
+                .background(Palette.surface, in: RoundedRectangle(cornerRadius: 10))
+            if !clearPicks.value, entry.message.recipient != nil || entry.message.additional != nil {
+                HStack {
+                    let names = ([entry.message.recipient].compactMap { $0 } + (entry.message.additional ?? [])).map { $0.everyone ? $0.name : ModelChoice.short($0.model) }
+                    Text(names.joined(separator: ", ")).font(Fonts.small)
+                    Button("Clear recipients") { clearPicks.value = true; target.value = nil }
+                }
+            }
+            if let files = entry.message.files { Attached(files: files) }
+            HStack {
+                if (clearPicks.value || entry.message.recipient == nil) && (session.isCollab || entry.message.target != nil) {
+                    Picker("To", selection: Binding(get: { target.value }, set: {
+                        target.value = $0
+                        clearPicks.value = true
+                    })) {
+                        Text("Default").tag(UUID?.none)
+                        ForEach(session.synced.filter { !$0.once }) { member in
+                            Text(member.name).tag(Optional(member.id))
+                        }
+                    }.frame(maxWidth: 210)
+                }
+                Spacer()
+                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("Save") {
+                    guard entry.current(in: session) else { return }
+                    var item = entry.message
+                    item.text = text.value
+                    if clearPicks.value { item.retarget(target.value) }
+                    else {
+                        let tags = TagOverlay.tags(in: text.value).map(\.name)
+                        item.additional = item.additional?.filter { tags.contains($0.name) }
+                    }
+                    session.queued[entry.index] = item
+                    model.save(session)
+                    dismiss()
+                }
+                .keyboardShortcut(.defaultAction)
+                .disabled(!entry.current(in: session) || (text.value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && entry.message.urls.isEmpty))
             }
         }
-        .frame(maxWidth: .infinity, alignment: .trailing)
+        .onAppear {
+            text.value = entry.message.text
+            if let reply = entry.message.replying,
+               let author = session.messages.first(where: { $0.id == reply })?.speaker,
+               let member = session.synced.first(where: { $0.model == author && !$0.once }) {
+                target.value = member.id
+            } else {
+                target.value = session.synced.first { $0.id == entry.message.target }?.id
+                if entry.message.target != nil && target.value == nil { clearPicks.value = true }
+            }
+        }
+        .padding(22).frame(width: 480, height: 340).foregroundStyle(Palette.text).background(Palette.bg)
     }
 }
 

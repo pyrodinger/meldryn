@@ -71,10 +71,16 @@ enum Git {
 
     /// Every file under the repository as it is now, as a commit (parent: HEAD). Uses its own index file.
     static func snapshot(_ root: String, message: String) -> (commit: String, tree: String)? {
+        guard let tree = workingTree(root) else { return nil }
+        return saveTree(tree, in: root, message: message)
+    }
+
+    static func workingTree(_ root: String, fresh: Bool = false) -> String? {
         snapshotLock.lock(); defer { snapshotLock.unlock() }
         // Harness's own index for this repository, kept between checkpoints: it remembers every file's
         // timestamp, untracked ones too, so only files that changed are read again.
-        let index = NSTemporaryDirectory() + "harness-index-" + String(root.utf8.reduce(UInt64(14695981039346656037)) { ($0 ^ UInt64($1)) &* 1099511628211 }, radix: 36)
+        let index = NSTemporaryDirectory() + "harness-index-" + (fresh ? UUID().uuidString : String(root.utf8.reduce(UInt64(14695981039346656037)) { ($0 ^ UInt64($1)) &* 1099511628211 }, radix: 36))
+        defer { if fresh { try? FileManager.default.removeItem(atPath: index) } }
         let env = ["GIT_INDEX_FILE": index]
         let head = run(["rev-parse", "--verify", "-q", "HEAD"], in: root)
         if !FileManager.default.fileExists(atPath: index) {
@@ -84,6 +90,11 @@ enum Git {
             } else if let head { run(["read-tree", head], in: root, env: env) }
         }
         guard run(["add", "-A"], in: root, env: env) != nil, let tree = run(["write-tree"], in: root, env: env), !tree.isEmpty else { return nil }
+        return tree
+    }
+
+    static func saveTree(_ tree: String, in root: String, message: String) -> (commit: String, tree: String)? {
+        let head = run(["rev-parse", "--verify", "-q", "HEAD"], in: root)
         let args = ["-c", "user.name=Harness", "-c", "user.email=harness@localhost", "commit-tree", tree, "-m", message] + (head.map { ["-p", $0] } ?? [])
         guard let commit = run(args, in: root), !commit.isEmpty else { return nil }
         return (commit, tree)
@@ -97,6 +108,52 @@ enum Git {
         let parts = (run(["diff", "--name-status", "--no-renames", "-z", a, b], in: root, trim: false) ?? "")
             .split(separator: "\0", omittingEmptySubsequences: true).map(String.init)
         return stride(from: 0, to: parts.count - 1, by: 2).map { (parts[$0], parts[$0 + 1]) }
+    }
+}
+
+struct RestorePreview {
+    struct File: Identifiable {
+        let path: String
+        let action: String
+        var id: String { path }
+    }
+
+    let root: String
+    let tree: String
+    let files: [File]
+
+    static func read(_ cp: Checkpoint, folder: URL) -> Self? {
+        guard let root = Git.root(of: folder), !root.isEmpty,
+              [cp.commit, cp.tree].allSatisfy({ [40, 64].contains($0.count) && $0.allSatisfy(\.isHexDigit) }),
+              Git.run(["rev-parse", "--verify", cp.commit + "^{tree}"], in: root) == cp.tree,
+              let tree = Git.workingTree(root, fresh: true),
+              let diff = Git.run(["diff", "--raw", "--no-renames", "--no-ext-diff", "-z", tree, cp.tree, "--"], in: root, trim: false) else { return nil }
+        let parts = diff.split(separator: "\0")
+        guard parts.count.isMultiple(of: 2) else { return nil }
+        var files: [File] = []
+        for i in stride(from: 0, to: parts.count, by: 2) {
+            let fields = parts[i].split(separator: " ")
+            let relative = String(parts[i + 1])
+            guard fields.count == 5, !fields[0].contains("160000"), fields[1] != "160000",
+                  let action = ["A": "Restore", "D": "Remove", "M": "Replace", "T": "Replace"][String(fields[4])],
+                  !relative.contains("\u{fffd}"), !relative.hasPrefix("/") else { return nil }
+            let components = relative.split(separator: "/")
+            guard !components.contains("..") else { return nil }
+            var parent = root
+            var info = stat()
+            for directory in components.dropLast() {
+                parent += "/" + directory
+                if lstat(parent, &info) == 0 {
+                    guard (info.st_mode & S_IFMT) == S_IFDIR else { return nil }
+                } else if errno != ENOENT || action != "Restore" { return nil }
+            }
+            let path = root + "/" + relative
+            if lstat(path, &info) == 0 {
+                guard action != "Restore", (info.st_mode & S_IFMT) != S_IFDIR else { return nil }
+            } else if errno != ENOENT || action != "Restore" { return nil }
+            files.append(File(path: relative, action: action))
+        }
+        return Self(root: root, tree: tree, files: files)
     }
 }
 
@@ -122,27 +179,45 @@ extension AppModel {
     }
 
     /// Puts the files back as they were at a checkpoint. Saves the files as they are now first.
-    func restore(_ cp: Checkpoint, in s: Session, done: @escaping (String?) -> Void) {
-        guard let root = s.gitRoot, !root.isEmpty, !s.isWorking else { done("Wait for the reply to finish."); return }
+    func restore(_ cp: Checkpoint, in s: Session, preview: RestorePreview? = nil, done: @escaping (String?) -> Void) {
+        let folder = s.folder
+        let available = {
+            !s.deleted && !s.isWorking && s.sideRuns.isEmpty && s.folder == folder &&
+                s.checkpoints.contains(cp) && s.plan?.live != true
+        }
+        guard available() else { done("Wait for the current work to finish."); return }
         DispatchQueue.global(qos: .userInitiated).async {
-            guard let now = Git.snapshot(root, message: "Harness checkpoint: Before restore") else {
+            guard let now = RestorePreview.read(cp, folder: folder),
+                  preview == nil || (preview?.tree == now.tree && preview?.root == now.root) else {
+                DispatchQueue.main.async { done("The folder changed or can’t be restored safely. Preview it again.") }
+                return
+            }
+            guard !now.files.isEmpty else { DispatchQueue.main.async { done(nil) }; return }
+            let root = now.root
+            guard let backup = Git.saveTree(now.tree, in: root, message: "Harness checkpoint: Before restore"),
+                  Git.run(["update-ref", "refs/harness/\(s.id.uuidString.prefix(8))/\(backup.commit.prefix(12))", backup.commit], in: root) != nil else {
                 DispatchQueue.main.async { done("Couldn't save your current files, so nothing was restored.") }; return
             }
-            Git.run(["update-ref", "refs/harness/\(s.id.uuidString.prefix(8))/\(now.commit.prefix(12))", now.commit], in: root)
-            var failed: [String] = []
-            var back: [String] = []
-            for (status, path) in Git.changes(from: cp.tree, to: now.tree, in: root) {
-                if status.hasPrefix("A") {
-                    do { try FileManager.default.removeItem(atPath: root + "/" + path) } catch { failed.append(path) }
-                } else { back.append(path) }
+            guard DispatchQueue.main.sync(execute: available) else {
+                DispatchQueue.main.async { done("The chat changed. Preview the restore again.") }; return
             }
-            if !back.isEmpty, Git.run(["restore", "--source=\(cp.commit)", "--worktree", "--"] + back, in: root) == nil { failed += back }
+            let back = now.files.filter { $0.action != "Remove" }.map(\.path)
+            var failures: [String] = []
+            if !back.isEmpty, Git.run(["--literal-pathspecs", "restore", "--source=\(cp.tree)", "--worktree", "--"] + back, in: root) == nil {
+                failures += back
+            } else {
+                for item in now.files where item.action == "Remove" {
+                    if unlink(root + "/" + item.path) != 0 { failures.append(item.path) }
+                }
+            }
+            let failed = failures
             DispatchQueue.main.async {
                 if now.tree != s.checkpoints.last?.tree {
                     s.checkpoints.append(Checkpoint(who: "Before restore", what: "Files as they were before going back to \(cp.at.formatted(date: .omitted, time: .shortened))",
-                                                    commit: now.commit, tree: now.tree))
+                                                    commit: backup.commit, tree: now.tree))
                 }
-                s.messages.append(ChatMessage(author: .notice, text: "Files restored to \(cp.who.lowercased()) · \(cp.at.formatted(date: .omitted, time: .shortened))"))
+                let notice = failed.isEmpty ? "Files restored to \(cp.who.lowercased()) · \(cp.at.formatted(date: .omitted, time: .shortened))" : "Restore incomplete. Your previous files are saved in Checkpoints."
+                s.messages.append(ChatMessage(author: .notice, text: notice))
                 self.save(s)
                 done(failed.isEmpty ? nil : "Couldn't restore: " + failed.joined(separator: ", "))
             }
@@ -244,6 +319,9 @@ struct CheckpointList: View {
     @Environment(AppModel.self) private var model
     let session: Session
     @StateObject private var confirming = Box<UUID?>(nil)
+    @StateObject private var restoring = Box(false)
+    @StateObject private var preview = Box<RestorePreview?>(nil)
+    @StateObject private var loading = Box(false)
     @StateObject private var error = Box<String?>(nil)
 
     var body: some View {
@@ -265,8 +343,8 @@ struct CheckpointList: View {
                             Text(cp.at.formatted(date: .omitted, time: .shortened)).font(Fonts.small).foregroundStyle(Palette.text3)
                         }
                         Spacer(minLength: 8)
-                        SecondaryButton(label: "Restore") { confirming.value = cp.id }
-                            .disabled(session.isWorking)
+                        SecondaryButton(label: "Preview") { load(cp) }
+                            .disabled(session.isWorking || restoring.value || !session.sideRuns.isEmpty || session.plan?.live == true)
                             .popover(isPresented: Binding(get: { confirming.value == cp.id }, set: { if !$0 { confirming.value = nil } }), arrowEdge: .bottom) {
                                 confirm(cp)
                             }
@@ -283,21 +361,62 @@ struct CheckpointList: View {
         }
     }
 
+    private func load(_ cp: Checkpoint) {
+        confirming.value = cp.id
+        error.value = nil
+        preview.value = nil
+        loading.value = true
+        let folder = session.folder
+        DispatchQueue.global(qos: .userInitiated).async {
+            let result = RestorePreview.read(cp, folder: folder)
+            DispatchQueue.main.async {
+                guard confirming.value == cp.id else { return }
+                preview.value = result
+                loading.value = false
+            }
+        }
+    }
+
     private func confirm(_ cp: Checkpoint) -> some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Restore files from \(cp.at.formatted(date: .omitted, time: .shortened))?").font(Fonts.smallStrong).foregroundStyle(Palette.text)
-            Text("Files go back to how they were \(cp.who.lowercased())’s turn. Your files as they are now are saved as a checkpoint first.")
-                .font(Fonts.small).foregroundStyle(Palette.text2).fixedSize(horizontal: false, vertical: true)
+            Text("Restore files from \(cp.at.formatted(date: .omitted, time: .shortened))?").font(Fonts.bodyStrong).foregroundStyle(Palette.text)
+            if loading.value {
+                ProgressView("Checking files…").controlSize(.small)
+            } else if let result = preview.value {
+                if result.files.isEmpty {
+                    Text("Files already match this checkpoint.")
+                } else {
+                    Text("\(result.files.count) in \(result.root)").font(Fonts.smallStrong).lineLimit(1).truncationMode(.middle).help(result.root)
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 8) {
+                            ForEach(result.files) { file in
+                                HStack {
+                                    Text(file.path).lineLimit(1).truncationMode(.middle).help(file.path)
+                                    Spacer()
+                                    Text(file.action).foregroundStyle(file.action == "Remove" ? Palette.red : Palette.text2)
+                                }
+                            }
+                        }
+                    }.frame(height: min(210, CGFloat(result.files.count) * 26))
+                    Text("Includes untracked files. Your current files will be saved in a checkpoint first.")
+                        .foregroundStyle(Palette.text2).fixedSize(horizontal: false, vertical: true)
+                }
+            } else {
+                Text("Couldn’t verify the files in this repository. Nothing will change.")
+            }
             HStack(spacing: 8) {
                 Spacer()
                 QuietButton(icon: nil, label: "Cancel", color: Palette.text) { confirming.value = nil }
-                PrimaryButton(label: "Restore") {
-                    confirming.value = nil
-                    model.restore(cp, in: session) { error.value = $0 }
+                if let result = preview.value, !result.files.isEmpty {
+                    PrimaryButton(label: "Restore files") {
+                        confirming.value = nil
+                        restoring.value = true
+                        model.restore(cp, in: session, preview: result) { error.value = $0; restoring.value = false }
+                    }.disabled(session.isWorking || !session.sideRuns.isEmpty)
                 }
             }
         }
-        .padding(16).frame(width: 320)
+        .font(Fonts.small).padding(16).frame(width: 392)
     }
 }
 

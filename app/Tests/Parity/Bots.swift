@@ -85,6 +85,9 @@ private final class TestBotKeys: BotKeys {
     check("GrokBots: a previous grant cannot send a webhook", pending?.summary.contains("Inbox") == true && pending?.summary.contains("Test delivery") == true && hits.value.isEmpty, "")
     if let pending { app.answer(pending, in: s, allow: false) }
     check("GrokBots: declining sends nothing", reply?.failed == true && hits.value.isEmpty, "")
+    request(.full)
+    check("GrokBots: full access still asks before sending", caller.access == .full && s.approvals.first?.tool == "grokbot_send" && hits.value.isEmpty, "")
+    if let pending = s.approvals.first { app.answer(pending, in: s, allow: false) }
     request(.acceptEdits)
     if let next = s.approvals.first {
         app.answer(next, in: s, allow: true)

@@ -116,7 +116,7 @@ final class GrokEngine: ProviderEngine {
                 self.scheduleIdleClose()
                 let reason = r["stopReason"] as? String ?? "end_turn"
                 if let m = r["_meta"] as? [String: Any], let read = m["inputTokens"] as? Int {
-                    self.onEvents([.turnTokens(TokenUse(read: read, cached: m["cachedReadTokens"] as? Int ?? 0, written: m["outputTokens"] as? Int ?? 0, thought: m["reasoningTokens"] as? Int))])
+                    self.onEvents([.turnTokens(TokenUse(read: read, cached: m["cachedReadTokens"] as? Int, written: m["outputTokens"] as? Int ?? 0, thought: m["reasoningTokens"] as? Int))])
                 }
                 self.onEvents([.turnDone(error: ["refusal": "Grok declined to answer this one.", "max_tokens": "The reply hit Grok's length limit."][reason])])
             }
@@ -185,7 +185,10 @@ final class GrokEngine: ProviderEngine {
 
     // MARK: Process
 
+    private var catalogGeneration = 0
+
     private func start() throws {
+        catalogGeneration = ModelPreferences.generation(.grok)
         guard let exe = Self.executable else { throw GrokMissing() }
         let p = Process()
         p.executableURL = exe
@@ -256,13 +259,14 @@ final class GrokEngine: ProviderEngine {
 
     /// Grok's models and their thinking levels, kept for the model menu.
     private func readModels(_ m: [String: Any]?) {
-        let list = (m?["availableModels"] as? [[String: Any]] ?? []).map { x -> [String] in
+        guard let available = m?["availableModels"] as? [[String: Any]] else { return }
+        let list = available.map { x -> [String] in
             let meta = x["_meta"] as? [String: Any]
             if x["modelId"] as? String == model { window = meta?["totalContextTokens"] as? Int }
             let efforts = (meta?["reasoningEfforts"] as? [[String: Any]] ?? []).compactMap { $0["id"] as? String }
             return [x["modelId"] as? String ?? "", x["name"] as? String ?? "", x["description"] as? String ?? "", efforts.joined(separator: ",")]
         }
-        if !list.isEmpty, let data = try? JSONEncoder().encode(list) { UserDefaults.standard.set(data, forKey: "grokModels") }
+        ModelPreferences.update(list, for: .grok, generation: catalogGeneration)
     }
 
     private func whenReady(_ f: @escaping () -> Void) { if ready { f() } else { waiting.append(f) } }
@@ -349,7 +353,8 @@ final class GrokEngine: ProviderEngine {
             }
             // The "allow for this session" option, kept so that choice can be sent back as Grok named it.
             let always = (p["options"] as? [[String: Any]] ?? []).first { $0["kind"] as? String == "allow_always" }?["optionId"] as? String
-            return [.approval(Approval(id: id, tool: tool, summary: summary, input: Data((always ?? "").utf8)))]
+            return [.approval(Approval(id: id, tool: tool, summary: summary, input: Data((always ?? "").utf8),
+                                       action: kind == "execute" || kind == "edit" ? RuleAction.make(tool, raw, folder: folder) : nil))]
         case "_x.ai/ask_user_question", "x.ai/ask_user_question":
             let items = (p["questions"] as? [[String: Any]] ?? []).map { q in
                 Question.Item(question: q["question"] as? String ?? "", header: q["header"] as? String ?? "", multi: q["multiSelect"] as? Bool ?? false,

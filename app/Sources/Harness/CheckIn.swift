@@ -26,6 +26,10 @@ extension AppModel {
         let quiet = error == nil && !stopped && words.uppercased().hasPrefix(Self.nothingNew) && words.count < 40 && (r.steps ?? []).allSatisfy { $0.kind != .edit }
         if let k = schedules.firstIndex(where: { $0.id == id }) {
             schedules[k].lastNew = !quiet
+            if schedules[k].history?.first?.session == s.id {
+                schedules[k].history?[0].result = quiet ? .quiet : stopped ? .stopped : error == nil ? .finished : .failed
+                schedules[k].history?[0].message = quiet ? nil : r.id
+            }
             saveSchedules()
         }
         if quiet {
@@ -33,16 +37,25 @@ extension AppModel {
             s.unread = s.checkInWasUnread
         } else if selectedId != s.id || !NSApp.isActive {
             let title = schedules.first { $0.id == id }?.title ?? s.title
-            notify(title: title, body: String(TeamPlan.firstSentence(words).prefix(140)), session: s.id)
+            notify(title: title, body: error == nil ? "Check-in complete" : "Check-in failed", session: s.id, message: r.id, kind: .schedule)
             s.unread = selectedId != s.id
         }
     }
 
     func checkNow(_ t: ScheduledTask) {
-        guard var t = schedules.first(where: { $0.id == t.id }) else { return }
-        t.on = true; t.next = Date()
-        updateSchedule(t)
-        runDueSchedules()
+        guard let i = schedules.firstIndex(where: { $0.id == t.id }) else { return }
+        let current = schedules[i]
+        guard current.on, !current.isReminder, current.history?.first?.result != .running,
+              let s = sessions.first(where: { $0.id == current.chat }), canCheckIn(s) else { return }
+        let now = Date()
+        schedules[i].record(ScheduleRun(date: now, session: s.id, result: .running))
+        if current.effectiveNext > now {
+            schedules[i].next = current.next
+            schedules[i].snoozedUntil = current.snoozedUntil
+            schedules[i].on = current.on
+        }
+        saveSchedules()
+        checkIn(current, in: s)
     }
 }
 
@@ -109,8 +122,9 @@ struct CheckInBar: View {
 
     var body: some View {
         let mine = model.schedules.filter { $0.chat == session.id }
-        if !mine.isEmpty {
+        if !mine.isEmpty || Workspace.shared.removedTask?.chat == session.id {
             VStack(spacing: 6) {
+                RemovedScheduleNotice(session: session.id)
                 ForEach(mine) { t in row(t) }
             }
             .frame(maxWidth: 720)
@@ -126,14 +140,16 @@ struct CheckInBar: View {
             Text("· " + status(t)).font(Fonts.small).foregroundStyle(Palette.text3).lineLimit(1)
             Spacer(minLength: 8)
             if t.on {
-                link("Check now", Palette.accent) { model.checkNow(t) }.disabled(session.isWorking)
+                link("Check now", Palette.accent) { model.checkNow(t) }.disabled(!model.canCheckIn(session))
+                Button { Workspace.shared.sheet = .snooze(t.id) } label: { Image(systemName: "clock") }
+                    .buttonStyle(.plain).help("Snooze…").accessibilityLabel("Snooze")
                 link("Pause", Palette.text2) { var c = t; c.on = false; model.updateSchedule(c) }
             } else {
                 link("Resume", Palette.accent) {
-                    var c = t; c.on = true; c.next = c.following(after: Date()) ?? Date(); model.updateSchedule(c)
+                    var c = t; c.resume(); model.updateSchedule(c)
                 }
             }
-            link("Stop", Palette.text2) { model.removeSchedule(t) }.help("Stop checking and remove it")
+            link("Stop", Palette.text2) { model.removeSchedule(t) }.disabled(t.history?.first?.result == .running).help("Stop checking and remove it")
         }
         .padding(.horizontal, 12).frame(height: 32)
         .background(Palette.surface, in: RoundedRectangle(cornerRadius: 10))
@@ -144,7 +160,7 @@ struct CheckInBar: View {
         let every = t.repeats.name.lowercased()
         guard t.on else { return "\(every) · paused" }
         let last = t.lastRun.map { "last \($0.formatted(date: .omitted, time: .shortened))" + (t.lastNew == false ? ", nothing new" : "") }
-        let next = "next \(t.next.formatted(date: .omitted, time: .shortened))"
+        let next = "next \(t.effectiveNext.formatted(date: Calendar.current.isDateInToday(t.effectiveNext) ? .omitted : .abbreviated, time: .shortened))"
         return [every, last, next].compactMap { $0 }.joined(separator: " · ")
     }
 

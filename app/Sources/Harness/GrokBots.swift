@@ -243,7 +243,7 @@ struct GrokBotsCard: View {
                 }
                 if adding.value { form } else {
                     HStack(spacing: 12) {
-                        Text(bots.all.isEmpty ? "Add a bot to send it messages." : "Plan only blocks sends. Full access sends without asking. Other modes ask each time.")
+                        Text(bots.all.isEmpty ? "Add a bot to send it messages." : "Plan only blocks sends. Every other mode asks before sending.")
                             .font(Fonts.small).foregroundStyle(Palette.text2)
                         Spacer(minLength: 12)
                         SecondaryButton(label: "Add a bot", icon: "plus") { adding.value = true }

@@ -199,7 +199,17 @@ struct TerminalPane: View {
                         Text(t.title).font(on ? Fonts.smallStrong : Fonts.small).foregroundStyle(on ? Palette.text : Palette.text2)
                         if t.exited { Text("ended").font(Fonts.small).foregroundStyle(Palette.text3) }
                         if on {
-                            Button { Terminals.close(t, in: session) } label: { Image(systemName: "xmark").font(.system(size: 8, weight: .bold)).foregroundStyle(Palette.text3) }
+                            Button {
+                                if !t.exited && !t.atPrompt {
+                                    let alert = NSAlert()
+                                    alert.messageText = "Close the running terminal?"
+                                    alert.informativeText = "This will stop the command in this tab."
+                                    alert.addButton(withTitle: "Keep open")
+                                    alert.addButton(withTitle: "Close terminal")
+                                    guard alert.runModal() == .alertSecondButtonReturn else { return }
+                                }
+                                Terminals.close(t, in: session)
+                            } label: { Image(systemName: "xmark").font(.system(size: 8, weight: .bold)).foregroundStyle(Palette.text3) }
                                 .buttonStyle(.plain).help("Close this tab and its shell")
                         }
                     }
