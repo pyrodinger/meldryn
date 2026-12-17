@@ -54,6 +54,8 @@ open build/Meldryn.app
 
 Run the checks with `./scripts/parity.sh`. They send no messages. Adding `--spend` also runs the ones that message the real models, which uses your plans.
 
+`./scripts/bench.sh` compares Meldryn with each model's own command-line tool on the same tasks. It sends nothing without `--spend`, and stops once a plan has used `--cap` more points.
+
 ## Status
 
 Early version. Expect rough edges.

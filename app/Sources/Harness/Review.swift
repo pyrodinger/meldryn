@@ -326,7 +326,7 @@ struct ReviewBlock: View {
                         Text(review.sentAt.map { "Sent \($0.formatted(date: .omitted, time: .shortened))" } ?? (n == 0 ? "Pick what to send" : "\(n) selected"))
                             .font(Fonts.small).foregroundStyle(Palette.text2)
                         Spacer()
-                        PrimaryButton(label: "Send to \(session.isCollab ? "Lead" : session.provider.agent)", icon: "arrow.right") {
+                        PrimaryButton(label: "Send to \(session.isCollab ? "Lead" : session.who)", icon: "arrow.right") {
                             model.sendFindings(review.id, in: session)
                         }
                         .disabled(n == 0).opacity(n == 0 ? 0.5 : 1)

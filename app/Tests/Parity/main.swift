@@ -1,9 +1,24 @@
+import AVFoundation
 import CryptoKit
 // Parity kit: sends a fixed set of requests through Harness's own code (AppModel and the real
 // Claude Code / Codex engines) and checks nothing a model does gets lost on the way to the screen.
 // Run with scripts/parity.sh. Uses your signed-in Claude Code and Codex; costs a little usage.
 import AppKit
 import SwiftUI
+
+/// A model that only listens, for checking who a message goes to.
+final class Ear: ModelEngine {
+    var sessionId: String?, model = "", effort = "", access = Access.plan, folder = URL(fileURLWithPath: "/tmp"), recap: (() -> String)?, chatId: UUID?
+    var got: [String] = []
+    func send(_ text: String, attachments: [URL]) throws { got.append(text) }
+    func stop() {}
+    func shutdown() {}
+    func answer(_ a: Approval, allow: Bool, note: String?) {}
+    func answer(_ q: Question, answers: [String: String]) {}
+    func answer(_ plan: PlanRequest, approve: Bool, then mode: Access?, note: String?) {}
+    func prewarm() {}
+    func rewind(to mark: String?) {}
+}
 
 setvbuf(stdout, nil, _IONBF, 0)
 _ = NSApplication.shared
@@ -28,8 +43,16 @@ func check(_ name: String, _ ok: Bool, _ detail: String) {
     print((ok ? "PASS " : "FAIL ") + name + " — " + detail.replacingOccurrences(of: "\n", with: " ").prefix(160))
 }
 
+/// A check that needs something this place doesn't have (a sign-in, a connection): said out loud, counted apart.
+var blocked = 0
+func block(_ name: String, _ why: String) {
+    blocked += 1
+    print("BLOCKED " + name + " — " + why)
+}
+
 MainActor.assumeIsolated {
     let app = AppModel.shared
+    if !spend { Titler.standIn = { _ in "" } }
 
     /// Waits for the session to go quiet, allowing every approval and picking the first answer to questions.
     func settle(_ s: Session, _ secs: Double = 240) {
@@ -295,8 +318,8 @@ MainActor.assumeIsolated {
         check("collab: the Lead hands off when asked", replies.map { $0.role ?? "-" } == ["Lead", "Reviewer"],
               replies.map { "\($0.role ?? "-") \(Provider.of($0.speaker ?? "").agent): \($0.text.prefix(60))" }.joined(separator: " | "))
         let lead = replies.first?.text ?? ""
-        let word = lead.split(whereSeparator: { !$0.isLetter }).first { $0.first?.isUppercase == true && $0.count > 2 && !["Lead", "Reviewer", "GPT", "Claude", "How", "What", "Try", "One"].contains(String($0)) }.map(String.init) ?? "zzz"
-        check("collab: the reviewer sees the Lead's answer", replies.count == 2 && (replies[1].text.localizedCaseInsensitiveContains(word) || replies[1].text.localizedCaseInsensitiveContains("Claude")),
+        let word = lead.split(whereSeparator: { !$0.isLetter }).first { $0.first?.isUppercase == true && $0.count > 2 && !["Lead", "Reviewer", "GPT", "Claude", "Haiku", "Luna", "How", "What", "Try", "One"].contains(String($0)) }.map(String.init) ?? "zzz"
+        check("collab: the reviewer sees the Lead's answer", replies.count == 2 && (replies[1].text.localizedCaseInsensitiveContains(word) || replies[1].text.localizedCaseInsensitiveContains("Haiku")),
               "Lead said \(word); Reviewer: \(replies.last?.text.prefix(80) ?? "-")")
 
         s.target = s.members.first { $0.provider == .openai }?.id
@@ -401,7 +424,7 @@ MainActor.assumeIsolated {
         app.setModel(s, model: G)
         let b = ask(s, "Did the previous assistant run any command? If you can see its output, give it; otherwise say NOT SHOWN.")
         let h = b?.handoff
-        check("handoff: switching says what GPT got and what it didn't", h?.from == ["Claude"] && h?.messages == 2 && (h?.tokens ?? 0) > 0
+        check("handoff: switching says what GPT got and what it didn't", h?.from.count == 1 && h?.from[0].hasPrefix("Haiku") == true && h?.messages == 2 && (h?.tokens ?? 0) > 0
               && h?.left.contains { $0.contains("command") } == true && h?.sent.contains("ONE") == true,
               "\(h.map { "from \($0.from) msgs \($0.messages) ~\($0.tokens) left \($0.left)" } ?? "no handoff") | \(b?.text.prefix(80) ?? "")")
         check("handoff: GPT's reply carries its token use", (b?.tokens?.read ?? 0) > 0, "\(b?.tokens.map { "\($0)" } ?? "none")")
@@ -411,7 +434,7 @@ MainActor.assumeIsolated {
         check("handoff: the next turn on the same model has no hand-off", b2?.handoff == nil && b2?.text.contains("TWO") == true, b2?.text ?? "no reply")
         app.setModel(s, model: K)
         let c = ask(s, "Reply with exactly: THREE")
-        check("handoff: Grok's reply has its hand-off and token use", c?.handoff?.from == ["Claude", "GPT"] && (c?.tokens?.read ?? 0) > 0,
+        check("handoff: Grok's reply has its hand-off and token use", c?.handoff?.from.count == 2 && c?.handoff?.from[0].hasPrefix("Haiku") == true && (c?.tokens?.read ?? 0) > 0,
               "\(c?.handoff?.from ?? []) \(c?.tokens.map { "\($0)" } ?? "none")")
         // A collaboration: a member that joins gets the chat so far.
         let g = session(C)
@@ -419,7 +442,7 @@ MainActor.assumeIsolated {
         app.invite(G, to: g, once: false)
         let j = ask(g, "@GPT reply with exactly: JOINED")
         let jh = s.messages.isEmpty ? nil : j?.handoff
-        check("handoff: a member joining a collaboration gets a hand-off", jh?.from.contains("Claude") == true && j?.tokens != nil,
+        check("handoff: a member joining a collaboration gets a hand-off", jh?.from.contains { $0.hasPrefix("Haiku") } == true && j?.tokens != nil,
               "\(jh.map { "from \($0.from) msgs \($0.messages)" } ?? "no handoff") \(j?.speaker ?? "-")")
         // Turning tools off in a chat cuts what each call reads, in the same conversation.
         let lean = session(C)
@@ -497,15 +520,62 @@ MainActor.assumeIsolated {
     // Screen control and automations.
     // Plan limits, read straight from each tool with no message sent.
     if kit("limits", paid: false) {
-        var got: [String: Usage] = [:]
+        // Each state is told apart, with stand-in tools: nothing here needs a sign-in or the internet.
+        let soon = ISO8601DateFormatter().string(from: Date().addingTimeInterval(3600)), past = ISO8601DateFormatter().string(from: Date().addingTimeInterval(-3600))
+        func claude(_ body: String) -> String { #"{"type":"control_response","response":{"subtype":"success","request_id":"u","response":"# + body + "}}" }
+        func script(_ name: String, _ body: String) -> URL {
+            let u = work.appendingPathComponent(name)
+            try! ("#!/bin/sh\n" + body + "\n").write(to: u, atomically: true, encoding: .utf8)
+            try! FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: u.path)
+            return u
+        }
+        func say(_ name: String, _ json: String) -> URL { script(name, "cat <<'X'\n" + json + "\nX\nsleep 5") }
+        typealias Asks = (URL?, TimeInterval, @escaping (LimitRead) -> Void) -> Void
+        func read(_ ask: Asks, _ exe: URL?, _ secs: TimeInterval = 4) -> LimitRead? {
+            var r: LimitRead?, n = 0
+            ask(exe, secs) { r = $0; n += 1 }
+            let end = Date().addingTimeInterval(secs + 4)
+            while r == nil && Date() < end { RunLoop.main.run(until: Date().addingTimeInterval(0.05)) }
+            RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+            return n == 1 ? r : nil
+        }
+        let C1: Asks = { Limits.claude($0, patience: $1, $2) }, G1: Asks = { Limits.gpt($0, patience: $1, $2) }, K1: Asks = { Limits.grok($0, patience: $1, $2) }
+        let some = read(C1, say("c-some", claude(#"{"rate_limits":{"five_hour":{"utilization":30,"resets_at":"\#(soon)"},"seven_day":{"utilization":0,"resets_at":"\#(soon)"}}}"#)))
+        check("limits: an allowance is read, and whole numbers too", some?.usage?.fiveHour == 0.3 && some?.usage?.weekly == 0 && some?.usage?.at != nil, "\(String(describing: some))")
+        let none = read(C1, say("c-full", claude(#"{"rate_limits":{"five_hour":{"utilization":100,"resets_at":"\#(soon)"}}}"#)))
+        check("limits: used up is told apart from unknown", PlanLimit.full(none?.usage)?.name == "5-hour" && none?.usage?.weekly == nil, "\(String(describing: none))")
+        check("limits: signed out, as each tool really says it",
+              read(C1, say("c-out", claude(#"{"subscription_type":null,"rate_limits_available":false,"rate_limits":null}"#))) == .signedOut
+                && read(G1, say("g-out", #"{"error":{"code":-32600,"message":"codex account authentication required to read rate limits"},"id":2}"#)) == .signedOut
+                && read(K1, say("k-out", #"{"jsonrpc":"2.0","id":2,"error":{"code":-32000,"message":"Authentication required"}}"#)) == .signedOut, "claude, codex, grok")
+        check("limits: no connection isn't signed out, and isn't zero",
+              read(G1, say("g-net", #"{"error":{"code":-32603,"message":"error sending request: dns lookup failed"},"id":2}"#)) == .unavailable("no connection to the service"), "offline")
+        check("limits: a tool that says nothing is given up on, once", read(K1, script("k-quiet", "exec sleep 30"), 1) == .unavailable("no answer within 1 seconds"), "timeout")
+        check("limits: a tool that quits at once doesn't take the app with it", read(G1, script("g-quit", "exit 3")) == .unavailable("the tool closed without answering"), "quit")
+        check("limits: a missing tool is missing", read(K1, nil) == .missing, "missing")
+        check("limits: an answer in a new shape is a fault, not blocked", read(G1, say("g-odd", #"{"id":2,"result":{"limits":[1]}}"#)).map { $0 == .unreadable && $0.blocked == nil } ?? false, "unreadable")
+        let before = app.claudeUsage
+        app.took(.known(Usage(fiveHour: 0.4, weekly: 0.2, fiveHourResets: Date().addingTimeInterval(60), weeklyResets: Date().addingTimeInterval(90000), at: Date())), for: .claude)
+        app.took(.unavailable("offline"), for: .claude)
+        check("limits: a failed look keeps the last numbers and says so", app.usage(for: .claude)?.fiveHour == 0.4 && app.limitReads[.claude]?.words == "Can’t check right now", "kept")
+        let old = Usage(fiveHour: 1, weekly: 0.2, fiveHourResets: ISO8601DateFormatter().date(from: past), weeklyResets: Date().addingTimeInterval(90000), at: Date().addingTimeInterval(-7200))
+        check("limits: a window that has reset since is unknown, never used up", old.holding().fiveHour == nil && old.holding().weekly == 0.2 && old.stale() && PlanLimit.full(old) == nil && UsagePanel.tightest(Usage()) == nil, "stale")
+        app.claudeUsage = before; app.limitReads = [:]
+
+        // The real tools. Where they can't be reached that's a blocked check, not a failed one.
+        var got: [String: LimitRead] = [:]
         Limits.claude { got["claude"] = $0 }; Limits.gpt { got["gpt"] = $0 }; Limits.grok { got["grok"] = $0 }
         let end = Date().addingTimeInterval(40)
         while got.count < 3 && Date() < end { RunLoop.main.run(until: Date().addingTimeInterval(0.2)) }
         func ok(_ v: Double?) -> Bool { v.map { $0 >= 0 && $0 <= 1 } ?? false }
         func show(_ u: Usage?) -> String { u.map { "5h \($0.fiveHour.map { "\(Int((1 - $0) * 100))% left" } ?? "-") · week \($0.weekly.map { "\(Int((1 - $0) * 100))% left" } ?? "-") · resets \($0.weeklyResets.map { "\($0)" } ?? "-")" } ?? "nothing" }
-        check("limits: Claude's come from Claude Code", ok(got["claude"]?.fiveHour) && ok(got["claude"]?.weekly) && got["claude"]?.weeklyResets != nil, show(got["claude"]))
-        check("limits: GPT's come from Codex", ok(got["gpt"]?.fiveHour) && ok(got["gpt"]?.weekly) && got["gpt"]?.fiveHourResets != nil, show(got["gpt"]))
-        check("limits: Grok's come from Grok Build", ok(got["grok"]?.weekly) && got["grok"]?.weeklyResets != nil, show(got["grok"]))
+        func real(_ name: String, _ r: LimitRead?, _ good: (Usage) -> Bool) {
+            if let why = r?.blocked { return block(name, why) }
+            check(name, r?.usage.map(good) ?? false, r?.usage == nil ? "\(r.map { "\($0)" } ?? "no answer at all")" : show(r?.usage))
+        }
+        real("limits: Claude's come from Claude Code", got["claude"]) { ok($0.fiveHour) && ok($0.weekly) && $0.weeklyResets != nil }
+        real("limits: GPT's come from Codex", got["gpt"]) { ok($0.weekly) && $0.weeklyResets != nil && ($0.fiveHour == nil || ok($0.fiveHour)) }
+        real("limits: Grok's come from Grok Build", got["grok"]) { ok($0.weekly) && $0.weeklyResets != nil }
     }
 
     // Replies read in the order they happened: words, the work, more words.
@@ -602,10 +672,11 @@ MainActor.assumeIsolated {
             let s = session(modelId)
             let r = ask(s, "Use your computer_test tools: take a screenshot, then click the button you see with left_click (give its label). Then reply with exactly: SCREEN DONE")
             let steps = r?.steps ?? []
-            let shot = steps.first { $0.kind == .computer && $0.title == "Looked at the screen" }
-            let click = steps.first { $0.kind == .computer && $0.title.hasPrefix("Clicked") }
+            let shot = steps.first { (st: Step) -> Bool in st.kind == .computer && st.title == "Looked at the screen" }
+            let click = steps.first { (st: Step) -> Bool in st.kind == .computer && st.title.hasPrefix("Clicked") }
+            let seen: [String] = steps.map { (st: Step) -> String in st.kind.rawValue + ":" + st.title + (st.image != nil ? "+img" : "") }
             check("auto: \(label) screen steps show on the card, with the screenshot", r?.text.contains("SCREEN DONE") == true && shot?.image != nil && click != nil,
-                  "steps: " + steps.map { "\($0.kind.rawValue):\($0.title)\($0.image != nil ? "+img" : "")" }.joined(separator: ", ") + " | " + (r?.text.prefix(40) ?? "no reply"))
+                  "steps: \(seen.joined(separator: ", ")) | \(String((r?.text ?? "no reply").prefix(40)))")
             app.delete(s)
         }
         ClaudeEngine.extraArgs = []; CodexEngine.extraArgs = []; GrokEngine.extraMCP = []
@@ -615,9 +686,10 @@ MainActor.assumeIsolated {
         app.runDueSchedules()
         let task = app.sessions.first { $0.title == "Kit task" }
         if let task { settle(task) }
-        let ran = task?.messages.last { $0.author == .claude }
-        check("auto: a due task runs in a new chat and notifies when done", ran?.text.contains("TASK RAN") == true && app.lastNotification?.title == "Kit task"
-              && app.schedules.first { $0.title == "Kit task" }?.on == false, "\(ran?.text ?? "no reply") | \(app.lastNotification?.body ?? "no notification")")
+        let ran: ChatMessage? = task?.messages.last(where: { (m: ChatMessage) -> Bool in m.author == .claude })
+        let off: Bool = app.schedules.first { (t: ScheduledTask) -> Bool in t.title == "Kit task" }?.on == false
+        let saidDone: Bool = app.lastNotification?.title == "Kit task"
+        check("auto: a due task runs in a new chat and notifies when done", ran?.text.contains("TASK RAN") == true && saidDone && off, "\(ran?.text ?? "no reply") | \(app.lastNotification?.body ?? "no notification")")
 
         // A task that needs an approval tells you.
         app.lastNotification = nil
@@ -627,8 +699,10 @@ MainActor.assumeIsolated {
         wait(120) { waiter?.approvals.isEmpty == false || waiter?.isWorking == false }
         let note = app.lastNotification
         if let waiter { settle(waiter) }
-        let done = waiter?.messages.last { $0.author == .claude }
-        check("auto: a task waiting for approval sends one notification", note?.title == "Kit wait is waiting for you" && note?.body.contains("Claude wants to run") == true && done?.text.contains("kit-wait") == true,
+        let done: ChatMessage? = waiter?.messages.last(where: { (m: ChatMessage) -> Bool in m.author == .claude })
+        let (noteTitle, noteBody): (String, String) = (note?.title ?? "", note?.body ?? "")
+        let told: Bool = noteTitle.contains("needs your OK") && noteBody.contains("Kit wait")
+        check("auto: a task waiting for approval sends one notification", told && done?.text.contains("kit-wait") == true,
               "\(note?.title ?? "none"): \(note?.body ?? "") | \(done?.text.prefix(60) ?? "no reply")")
 
         // Run when closed: one launchd agent for the next task's time; off removes it.
@@ -722,6 +796,715 @@ MainActor.assumeIsolated {
         }
     }
 
+
+    // Talking while they work, who's who, and who does what. A function of its own: the compiler checks the
+    // rest of this file as one piece, and gives up when it grows much more.
+    func talk() {
+        func wait(_ secs: Double, until done: () -> Bool) { let end = Date().addingTimeInterval(secs); while !done() && Date() < end { RunLoop.main.run(until: Date().addingTimeInterval(0.05)) } }
+        check("talk: models go by their own names", ModelChoice.short("gpt-6.3-astra") == "Astra 6.3" && ModelChoice.short(named: "Opus 5.5") == "Opus 5.5" && ModelChoice.short("grok-4.7") == "Grok 4.7",
+              [ModelChoice.short("gpt-6.3-astra"), ModelChoice.short("grok-4.7")].joined(separator: ", "))
+        ModelChoice.learn("opus", is: "claude-opus-5-5")
+        check("talk: a model's version shows once it's known", ModelChoice.short("opus") == "Opus 5.5" && ModelChoice.family("opus") == "Opus", ModelChoice.short("opus"))
+        check("talk: tags show the right company", Provider.named("Astra") == .openai && Provider.named("Opus") == .claude && Provider.named("GPT") == .openai && Provider.named("Grok") == .grok, "")
+
+        let t = session("opus"); app.invite("gpt-6.3-astra", to: t, once: false)
+        let opus = t.members[0].id, astra = t.members[1].id
+        func roles(_ x: String) -> String { AppModel.roles(in: x, for: t).map { "\($0.0 == opus ? "opus" : "astra"):\($0.1.rawValue)" }.sorted().joined(separator: " ") }
+        let swap = "astra:builder opus:reviewer"
+        let said = ["Claude reviews, GPT builds", "Let Astra build it and Opus review it.", "GPT should build the page and Claude will check it", "Opus 5.5 reviews. Astra builds"]
+        check("talk: saying who does what sets the roles", said.allSatisfy { roles($0) == swap }, said.map(roles).joined(separator: " | "))
+        check("talk: one role said outright counts", roles("Astra is the lead") == "astra:lead" && roles("make Opus the reviewer").isEmpty == false, roles("make Opus the reviewer"))
+        let not = ["can Claude review this?", "Claude, review this", "GPT builds are failing", "Claude said it looks fine and GPT agreed", "is GPT the reviewer?", "Claude didn't review it and GPT didn't build it"]
+        check("talk: other talk about them doesn't", not.allSatisfy { roles($0).isEmpty }, not.filter { !roles($0).isEmpty }.joined(separator: " | "))
+        app.setAccess(t, .auto)
+        app.takeRoles(from: "Claude reviews, GPT builds", in: t)
+        let now = t.synced
+        check("talk: the new builder can edit, the reviewer can't", now.first { $0.id == opus }?.access == .plan && now.first { $0.id == astra }?.access == .auto && now.first { $0.id == astra }?.role == .builder,
+              now.map { "\($0.name) \($0.role) \($0.access)" }.joined(separator: ", "))
+        check("talk: and the builder takes the next message", app.order(for: "make it blue", in: t) == [astra], "")
+        check("talk: @Opus 5.5 reaches Opus", app.order(for: "@Opus 5.5 have a look", in: t) == [opus] && app.order(for: "@Opus have a look", in: t) == [opus], "")
+
+        func shown(_ md: String) -> [String] { TagOverlay.tags(in: Markdown.inline(md, cache: false)).map(\.name) }
+        check("talk: a model's tag in its reply shows as a tag", shown("**@Opus 5.5**, check this, then @Astra ships it. (@Grok too)") == ["Opus 5.5", "Astra", "Grok"]
+              && shown("mail me@opus.com or run `@Opus`").isEmpty && shown("@Opus 3 fixes") == ["Opus"], shown("**@Opus 5.5**, check this, then @Astra ships it. (@Grok too)").joined(separator: ", "))
+
+        let versioned = Mention.versioned("**@Opus** and @Astra, see `@Opus`. @GPT too, @Grok 4.7 last\n```\n@Opus\n```")
+        check("talk: tags say which version, and code is left alone", versioned.replacingOccurrences(of: "@\u{00A0}", with: "@").replacingOccurrences(of: "\u{00A0}", with: " ") == "**@Opus 5.5** and @Astra 6.3, see `@Opus`. @GPT too, @Grok 4.7 last\n```\n@Opus\n```" && TagOverlay.tags(in: versioned.replacingOccurrences(of: "*", with: "")).first?.name == "Opus 5.5", versioned)
+        check("talk: a model's note file reads as a title", PanelLists.title("/x/EVIDENCE.md") == "Evidence" && PanelLists.title("/x/contrast-check.md") == "Contrast check", PanelLists.title("/x/EVIDENCE.md"))
+
+        var ran = Step(id: "r", kind: .command, tool: "Bash", title: "Ran npm run dev"); ran.output = "ready on http://0.0.0.0:4391, waiting"
+        check("talk: finished work finds the page to open", SeeIt.page("All done.", [ran])?.absoluteString == "http://localhost:4391"
+              && SeeIt.page("See [it](http://127.0.0.1:4405/shop).", [ran])?.absoluteString == "http://127.0.0.1:4405/shop" && SeeIt.page("Docs: https://example.com", []) == nil, "\(String(describing: SeeIt.page("All done.", [ran])))")
+
+        let hands = LinkHands.Hands(frame: NSRect(x: 0, y: 0, width: 300, height: 100))
+        var opened: URL?; hands.open = { opened = $0 }
+        hands.words = Markdown.inline("Read [the page](https://example.com/a) and some plain words that are long enough to wrap, then [more of it here](https://example.com/b).", cache: false); hands.place()
+        let w = NSWindow(contentRect: hands.frame, styleMask: .borderless, backing: .buffered, defer: true); w.contentView?.addSubview(hands)
+        let on = hands.spots.first?.rect ?? .zero, mid = CGPoint(x: on.midX, y: on.midY)
+        for k in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+            guard let e = NSEvent.mouseEvent(with: k, location: hands.convert(mid, to: nil), modifierFlags: [], timestamp: 0, windowNumber: w.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1) else { continue }
+            if k == .leftMouseDown { hands.mouseDown(with: e) } else { hands.mouseUp(with: e) }
+        }
+        check("talk: a link takes the hand and the click, the words around it don't", Set(hands.spots.map(\.url.absoluteString)).count == 2 && opened?.path == "/a"
+              && hands.hitTest(hands.convert(mid, to: hands.superview)) === hands && hands.hitTest(hands.convert(CGPoint(x: 5, y: on.midY), to: hands.superview)) == nil, "\(hands.spots.map(\.rect)) opened \(String(describing: opened))")
+
+        // Dictation
+        var kept = Heard(base: "Note:"); kept.add("Change the side", final: false); kept.add("Change the sidebar.", final: true); kept.add(" Um, then", final: false)
+        let partway = kept.text; kept.add(" Um, then make it darker.", final: true)
+        check("talk: a pause keeps what you said", partway == "Note: Change the sidebar. Then" && kept.text == "Note: Change the sidebar. Then make it darker.", kept.text)
+        var e = Heard(); e.add("Change the sidebar.", final: true); e.add("then the", final: false)
+        e.follow("Change the header. then the"); e.add("then the chat.", final: true)
+        check("talk: fixing a word while talking sticks", e.text == "Change the header. then the chat.", e.text)
+        check("talk: ums go, real words stay", Heard.tidy("Actually, um, keep it, uh.") == "Actually, keep it." && Heard.tidy("Um.") == "" && Heard.tidy("The umbrella in Meldren") == "The umbrella in Meldryn",
+              Heard.tidy("Actually, um, keep it, uh."))
+        check("talk: the older recognizer starting over is noticed", Heard.restarted("change the sidebar so search is on top", "actually") && !Heard.restarted("change the side", "change the sidebar"), "")
+        if #available(macOS 26, *) {
+            let clip = FileManager.default.temporaryDirectory.appendingPathComponent("meldryn-talk.aiff")
+            let say = Process(); say.executableURL = URL(fileURLWithPath: "/usr/bin/say")
+            say.arguments = ["-v", "Samantha", "-o", clip.path, "Change the sidebar so the search is on top. [[slnc 4000]] Actually, um, keep the profile at the bottom. [[slnc 6000]] Then ask Opus to check it in Figma."]
+            try? say.run(); say.waitUntilExit()
+            var d = Heard(), shrank = 0, over = false, ran = false
+            Task {
+                if let l = await LongSpeech.locale(), let f = try? AVAudioFile(forReading: clip) {
+                    ran = true
+                    let (s, line) = AsyncStream.makeStream(of: AVAudioPCMBuffer.self)
+                    // In microphone-sized pieces.
+                    while f.framePosition < f.length, let b = AVAudioPCMBuffer(pcmFormat: f.processingFormat, frameCapacity: 1024), (try? f.read(into: b)) != nil { line.yield(b) }
+                    line.finish()
+                    try? await LongSpeech.run(s, locale: l) { w, fin in DispatchQueue.main.async { let was = d.text.count; d.add(w, final: fin); if d.text.count < was - 20 { shrank += 1 } } }
+                }
+                DispatchQueue.main.async { over = true }
+            }
+            wait(40) { over }
+            let said = d.text.lowercased()
+            if ran { check("talk: real speech survives 4 and 6 second pauses", said.contains("search is on top") && said.contains("profile at the bottom") && said.contains("opus to check it in figma") && !said.contains(" um") && shrank == 0, d.text) }
+            else { print("SKIP talk: this Mac doesn't have the speech language installed") }
+            try? FileManager.default.removeItem(at: clip)
+        }
+        let fig = (0..<5).map { Step(id: "f\($0)", kind: .other, tool: "mcp__codex_apps__figma.use_figma", title: "Use figma") }
+        check("talk: connections go by their names", WorkSummary.count(fig) == "Used Figma 5 times" && ClaudeEngine.toolLabel("mcp__claude_ai_Figma__get_screenshot", nil) == "Using Figma"
+              && WorkSummary.app("mcp__codex_apps__google_drive.search") == "Google Drive" && ClaudeEngine.step(id: "x", name: "mcp__codex_apps__figma.get_screenshot", input: [:]).title == "Figma · get screenshot" && WorkSummary.app("TodoWrite") == nil, WorkSummary.count(fig))
+
+        // A plan that ran out
+        let inner = GrokEngine.reason(["code": -32603, "message": "Internal error", "data": ["message": "API error (status 402 Payment Required): Grok Build usage balance exhausted", "http_status": 402]]) ?? ""
+        check("talk: Grok's real reason comes through", PlanLimit.hit(inner), inner)
+        check("talk: limits are told apart from other errors", ["You've hit your usage limit. Upgrade to Pro or try again later.", "You've hit your weekly limit · resets 3pm", "Claude usage limit reached"].allSatisfy(PlanLimit.hit)
+              && !["The reply hit Grok's length limit.", "Rate limited, trying again", "Something went wrong.", "Connection refused"].contains(where: PlanLimit.hit), "")
+        let noon = Calendar.current.date(bySettingHour: 12, minute: 0, second: 0, of: Date())!
+        let spent = PlanLimit.full(Usage(fiveHour: 1, weekly: 1, fiveHourResets: noon.addingTimeInterval(3600), weeklyResets: noon.addingTimeInterval(86400)), now: noon)
+        check("talk: the longer wait is the one shown", spent?.name == "weekly" && PlanLimit.when(spent!.until, now: noon).hasPrefix("tomorrow at") && PlanLimit.full(Usage(fiveHour: 0.5, weekly: 1, fiveHourResets: nil, weeklyResets: noon.addingTimeInterval(-60)), now: noon) == nil, spent.map { PlanLimit.when($0.until, now: noon) } ?? "none")
+
+        // "Ask … instead" and "Try again" reach the right model. Nothing real is asked.
+        let team = session("opus")
+        let stay = app.invite("gpt-6.3-astra", to: team, once: false)
+        let leadEar = Ear(), astraEar = Ear(), grokEar = Ear()
+        team.engine = leadEar; team.engines[stay.id] = astraEar
+        func failed() {
+            team.messages = [ChatMessage(author: .you, text: "@Grok thoughts?")]
+            var f = ChatMessage(author: .claude, text: "", modelName: "Grok 4.7", error: inner); f.speaker = "grok-4.7"; f.role = "Asked once"; team.messages.append(f)
+        }
+        failed(); app.askInstead("gpt-6.3-astra", in: team); wait(3) { !astraEar.got.isEmpty }
+        let toAstra = astraEar.got.last ?? "", quiet = leadEar.got.isEmpty && !team.messages.contains { $0.error != nil }
+        app.finish(team, error: nil, stopped: true); wait(1) { false }
+        // "Try again": it was only asked once, so it's brought back for this.
+        failed(); team.guestEngines["grok-4.7"] = grokEar
+        let before = astraEar.got.count + leadEar.got.count
+        app.askInstead("grok-4.7", in: team); wait(3) { !grokEar.got.isEmpty }
+        check("talk: Ask instead and Try again reach the right model", toAstra.contains("thoughts?") && quiet && grokEar.got.last?.contains("thoughts?") == true && astraEar.got.count + leadEar.got.count == before,
+              "Astra \(toAstra.contains("thoughts?")), nobody else \(quiet), Grok \(grokEar.got.count)")
+        app.delete(team)
+
+        // Pictures
+        let wrong = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 390, pixelsHigh: 3159, bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
+        wrong.size = NSSize(width: 1123, height: 9098)   // what "25 dots per inch" makes of it
+        let phone = NSImage(size: wrong.size); phone.addRepresentation(wrong)
+        check("talk: a picture is never blown up", ImageBlock.shown(phone, upTo: 680).width == 390, "\(ImageBlock.shown(phone, upTo: 680))")
+        check("talk: asking for pictures is noticed", ["screenshots?", "resend", "show me"].allSatisfy(ClaudeEngine.wantsPicture) && !ClaudeEngine.wantsPicture("fix the login bug"), "")
+        let chat = "test-" + UUID().uuidString
+        let old = Briefing(); old.opening(new: false)
+        let first = old.news(for: chat)
+        check("talk: an old chat gets changed instructions once", first?.contains("Retina") == true && old.news(for: chat) == nil, "")
+
+        // What's saved, changed or deleted later reaches chats that are already going, and only once each time.
+        let mem = SharedMemory.shared, tag = UUID().uuidString.prefix(6)
+        let going = Briefing(), id = "told-" + UUID().uuidString
+        going.opening(new: true); going.named(id, was: nil)
+        check("told: a new chat isn't told twice", going.news(for: id) == nil && Told.isCurrent(id), "")
+        let f = mem.add("Prefers metric \(tag).", by: "You")!
+        let added = going.news(for: id)
+        check("told: a fact saved later reaches a chat that's going", added?.contains("Prefers metric \(tag)") == true && added?.contains("Retina") == false && going.news(for: id) == nil, "\(added?.count ?? 0) characters")
+        mem.update(f.id, "Prefers imperial \(tag).")
+        let changed = going.news(for: id)
+        check("told: a corrected fact replaces the old one", changed?.contains("Prefers imperial \(tag)") == true && changed?.contains("metric \(tag)") == false, "")
+        mem.remove(f.id)
+        let gone = going.news(for: id)
+        check("told: a deleted fact is withdrawn, without repeating it", gone != nil && gone?.contains("\(tag)") == false, gone?.suffix(90).description ?? "nothing")
+        // Closed and opened again later: the tool keeps its first instructions, so what changed meanwhile goes along.
+        let g = mem.add("Works in Lisbon \(tag).", by: "You")!
+        let again = Briefing(); again.opening(new: false)
+        check("told: so does one that was closed meanwhile", again.news(for: id)?.contains("Lisbon \(tag)") == true && again.news(for: id) == nil, "")
+        again.rewound(id)
+        check("told: going back says it again", again.news(for: id)?.contains("Lisbon \(tag)") == true, "")
+        again.compacted(id, rewrites: false)
+        check("told: so does compacting, where the first instructions stay", again.news(for: id)?.contains("Lisbon \(tag)") == true, "")
+        let anew = Briefing(); anew.opening(new: false); _ = anew.news(for: id); anew.compacted(id, rewrites: true)
+        check("told: where compacting rewrites them, nothing is repeated", anew.news(for: id) == nil, "")
+        let s3 = session(C), ear3 = Ear(); s3.engine = ear3; s3.claudeSessionId = id
+        app.send("Remember it", in: s3); app.handle([.text("Noted.\n<memory>Drinks tea \(tag).</memory>"), .turnDone(error: nil)], in: s3)
+        check("told: a model isn't told what it just saved itself", mem.facts.contains { $0.text == "Drinks tea \(tag)." } && anew.news(for: id) == nil, "")
+        mem.remove(text: "Drinks tea \(tag)."); mem.remove(g.id); app.delete(s3)
+
+        // Each reply is timed, in numbers only.
+        Readings.flush(); try? FileManager.default.removeItem(at: Readings.file)
+        let timed = session(C), tear = Ear(); timed.engine = tear
+        app.send("my secret plan \(tag)", in: timed)
+        app.handle([.step(Step(id: "a", kind: .command, tool: "Bash", title: "Ran x", detail: "cat secret-\(tag)"))], in: timed)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+        app.handle([.stepResult(id: "a", output: "secret", failed: false, image: nil), .text("Here it is \(tag)"), .turnTokens(TokenUse(read: 90, cached: 80, written: 5, made: 6)), .turnDone(error: nil)], in: timed)
+        let t2 = session(C); t2.engine = Ear(); app.send("again", in: t2); app.handle([.turnDone(error: "fetch failed")], in: t2)
+        Readings.flush()
+        let logged = (try? String(contentsOf: Readings.file, encoding: .utf8)) ?? ""
+        let dec = JSONDecoder(); dec.dateDecodingStrategy = .iso8601
+        let rr = logged.split(separator: "\n").compactMap { try? dec.decode(Reading.self, from: Data($0.utf8)) }
+        check("meter: a reply's times and tokens are kept", rr.count == 2 && rr[0].tools >= 0.25 && (rr[0].first ?? 9) < 0.25 && (rr[0].text ?? 0) >= 0.25 && rr[0].total >= rr[0].text! && rr[0].made == 6 && rr[0].outcome == "done" && rr[1].outcome == "network", "\(rr.first.map { "\($0)" } ?? "nothing")")
+        check("meter: and nothing that was said", !logged.contains("\(tag)") && !logged.contains("secret") && !logged.contains(work.path), "\(logged.count) characters")
+        app.delete(timed); app.delete(t2)
+
+        // A closed tool is no longer listened to: it used to keep a processor core busy for as long as the app was open.
+        func cpu() -> Double { var r = rusage(); getrusage(RUSAGE_SELF, &r); return Double(r.ru_utime.tv_sec + r.ru_stime.tv_sec) + Double(r.ru_utime.tv_usec + r.ru_stime.tv_usec) / 1e6 }
+        let pipes = (0..<4).map { _ in Pipe() }; var heard = 0
+        pipes.forEach { q in q.fileHandleForReading.follow { heard += $0.count }; q.fileHandleForWriting.write(Data("hello".utf8)) }
+        RunLoop.main.run(until: Date().addingTimeInterval(0.3)); pipes.forEach { try? $0.fileHandleForWriting.close() }
+        let busy0 = cpu(); RunLoop.main.run(until: Date().addingTimeInterval(1))
+        check("sound: closed tools cost nothing", cpu() - busy0 < 0.2 && heard == 20, "\(Int((cpu() - busy0) * 100))% of a core for 4 closed tools")
+        var offs = ToolChoice(); offs.offConnections = ["claude.ai Gmail"]
+        check("talk: a connection that's off isn't started", offs.settings.contains("deniedMcpServers") && offs.settings.contains("claude.ai Gmail") && !ToolChoice().settings.contains("denied"), offs.settings)
+
+        // The app's own small calls.
+        let lean = Titler.arguments("x"), usual = Titler.arguments("x", plain: true)
+        check("talk: background calls carry only their own instruction", lean.contains("--system-prompt") && lean.contains("--setting-sources") && !usual.contains("--system-prompt"), "")
+        let j = #"{"type":"result","is_error":false,"result":"Budget plan","usage":{"input_tokens":40,"cache_creation_input_tokens":5,"cache_read_input_tokens":7,"output_tokens":4}}"#
+        let rd = Titler.read(Data(j.utf8))
+        check("talk: and what they use is counted", rd?.text == "Budget plan" && rd?.use.read == 52 && rd?.use.made == 5 && rd?.use.written == 4 && Titler.read(Data("{}".utf8)) == nil, "")
+        check("talk: token counts saved by older versions still open", (try? JSONDecoder().decode(TokenUse.self, from: Data(#"{"read":5,"cached":2,"written":1}"#.utf8)))?.total == 6, "")
+        if let exe = ClaudeEngine.executable {
+            // "/context" is answered by Claude Code itself: it proves the flags are right without a message.
+            func size(_ plain: Bool) -> String? {
+                let p = Process(), out = Pipe(); p.executableURL = exe; p.arguments = Titler.arguments("/context", plain: plain); p.currentDirectoryURL = work
+                p.standardOutput = out; p.standardInput = FileHandle.nullDevice; p.standardError = FileHandle.nullDevice; try? p.run()
+                let d = out.fileHandleForReading.readDataToEndOfFile(); p.waitUntilExit()
+                return Titler.read(d)?.text.components(separatedBy: "\n").first { $0.contains("Tokens:") }
+            }
+            let a = size(true), b = size(false)
+            check("talk: Claude Code takes them", a != nil && b != nil, "each call starts at: before \(a ?? "-") now \(b ?? "-")")
+        } else { block("talk: Claude Code takes them", "Claude Code not installed here") }
+        let roles = session(C)
+        app.invite(G, to: roles, once: false)
+        let asks0 = app.prompt(for: roles.members[1], in: roles)
+        check("talk: a reviewer may simply agree", asks0.contains("that's a complete review") && asks0.contains("work it out yourself"), "")
+        func synth(_ extra: String, _ said: String) -> [EngineEvent] { ClaudeEngine.parse((try! JSONSerialization.jsonObject(with: Data((#"{"type":"assistant","message":{"model":"<synthetic>","content":[{"type":"text","text":""# + said + #""}]}"# + extra + "}").utf8))) as! [String: Any]) }
+        func words(_ e: [EngineEvent]) -> String { e.compactMap { if case let .text(t) = $0 { t } else { nil } }.joined() }
+        check("talk: Claude Code's own answers show, its errors aren't said twice", words(synth("", "## Context Usage")) == "## Context Usage" && words(synth(#","error":"rate_limit""#, "You've hit your limit")).isEmpty && words(synth("", "No response requested.")).isEmpty, "")
+        check("talk: how you ask comes before the app's notes", ClaudeEngine.displayNote.contains("always comes first"), "")
+        app.delete(roles)
+
+        let asks = [("git push origin main", "publish your code"), ("rm -rf build", "delete files"), ("npm install left-pad", "install packages"), ("npx playwright test", "open a test browser"), ("ls -la", "run a command")]
+        check("talk: permission requests read in plain words", asks.allSatisfy { Approval.plain($0.0) == $0.1 }, asks.map { Approval.plain($0.0) }.joined(separator: ", "))
+        app.lastNotification = nil
+        app.handle([.approval(Approval(id: "1", tool: "Bash", summary: "git push", input: Data()))], in: t)
+        check("talk: and notify, even with the chat open", app.lastNotification?.title.contains("needs your OK") == true && app.lastNotification?.body.contains("publish your code") == true, app.lastNotification?.title ?? "none")
+        app.delete(t)
+
+        // A stand-in for Claude Code that takes messages mid-reply. "late" reads yours only after its reply ends.
+        let fake = work.appendingPathComponent("fake-claude")
+        try? """
+        #!/usr/bin/python3
+        import sys, json
+        def out(d): print(json.dumps(d), flush=True)
+        def say(t): out({"type":"stream_event","parent_tool_use_id":None,"event":{"type":"content_block_delta","delta":{"type":"text_delta","text":t}}})
+        def end(): out({"type":"result","subtype":"success","is_error":False,"result":""})
+        n, late = 0, False
+        for line in sys.stdin:
+            d = json.loads(line)
+            if d["type"] == "control_request":
+                if d["request"]["subtype"] == "interrupt": end()
+                continue
+            if d["type"] != "user": continue
+            text = d["message"]["content"][-1]["text"]
+            n += 1
+            back = dict(d, isReplay=True)
+            if n == 1:
+                late = "late" in text
+                out({"type":"system","subtype":"init","session_id":"s1","model":"claude-opus-5-5"})
+                out(back); say("Working on it.")
+            elif "hold" in text: pass
+            elif late: end(); out(back); say("Now yours: " + text); end()
+            else: out(back); say("Got it: " + text); end()
+        """.write(to: fake, atomically: true, encoding: .utf8)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fake.path)
+        func start(_ first: String) -> Session {
+            let s = session("opus"); (app.engine(for: s) as? ClaudeEngine)?.program = fake
+            app.send(first, in: s)
+            wait(10) { app.flushLive(s); return s.live.contains("Working on it") }
+            return s
+        }
+        for kind in ["early", "late"] {
+            let s = start(kind)
+            app.send("make it blue", in: s)
+            let shown = s.messages.map(\.text), queued = s.queued.count
+            wait(10) { !s.isWorking }
+            check("talk: a message mid-reply is read in the same turn (\(kind))",
+                  shown == [kind, "Working on it.", "make it blue"] && queued == 0 && !s.isWorking && s.messages.last?.text.contains("make it blue") == true
+                  && s.messages.count == 4 && s.messages[2].heard == true, "\(s.messages.map(\.text)) queued \(queued) heard \(String(describing: s.messages.dropFirst(2).first?.heard))")
+            app.delete(s)
+        }
+        let h = start("go")
+        app.send("hold this", in: h)
+        app.stop(h)
+        wait(10) { !h.isWorking }
+        wait(1) { false }
+        check("talk: Stop stops, even with a message unread", !h.isWorking && h.messages.last?.stopped == true, "\(h.messages.map(\.text))")
+        app.delete(h)
+        let c = start("go")
+        app.send("/compact", in: c)
+        check("talk: commands wait their turn", c.queued.count == 1, "\(c.queued.count)")
+        app.stop(c); wait(10) { !c.isWorking }; app.delete(c)
+    }
+    if kit("talk", paid: false) { talk() }
+
+    // The same with the real models: a message mid-task, and Auto letting routine work through.
+    func live() {
+        func wait(_ secs: Double, until done: () -> Bool) { let end = Date().addingTimeInterval(secs); while !done() && Date() < end { RunLoop.main.run(until: Date().addingTimeInterval(0.05)) } }
+        for (label, id) in [("claude", C), ("gpt", G)] {
+            let s = session(id); app.setAccess(s, .full)
+            app.send("Run the shell command `sleep 12; echo one` in the foreground, then `echo two`. Then tell me what they printed.", in: s)
+            wait(90) { s.liveSteps.contains { $0.kind == .command } }
+            wait(2) { false }
+            app.send("Also end your answer with the word MANGO.", in: s)
+            let sent = s.messages.last { $0.author == .you }, waiting = s.queued.count
+            settle(s)
+            wait(3) { false }
+            let last = s.messages.last { $0.author == .claude }
+            check("live: \(label) reads a message mid-task and carries on", waiting == 0 && s.messages.first { $0.id == sent?.id }?.heard == true && last?.text.contains("MANGO") == true
+                  && last?.text.contains("two") == true && s.messages.filter { $0.author == .you }.count == 2 && !s.isWorking,
+                  "queued \(waiting) heard \(String(describing: s.messages.first { $0.id == sent?.id }?.heard)) | \(last?.text ?? "none")")
+            // Nothing left to do between steps: it's read once the words are done.
+            app.send("Without tools, write about 250 words on rivers.", in: s)
+            wait(60) { app.flushLive(s); return s.live.count > 150 }
+            let t0 = Date()
+            app.send("Now say only the word PAPAYA.", in: s)
+            settle(s)
+            let end = s.messages.last { $0.author == .claude }
+            check("live: \(label) answers a message sent while it writes", end?.text.contains("PAPAYA") == true && !s.isWorking && s.messages.last { $0.author == .you }?.heard == true,
+                  "\(Int(Date().timeIntervalSince(t0)))s heard \(String(describing: s.messages.last { $0.author == .you }?.heard)) | \(end?.text.suffix(60) ?? "none")")
+            app.delete(s)
+        }
+        // `ps` can't run in Codex's sandbox, so it has to ask for more access: harmless, so you shouldn't be asked.
+        let a = session(G); app.setAccess(a, .auto)
+        var asked: [String] = []
+        app.send("Run `ps -p 1 -o comm=`. If the sandbox blocks it, request to run it with escalated permissions. Tell me exactly what it printed.", in: a)
+        wait(150) { for x in a.approvals { asked.append(x.summary); app.answer(x, in: a, allow: false) }; return !a.isWorking }
+        let printed = a.messages.last { $0.author == .claude }?.text ?? "none"
+        check("live: Auto lets harmless work through without asking", asked.isEmpty && printed.contains("launchd"), "asked \(asked) | \(printed)")
+        app.delete(a)
+    }
+    if kit("live") { live() }
+
+
+    // Work handed on comes back, failures are named and picked up, files are safe, the terminal waits.
+    @MainActor func sound() {
+        func wait(_ secs: Double, until done: () -> Bool) { let end = Date().addingTimeInterval(secs); while !done() && Date() < end { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) } }
+        func idle(_ secs: Double) { wait(secs) { false } }
+        func team(_ others: [(String, Member.Role)]) -> (Session, [Ear]) {
+            let s = session("sonnet"), lead = Ear(); s.engine = lead
+            var ears = [lead]
+            for (m, r) in others { let id = app.invite(m, to: s, once: false).id; app.setRole(r, of: id, in: s); let e = Ear(); s.engines[id] = e; ears.append(e) }
+            return (s, ears)
+        }
+        func says(_ t: String, _ s: Session, error: String? = nil) { s.live = t; app.finish(s, error: error); idle(0.05) }
+
+        // The delegation that stopped: Claude asks Sol, Sol answers, nobody goes back to Claude.
+        do {
+            let (s, e) = team([("gpt-6.2-sol", .builder), ("grok-4.7", .reviewer)])
+            app.send("Ask Sol to add up 703, 744 and 731, then check it yourself.", in: s); wait(3) { e[0].got.count == 1 }
+            says("@Sol, add 703, 744 and 731. I'll check it.", s); wait(3) { e[1].got.count == 1 }
+            let owed = s.owed.count
+            says("2178", s); wait(3) { e[0].got.count == 2 }
+            let back = e[0].got.last ?? ""
+            check("sound: work handed on comes back to who handed it on", owed == 1 && e[0].got.count == 2 && back.contains("it's back with you") && back.contains("2178") && s.speaker == s.members[0].id, "Lead turns \(e[0].got.count)")
+            says("Checked: 2178 is right.", s); idle(0.4)
+            check("sound: and then it stops", !s.isWorking && s.owed.isEmpty && e.map(\.got.count) == [2, 1, 0], "\(e.map(\.got.count))")
+            // Giving it back with a tag isn't handing it on: no second lap.
+            app.send("Again please", in: s); wait(3) { e[0].got.count == 3 }
+            says("@Sol go", s); wait(3) { e[1].got.count == 2 }
+            says("@Sonnet done, 2178", s); wait(3) { e[0].got.count == 4 }
+            says("PASS", s); idle(0.4)
+            check("sound: answering back with a tag doesn't loop, and PASS isn't shown", !s.isWorking && e.map(\.got.count) == [4, 2, 0] && s.messages.last?.text == "@Sonnet done, 2178", "\(e.map(\.got.count))")
+            // Two at once: one turn back, after both.
+            app.send("Both of you", in: s); wait(3) { e[0].got.count == 5 }
+            says("@Sol do A. @Grok do B.", s); wait(3) { e[1].got.count == 3 }
+            says("A done", s); wait(3) { e[2].got.count == 1 }
+            says("B done", s); wait(3) { e[0].got.count == 6 }
+            says("All good.", s); idle(0.4)
+            check("sound: two hand-offs, one turn back after both", !s.isWorking && e.map(\.got.count) == [6, 3, 1], "\(e.map(\.got.count))")
+            app.delete(s)
+        }
+        do {   // Handing on for ever still ends, and says so.
+            let (s, e) = team([("gpt-6.2-sol", .builder)])
+            app.send("Go", in: s); wait(3) { s.isWorking }
+            var n = 0
+            while s.isWorking && n < 60 { n += 1; says(s.speaker == s.members[0].id ? "@Sol more" : "@Sonnet more", s); idle(0.05) }
+            check("sound: endless hand-offs stop at the cap and say so", !s.isWorking && n == AppModel.maxHops && s.messages.last?.author == .notice && s.messages.last!.text.contains("paused"), "\(n) turns, \(e.map(\.got.count))")
+            app.delete(s)
+        }
+        do {   // The one it was handed to can't answer: nothing done so far is lost, another picks it up, the Lead still gets it back.
+            let (s, e) = team([("grok-4.7", .builder), ("gpt-6.3-astra", .reviewer)])
+            app.send("Build it", in: s); wait(3) { e[0].got.count == 1 }
+            says("The plan: three parts. @Grok build part two, keep the API. @Astra check it after.", s); wait(3) { e[1].got.count == 1 }
+            says("", s, error: "Payment required: Grok Build usage balance exhausted"); idle(0.2)
+            let kept = s.messages.contains { $0.text.hasPrefix("The plan:") }, parked = s.waiting.count
+            app.askInstead("gpt-6.3-astra", in: s); wait(3) { e[2].got.count == 1 }
+            let took = e[2].got.last ?? ""
+            check("sound: a stand-in gets the same job, and what was done stays", kept && s.messages.contains { $0.text.hasPrefix("The plan:") } && took.contains("keep the API") && took.contains("Take over exactly what Grok 4.7 was asked") && !took.contains("Don't change files"),
+                  "waiting \(parked), \(took.suffix(80))")
+            check("sound: and the chat says who took over", s.messages.contains { $0.author == .notice && $0.text.contains("takes over from Grok") }, "")
+            says("Built.", s); wait(3) { e[0].got.count == 2 }
+            check("sound: then the Lead gets the work back", e[0].got.count == 2 && e[0].got.last!.contains("Built."), "\(e.map(\.got.count))")
+            says("Done.", s); idle(0.3); app.delete(s)
+        }
+        do {   // Taking over by itself only when allowed.
+            for on in [false, true] {
+                UserDefaults.standard.set(on, forKey: "coverByItself")
+                let (s, e) = team([("grok-4.7", .builder), ("gpt-6.3-astra", .builder)])
+                app.send("Go", in: s); wait(3) { e[0].got.count == 1 }
+                says("@Grok build it", s); wait(3) { e[1].got.count == 1 }
+                says("", s, error: "503 service unavailable"); idle(0.5)
+                let next = e[0].got.count + e[2].got.count - 1
+                check("sound: another model takes over by itself only if you allow it (\(on ? "on" : "off"))", next == (on ? 1 : 0), "\(next)")
+                app.stop(s); app.finish(s, error: nil, stopped: true); app.delete(s)
+            }
+            UserDefaults.standard.removeObject(forKey: "coverByItself")
+        }
+
+        // Each kind of failure by its real words.
+        let kinds: [(String, Trouble)] = [
+            ("You've hit your weekly limit · resets 3pm", .limit), ("Payment required: usage balance exhausted", .limit),
+            ("Not logged in · Please run /login", .signIn), ("API Error: 401 OAuth token has expired", .signIn), ("Your access token could not be refreshed. Please log out and sign in again.", .signIn),
+            ("API Error: Connection error.", .network), ("stream disconnected before completion: error sending request", .network), ("getaddrinfo ENOTFOUND api.anthropic.com", .network),
+            ("API Error: 529 Overloaded", .busy), ("Grok had a problem and didn't say what. Try again.", .busy), ("429 Too Many Requests", .busy),
+            ("The model 'gpt-9' does not exist or you do not have access to it.", .model), ("Prompt is too long", .long),
+            ("Grok declined to answer this one.", .declined), ("Claude Code isn't installed. Install it, sign in once in Terminal, then try again.", .missing),
+            ("Claude closed unexpectedly.", .crashed), (Trouble.closedWords, .closed), ("Something went wrong.", .other), ("Unexpected token < in JSON", .other)]
+        let wrongKind = kinds.filter { Trouble.of($0.0) != $0.1 }
+        check("sound: failures are told apart", wrongKind.isEmpty, wrongKind.map { "\($0.0) → \(Trouble.of($0.0))" }.joined(separator: " | "))
+        do {
+            let s = session("sonnet"), e = Ear(); s.engine = e
+            app.send("Hi", in: s); wait(2) { e.got.count == 1 }; app.handle([.exited], in: s)
+            check("sound: a tool that dies isn't shown as you stopping it", s.messages.last?.stopped != true && s.messages.last?.error?.contains("closed unexpectedly") == true, s.messages.last?.error ?? "none")
+            app.delete(s)
+        }
+
+        // Limits: which window it is comes from its length.
+        func gpt(_ a: [String: Any]?, _ b: [String: Any]?) -> Usage? { var r: [String: Any] = [:]; r["primary"] = a; r["secondary"] = b; if case let .usage(u)? = CodexEngine.limitEvents(["rateLimits": r]).first { return u }; return nil }
+        let weekOnly = gpt(["usedPercent": 15.0, "windowDurationMins": 10080.0, "resetsAt": 1798014421.0], nil), both = gpt(["usedPercent": 10.0, "windowDurationMins": 300.0], ["usedPercent": 20.0, "windowDurationMins": 10080.0]), none = gpt(nil, nil)
+        check("sound: GPT's weekly limit isn't called 5-hour, and unknown isn't zero", weekOnly?.weekly == 0.15 && weekOnly?.fiveHour == nil && both?.fiveHour == 0.1 && both?.weekly == 0.2 && none?.weekly == nil && none?.fiveHour == nil, "\(String(describing: weekOnly))")
+
+        // Saving
+        let box = work.appendingPathComponent("store"); try? FileManager.default.createDirectory(at: box, withIntermediateDirectories: true)
+        let f = box.appendingPathComponent("a.json")
+        Store.shared.save(["one"], to: f); Store.shared.flush()
+        try? FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: box.path)
+        Store.shared.save(["two"], to: f); wait(4) { Store.shared.problem != nil }
+        let told = Store.shared.problem, old = try? JSONDecoder().decode([String].self, from: Data(contentsOf: f))
+        try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: box.path)
+        let flushed = Store.shared.flush(); idle(0.1)
+        let now = try? JSONDecoder().decode([String].self, from: Data(contentsOf: f))
+        check("sound: a failed save is said, kept and tried again", told != nil && old == ["one"] && flushed && now == ["two"] && Store.shared.problem == nil, told ?? "never said")
+        try? Data("{broken".utf8).write(to: f); Store.shared.recovered = nil
+        let restored = Store.shared.read([String].self, from: f), aside = (try? FileManager.default.contentsOfDirectory(atPath: box.appendingPathComponent("Damaged").path)) ?? []
+        check("sound: a damaged file goes back to its copy and is kept", restored == ["one"] && aside.count == 1 && Store.shared.recovered != nil, "\(String(describing: restored)) \(aside)")
+        Store.shared.recovered = nil
+
+        // Closing and crashing mid-reply
+        do {
+            let s = session("sonnet"), e = Ear(); s.engine = e
+            app.send("Long task", in: s); wait(2) { e.got.count == 1 }
+            s.live = "Half of it"; app.keepDrafts(); Store.shared.flush()
+            let copy = Session(record: s.record), at = app.sessions.firstIndex { $0.id == s.id }!
+            app.sessions[at] = copy; app.pickUpUnfinished()   // as if it had been killed and opened again
+            check("sound: after a crash the reply is there as far as it got", copy.messages.last?.text == "Half of it" && Trouble.of(copy.messages.last?.error ?? "") == .closed && copy.messages.count == 2, "\(copy.messages.map(\.text))")
+            let again = Session(record: copy.record); app.sessions[at] = again; app.pickUpUnfinished()
+            check("sound: and only once", again.messages.count == 2, "\(again.messages.count)")
+            app.delete(again)
+            let (t, te) = team([("gpt-6.2-sol", .builder)])
+            app.send("Go", in: t); wait(2) { te[0].got.count == 1 }; says("@Sol do it", t); wait(2) { te[1].got.count == 1 }
+            t.queued = [QueuedMessage(text: "next")]
+            app.shutdownAll(); idle(0.3)
+            let quit = Session(record: t.record), starts = te.map(\.got.count)
+            check("sound: quitting starts nothing, and keeps what's waiting and owed", !t.isWorking && starts == [1, 1] && quit.queued.first?.held == true && quit.owed.count == 1 && Trouble.of(t.messages.last?.error ?? "") == .closed, "\(starts) \(quit.owed.count)")
+            app.closing = false
+            app.recover(t.messages.last!.id, with: "gpt-6.2-sol", in: t); wait(2) { te[1].got.count == 2 }
+            let resumed = te[1].got.last ?? ""; says("Finished it", t); wait(2) { te[0].got.count == 2 }
+            check("sound: Carry on picks up the same turn, then goes back to the Lead", resumed.contains("cut off before you finished") && te[0].got.count == 2, "\(te.map(\.got.count))")
+            app.finish(t, error: nil, stopped: true); app.delete(t)
+        }
+
+        // Where we are: what happens while it's being written isn't missed.
+        do {
+            Titler.standIn = { $0.contains("SECOND") ? "both" : "first" }
+            let s = session("sonnet"), e = Ear(); s.engine = e
+            app.send("a", in: s); wait(2) { e.got.count == 1 }; says("FIRST", s)
+            app.send("b", in: s); wait(2) { e.got.count == 2 }; says("SECOND", s)
+            wait(3) { s.summary?.text == "both" }
+            check("sound: the summary catches up with what came in meanwhile", s.summary?.text == "both" && s.summary?.messages == s.messages.count, "\(s.summary?.text ?? "none") \(s.summary?.messages ?? 0)/\(s.messages.count)")
+            Titler.standIn = { _ in "" }; app.delete(s)
+        }
+
+        // Hand-offs
+        do {
+            let s = session("sonnet")
+            var a = ChatMessage(author: .you, text: "See this"); a.files = ["/tmp/plan.pdf"]
+            var b = ChatMessage(author: .claude, text: "ok", modelName: "Sonnet 5.5"); b.thoughtSeconds = 5
+            s.messages = [a, b, ChatMessage(author: .you, text: "next")]
+            let h = AppModel.handoff(s.messages.dropLast(), sent: AppModel.transcript(s))
+            check("sound: private thinking isn't a loss, and attached files go along", h?.left.isEmpty == true && h?.sent.contains("/tmp/plan.pdf") == true, "\(h?.left ?? [])")
+            var st = Step(id: "1", kind: .command, tool: "Bash", title: "Ran"); st.output = (1...40).map { "row \($0)" }.joined(separator: "\n"); st.done = true
+            s.messages[1].steps = [st]
+            let h2 = AppModel.handoff(s.messages.dropLast(), sent: "x")!
+            var r = ChatMessage(author: .claude, text: "hi"); r.speaker = "gpt-6.2-sol"; r.handoff = h2; s.messages.append(r)
+            app.sendRest(of: h2, in: s)
+            let rest = app.rest(for: "gpt-6.2-sol", in: s)
+            check("sound: a shortened output is named and can be sent in full, once", h2.left.count == 1 && rest?.contains("row 40") == true && app.rest(for: "gpt-6.2-sol", in: s) == nil, "\(h2.left)")
+            app.delete(s)
+        }
+        check("sound: the instructions don't carry the clock", !ClaudeEngine.systemNote.contains(Date().formatted(.iso8601.year().month().day())), "")
+        check("sound: a message about time gets the time", ["remind me in 20 minutes", "do this tomorrow", "every morning at 9am"].allSatisfy(ClaudeEngine.wantsTime) && !ClaudeEngine.wantsTime("fix the login bug"), ClaudeEngine.timeNote)
+
+        // Terminal
+        do {
+            let s = session("sonnet")
+            func run(_ cmd: String, _ secs: Double, tab: String? = nil) -> (String, Double, Bool) {
+                var out: ToolResult?; let t0 = Date()
+                var i: [String: Any] = ["command": cmd, "wait_seconds": secs]; i["tab"] = tab
+                Terminals.call("run_in_terminal", i, in: s) { out = $0 }
+                wait(secs + 12) { out != nil }
+                return (out?.text ?? "none", Date().timeIntervalSince(t0), out?.failed ?? true)
+            }
+            let slow = run("sleep 3; echo SLOW-$((40+2))", 10)
+            check("sound: a quiet command is waited for", slow.0.contains("SLOW-42") && !slow.0.contains("Still running") && slow.1 > 2.9 && slow.1 < 9, String(format: "%.1fs ", slow.1) + slow.0.suffix(60))
+            let quick = run("echo Q-$((1+1))", 10)
+            check("sound: a quick one comes straight back", quick.0.contains("Q-2") && quick.1 < 3, String(format: "%.1fs", quick.1))
+            let long = run("echo START-$((1+1)); sleep 30", 2)
+            check("sound: one that's still going says so", long.0.contains("Still running") && long.0.contains("START-2"), long.0.suffix(90).description)
+            let beside = run("echo B-$((2+2))", 5), tabs = Terminals.set(for: s).tabs.count
+            check("sound: the next command doesn't get typed into it", beside.0.contains("B-4") && tabs == 2, "\(tabs) tabs")
+            let drip = run("for i in 1 2 3 4; do echo drip-$i; sleep 1; done", 10)
+            check("sound: output that comes in bits is all there", drip.0.contains("drip-4") && drip.1 > 3.5, String(format: "%.1fs", drip.1))
+            let pids = Terminals.set(for: s).tabs.map { $0.view.process.shellPid }
+            Terminals.closeAll(); func gone(_ p: pid_t) -> Bool { var i = proc_bsdinfo(); return proc_pidinfo(p, PROC_PIDTBSDINFO, 0, &i, Int32(MemoryLayout<proc_bsdinfo>.size)) <= 0 || i.pbi_status == 5 }
+            wait(5) { pids.allSatisfy(gone) }
+            check("sound: quitting leaves no shells", pids.allSatisfy(gone), "\(pids)")
+            Terminals.sets = [:]; app.delete(s)
+        }
+
+        // A reopened Claude chat waits for its connections, then sends.
+        do {
+            let fake = work.appendingPathComponent("fake-mcp"), log = work.appendingPathComponent("mcp.log")
+            try? """
+            #!/usr/bin/python3
+            import sys, json, time
+            t0 = time.time()
+            def out(d): print(json.dumps(d), flush=True)
+            for line in sys.stdin:
+                d = json.loads(line)
+                if d["type"] == "control_request" and d["request"]["subtype"] == "mcp_status":
+                    up = time.time() - t0 > 1.2
+                    out({"type":"control_response","response":{"subtype":"success","request_id":d["request_id"],"response":{"mcpServers":[{"name":"figma","status":"connected" if up else "pending"}]}}})
+                elif d["type"] == "user":
+                    open("\(log.path)", "a").write("%.2f\\n" % (time.time() - t0))
+                    out({"type":"result","subtype":"success","is_error":False,"result":""})
+            """.write(to: fake, atomically: true, encoding: .utf8)
+            try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fake.path)
+            UserDefaults.standard.removeObject(forKey: "connectionsUp")   // real ones, from checks before this
+            let s = session("sonnet"); s.claudeSessionId = "abc"; (app.engine(for: s) as? ClaudeEngine)?.program = fake
+            app.send("hi", in: s); wait(9) { !s.isWorking }
+            let sent = Double(((try? String(contentsOf: log, encoding: .utf8)) ?? "").split(separator: "\n").first ?? "") ?? -1
+            check("sound: a reopened chat waits for its connections before sending", sent > 1.1 && sent < 4, "\(sent)s")
+            s.engine?.shutdown(); s.engine = nil; (app.engine(for: s) as? ClaudeEngine)?.program = fake
+            app.send("stop me", in: s); idle(0.1); app.stop(s); wait(2) { !s.isWorking }
+            check("sound: and Stop works while it waits", !s.isWorking && s.messages.last?.stopped == true, "\(s.messages.last?.stopped ?? false)")
+            app.delete(s)
+        }
+    }
+    if kit("sound", paid: false) { sound() }
+
+
+    // Many chats and teams at once, on a stand-in for Claude Code that streams like the real one. Nothing is asked of a model.
+    @MainActor func stress() {
+        func wait(_ secs: Double, until done: () -> Bool) { let end = Date().addingTimeInterval(secs); while !done() && Date() < end { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) } }
+        func mb() -> Double { var i = task_vm_info_data_t(), n = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / 4)
+            _ = withUnsafeMutablePointer(to: &i) { $0.withMemoryRebound(to: integer_t.self, capacity: Int(n)) { task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &n) } }; return Double(i.phys_footprint) / 1_048_576 }
+        func children() -> Int { var pids = [pid_t](repeating: 0, count: 4096); return Int(proc_listchildpids(getpid(), &pids, Int32(pids.count * 4))) }
+        func pct(_ v: [Double], _ p: Double) -> Double { let s = v.sorted(); return s.isEmpty ? -1 : s[min(s.count - 1, Int(Double(s.count) * p))] }
+        let fake = work.appendingPathComponent("fake-stream")
+        try? """
+        #!/usr/bin/python3
+        import sys, json, time, threading, queue
+        lock = threading.Lock(); q = queue.Queue(); halt = threading.Event()
+        def out(d):
+            with lock: print(json.dumps(d), flush=True)
+        def say(t): out({"type":"stream_event","parent_tool_use_id":None,"event":{"type":"content_block_delta","delta":{"type":"text_delta","text":t}}})
+        def end(): out({"type":"result","subtype":"success","is_error":False,"result":""})
+        def work():
+            while True:
+                text = q.get(); halt.clear()
+                n = 3000 if "LONG" in text else 60
+                say("START ")
+                for i in range(n):
+                    if halt.is_set(): break
+                    say("w%d " % i); time.sleep(0.0005 if n > 100 else 0.003)
+                say("END"); end()
+        threading.Thread(target=work, daemon=True).start()
+        for line in sys.stdin:
+            d = json.loads(line)
+            if d["type"] == "control_request":
+                k = d["request"]["subtype"]
+                if k == "mcp_status": out({"type":"control_response","response":{"subtype":"success","request_id":d["request_id"],"response":{"mcpServers":[]}}})
+                if k == "interrupt": halt.set()
+            elif d["type"] == "user":
+                out(dict(d, isReplay=True)); q.put(json.dumps(d["message"]["content"]))
+        """.write(to: fake, atomically: true, encoding: .utf8)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fake.path)
+        func chat() -> Session { let s = session("sonnet"); s.messages = [ChatMessage(author: .notice, text: "new")]; (app.engine(for: s) as? ClaudeEngine)?.program = fake; return s }
+        let m0 = mb(), c0 = children()
+
+        // 12 chats at once, 10 messages each, while you jump between them.
+        var first: [Double] = [], whole: [Double] = [], bad = 0
+        let all = (0..<12).map { _ in chat() }
+        for round in 0..<10 {
+            let t0 = Date(); var f = [UUID: Double](), d = [UUID: Double]()
+            for s in all { app.send("round \(round)", in: s) }
+            var hop = 0
+            wait(30) {
+                hop += 1; app.selectedId = all[hop % all.count].id
+                for s in all { if f[s.id] == nil, !s.live.isEmpty || !s.pendingText.isEmpty { f[s.id] = Date().timeIntervalSince(t0) }; if !s.isWorking, d[s.id] == nil { d[s.id] = Date().timeIntervalSince(t0) } }
+                return d.count == all.count }
+            first += f.values; whole += d.values; bad += all.count - d.count
+        }
+        let full = "START " + (0..<60).map { "w\($0) " }.joined() + "END"
+        let wrong = all.reduce(0) { $0 + $1.messages.filter { $0.author == .claude && $0.text != full }.count }, count = all.map(\.messages.count)
+        check("stress: 120 replies across 12 chats, none lost, doubled or garbled", bad == 0 && wrong == 0 && count.allSatisfy { $0 == 21 } && Set(all.map(\.id)).count == 12, "unfinished \(bad), wrong \(wrong)")
+        print(String(format: "NUM  first word p50 %.0f ms p95 %.0f ms p99 %.0f ms · whole reply p50 %.0f ms p95 %.0f ms", pct(first, 0.5) * 1000, pct(first, 0.95) * 1000, pct(first, 0.99) * 1000, pct(whole, 0.5) * 1000, pct(whole, 0.95) * 1000))
+
+        // Long streams, stopped at random moments, then carried on.
+        var halted = 0
+        for k in 0..<24 { let s = all[k % 12]; app.send("LONG", in: s); wait(5) { !s.pendingText.isEmpty || !s.live.isEmpty }; wait(Double(k % 5) * 0.03) { false }; app.stop(s); wait(6) { !s.isWorking }
+            if s.messages.last?.stopped == true { halted += 1 }; app.send("again", in: s); wait(6) { !s.isWorking } }
+        check("stress: 24 stops mid-stream, each followed by a whole reply", halted == 24 && all.allSatisfy { $0.messages.last?.text == full }, "\(halted) stopped")
+        // A long reply in one go.
+        let t1 = Date(); app.send("LONG", in: all[0]); wait(40) { !all[0].isWorking }
+        check("stress: a 3,000-piece reply arrives whole", all[0].messages.last?.text.hasSuffix("w2999 END") == true, String(format: "%.1fs", Date().timeIntervalSince(t1)))
+
+        // Killed mid-reply, over and over.
+        var named = 0
+        for k in 0..<12 { let s = all[k]; app.send("LONG", in: s); wait(5) { !s.live.isEmpty || !s.pendingText.isEmpty }
+            var pids = [pid_t](repeating: 0, count: 4096); let n = Int(proc_listchildpids(getpid(), &pids, Int32(pids.count * 4)))
+            for p in pids.prefix(n) where p > 0 { kill(p, SIGKILL) }
+            wait(5) { !s.isWorking }; if Trouble.of(s.messages.last?.error ?? "") == .crashed { named += 1 }
+            app.send("again", in: s); if (s.engine as? ClaudeEngine) != nil { wait(8) { !s.isWorking } } }
+        check("stress: 12 tools killed mid-reply, each said so and came back", named == 12 && all.allSatisfy { $0.messages.last?.text == full }, "\(named) named, back \(all.filter { $0.messages.last?.text == full }.count)")
+
+        // Saved and read back, 20 times, as restarts would.
+        let before = all.map { $0.messages.map(\.text) }
+        var rec = all.map(\.record)
+        for _ in 0..<20 { rec = rec.map { Session(record: try! JSONDecoder().decode(SessionRecord.self, from: JSONEncoder().encode($0))).record } }
+        check("stress: 20 restarts lose nothing", rec.map { $0.messages.map(\.text) } == before, "")
+
+        // Teams handing on in threes, with stand-ins.
+        var laps = 0, stuck = 0
+        for _ in 0..<30 {
+            let s = session("sonnet"); let e = [Ear(), Ear(), Ear()]; s.engine = e[0]
+            for (i, m) in ["gpt-6.2-sol", "grok-4.7"].enumerated() { let id = app.invite(m, to: s, once: false).id; app.setRole(.builder, of: id, in: s); s.engines[id] = e[i + 1] }
+            app.send("Go", in: s); wait(2) { e[0].got.count == 1 }
+            for (i, t) in ["@Sol one", "@Grok two", "two done", "one done", "all done"].enumerated() { s.live = t; app.finish(s, error: nil); if i < 4 { wait(2) { e.map(\.got.count).reduce(0, +) == i + 2 } } }
+            wait(0.05) { false }
+            if e.map(\.got.count) == [2, 2, 1] && !s.isWorking { laps += 1 } else { stuck += 1; print("NUM  team", e.map(\.got.count), s.isWorking) }
+            app.finish(s, error: nil, stopped: true); app.delete(s)
+        }
+        check("stress: 30 nested delegations each unwind in order, none stuck", laps == 30, "\(laps) right, \(stuck) not")
+
+        let m1 = mb(); for s in all { app.delete(s) }; wait(3) { children() <= c0 }
+        Store.shared.flush(); let left = children()
+        check("stress: no tools left running afterwards", left <= c0, "\(c0) before, \(left) after")
+        print(String(format: "NUM  app memory %.0f MB before, %.0f MB with 12 busy chats, %.0f MB after", m0, m1, mb()))
+    }
+    if kit("stress", paid: false) { stress() }
+
+    // What went wrong in a long real chat: pictures, links, memory tags, hand-offs, a stuck plan, a doubled reply.
+    if kit("fluid", paid: false) {
+        let dir = work.appendingPathComponent("My Pictures"); try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let pic = dir.appendingPathComponent("a b.png").path
+        FileManager.default.createFile(atPath: pic, contents: Data([1]))
+        let web = pic.replacingOccurrences(of: " ", with: "%20")
+        func image(_ md: String) -> String? { for b in Markdown.parse(md) { if case let .image(p, _) = b { return PathLink.real(p) } }; return nil }
+        let forms = ["![x](\(web))", "![x](<\(pic)>)", "![x](\(pic))", "![x](\(web) \"Title\")"]
+        check("fluid: pictures show whatever way the path is written", forms.allSatisfy { image($0) == pic }, forms.map { image($0) ?? "none" }.joined(separator: " | "))
+        check("fluid: a web picture's address is left alone", image("![x](https://a.com/b%20c.png)") == "https://a.com/b%20c.png", image("![x](https://a.com/b%20c.png)") ?? "none")
+        func link(_ md: String) -> String? {
+            Markdown.inline(md, cache: false).runs.compactMap(\.link).first.map { u in
+                u.scheme == PathLink.scheme ? URLComponents(url: u, resolvingAgainstBaseURL: false)?.queryItems?.first?.value ?? "?" : u.absoluteString }
+        }
+        let links = ["[Preview](\(web))", "[Preview](\(pic))", "[Preview](<\(pic)>)", "[Preview](file://\(web))"]
+        check("fluid: links to files open the file", links.allSatisfy { link($0) == pic }, links.map { link($0) ?? "none" }.joined(separator: " | "))
+        check("fluid: web links stay web links", link("[a](https://a.com/x)") == "https://a.com/x", link("[a](https://a.com/x)") ?? "none")
+
+        let odd = ["Ok.\n\n<memOry>Likes the pencil.</memOry>", "Ok.\n\n<\u{200B}memory>Likes the pencil.</memory>", "Ok.\n\n<memory>Likes the pencil.</memory>"]
+        check("fluid: memory tags written a little off are still saved", odd.allSatisfy { SharedMemory.take($0).0 == "Ok." && SharedMemory.take($0).1 == ["Likes the pencil."] }, odd.map { SharedMemory.take($0).0 }.joined(separator: " | "))
+        let leak = odd.flatMap { o in (0...o.count).map { SharedMemory.hide(String(o.prefix($0))) } }.first { $0.contains("<") || $0.contains("pencil") }
+        check("fluid: and never show while they stream", leak == nil, leak ?? "hidden")
+        check("fluid: other code with < stays", SharedMemory.hide("if a < b, use <div>") == "if a < b, use <div>" && SharedMemory.hide("a <") == "a <", "")
+
+        let t = session(C); app.invite(G, to: t, once: false); app.setRole(.builder, of: t.members[1].id, in: t)
+        t.guests = [Member(model: "fable", effort: "low", role: .reviewer, access: .plan, once: true)]
+        func reply(_ text: String) -> ChatMessage { var m = ChatMessage(author: .claude, text: text); m.speaker = t.members[0].model; return m }
+        func next(_ text: String) -> ([UUID], [String]) { let r = app.handedTo(by: reply(text), from: t.members[0], in: t); return (r.members, r.guests) }
+        check("fluid: a tag hands over", next("**@GPT**, three fixes:").0 == [t.members[1].id] && next("GPT did well.").0.isEmpty, "")
+        check("fluid: a model you asked once can be asked again", next("@Fable, please review this.").1 == ["fable"] && next("@Fabled things").1.isEmpty && next("@Sonnet, look").1.isEmpty, "\(next("@Fable, please review this.").1)")
+        check("fluid: review and fix can go several rounds", AppModel.maxHops >= 8, "\(AppModel.maxHops)")
+
+        let lead = t.members[0]
+        t.messages.append(ChatMessage(author: .you, text: "Get started"))
+        t.plan = TeamPlan(goal: "old", steps: [.init(text: "a", owner: lead.id), .init(text: "b", owner: lead.id)], phase: .paused)
+        check("fluid: a paused plan doesn't stop a new one being proposed", app.planInstructions(for: lead, in: t) != nil, "")
+        t.messages.append(reply("Splitting it.\n\n```plan\n- Claude: Build\n- GPT: Review\n```"))
+        app.takePlan(from: t.messages.count - 1, in: t, lead: lead)
+        check("fluid: the new plan takes its place", t.plan?.phase == .proposed && t.plan?.goal == "Get started", "\(t.plan?.phase.rawValue ?? "none") \(t.plan?.goal ?? "")")
+        app.editPlan(t) { $0.phase = .running }
+        t.messages.append(reply("More.\n\n```plan\n- Claude: Build\n- GPT: Review\n```"))
+        app.takePlan(from: t.messages.count - 1, in: t, lead: lead)
+        check("fluid: a plan that can't start is a list, not code", t.messages.last?.text == "More.\n\n- Claude: Build\n- GPT: Review", t.messages.last?.text ?? "")
+        t.plan = nil
+
+        // Codex starts the same message again after its connection drops.
+        let x = CodexEngine(sessionId: nil, model: G, effort: "low", folder: work) { _ in }
+        func say(_ s: String) -> [EngineEvent] { x.notification("item/agentMessage/delta", ["delta": s]) }
+        func item(_ m: String, _ id: String) -> [EngineEvent] { x.notification(m, ["item": ["type": "agentMessage", "id": id]]) }
+        t.state = .working(since: Date(), activity: ""); t.live = ""
+        for e in [item("item/started", "1"), say("First I look."), item("item/completed", "1"),
+                  item("item/started", "2"), say("I've fixed "), say("the"), item("item/started", "3"), say("All fixed."), item("item/completed", "3")] { app.handle(e, in: t) }
+        app.flushLive(t)
+        check("fluid: a reply that starts over shows once", t.live == "First I look.\n\nAll fixed.", t.live)
+
+        let before = t.messages.count
+        func compact() { app.handle([.notice("Conversation compacted", warn: false, key: "compact")], in: t) }
+        t.liveModelName = "Astra"
+        compact(); compact()
+        let one = t.messages.count - before
+        t.messages.append(reply("Words.")); compact()
+        check("fluid: each compaction gets its own line, naming the model", one == 1 && t.messages.count == before + 3 && t.messages.last?.text.hasPrefix(t.who) == true, "\(one) \(t.messages.count - before) \(t.messages.last?.text ?? "")")
+        t.state = .idle; t.live = ""
+        app.delete(t)
+    }
 
     // The team's plan with real models: the Lead proposes, Start runs each step with its owner, reports come back.
     if kit("team") {
@@ -1023,8 +1806,105 @@ MainActor.assumeIsolated {
         app.delete(s)
     }
 
+    // GPT gets every skill with its first message, as in Codex's own command. The model named doesn't exist, so
+    // nothing is answered or used; Codex still writes down what it was about to send.
+    if kit("skills", paid: false) {
+        if CodexEngine.executable == nil || CodexEngine.enabledPlugins() == 0 { block("skills: GPT has them all from the first message", "Codex, or plugins for it, not installed here") } else {
+            let s = session("gpt-no-such-model"), t = Date()
+            app.send("Reply with OK.", in: s)
+            while s.claudeSessionId == nil, Date().timeIntervalSince(t) < 15 { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
+            let opened = Date().timeIntervalSince(t)
+            settle(s, 60); app.send("And again.", in: s); settle(s, 60)
+            let home = URL(fileURLWithPath: GrokEngine.home).appendingPathComponent(".codex/sessions")
+            let file = s.claudeSessionId.flatMap { id in (FileManager.default.enumerator(at: home, includingPropertiesForKeys: nil)?.allObjects as? [URL])?.first { $0.lastPathComponent.contains(id) } }
+            let text = file.flatMap { try? String(contentsOf: $0, encoding: .utf8) } ?? ""
+            let lists = text.components(separatedBy: "\n").filter { $0.contains("\"role\":\"developer\"") && $0.contains("<skills_instructions>") }
+            let counts = lists.map { $0.components(separatedBy: "\\n- ").count }
+            if lists.isEmpty { block("skills: GPT has them all from the first message", "Codex wrote nothing down: " + (s.messages.last?.error ?? "no reason")) }
+            else { check("skills: GPT has them all from the first message", lists.count == 1 && opened < 4, "lists sent \(counts), chat open after \(String(format: "%.2f", opened))s, the / menu has \(app.gptCommands.count)") }
+            app.delete(s)
+        }
+    }
+
+    // Claude gets your connections with a new chat's first message. "/context" is answered by Claude Code itself.
+    if kit("skills", paid: false) {
+        if ClaudeEngine.executable == nil { block("skills: Claude starts with its connections", "Claude Code not installed here") } else {
+            UserDefaults.standard.removeObject(forKey: "connectionsUp")
+            var seen: [String] = [], times: [Double] = []
+            for _ in 0..<2 {
+                let s = session(C), t = Date(); let m = ask(s, "/context"); times.append(Date().timeIntervalSince(t))
+                let line = { (k: String) in m?.text.components(separatedBy: "\n").first { $0.contains(k) } ?? "-" }
+                seen.append(line("Tokens:") + " " + line("MCP server instructions")); app.delete(s)
+            }
+            let any = !((UserDefaults.standard.dictionary(forKey: "connectionsUp") ?? [:]).values.compactMap { $0 as? [String] }.joined().isEmpty)
+            if !any { block("skills: Claude starts with its connections", "none connected here: \(seen)") }
+            else { check("skills: Claude starts with its connections", seen.allSatisfy { $0.contains("MCP server instructions") } && times.allSatisfy { $0 < 8 }, "\(seen) in \(times.map { String(format: "%.1fs", $0) })") }
+        }
+    }
+
+    // What 1 to 20 open chats cost on this Mac, with the real tools started and no message sent. By name only: it takes minutes.
+    if only == "crowd" {
+        func mine() -> [Int32] {
+            var all: [Int32] = [getpid()], i = 0
+            while i < all.count {
+                var kids = [Int32](repeating: 0, count: 512)
+                let n = Int(proc_listchildpids(all[i], &kids, Int32(kids.count * 4)))
+                all += kids.prefix(max(0, n)).filter { $0 > 0 && !all.contains($0) }; i += 1
+            }
+            return all
+        }
+        func name(_ p: Int32) -> String {
+            var b = [CChar](repeating: 0, count: 4096); proc_pidpath(p, &b, 4096)
+            let path = String(cString: b)
+            return p == getpid() ? "app" : path.contains("claude") ? "claude" : path.contains("codex") ? "codex" : path.contains("grok") ? "grok" : path.contains("HarnessTools") || path.contains("/tools") ? "bridge" : "other"
+        }
+        struct Use { var mem = 0.0, cpu = 0.0, disk = 0.0, n = 0 }
+        func look() -> [String: Use] {
+            var out: [String: Use] = [:]
+            for p in mine() {
+                var r = rusage_info_v4()
+                let ok = withUnsafeMutablePointer(to: &r) { $0.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) { proc_pid_rusage(p, RUSAGE_INFO_V4, $0) } }
+                guard ok == 0 else { continue }
+                var tb = mach_timebase_info_data_t(); mach_timebase_info(&tb)
+                var u = out[name(p)] ?? Use()
+                u.mem += Double(r.ri_phys_footprint) / 1e6; u.cpu += Double(r.ri_user_time + r.ri_system_time) * Double(tb.numer) / Double(tb.denom) / 1e9
+                u.disk += Double(r.ri_diskio_byteswritten) / 1e6; u.n += 1; out[name(p)] = u
+            }
+            return out
+        }
+        func spin(_ s: Double) { RunLoop.main.run(until: Date().addingTimeInterval(s)) }
+        func total(_ u: [String: Use], _ k: KeyPath<Use, Double>) -> Double { u.values.reduce(0) { $0 + $1[keyPath: k] } }
+        let models = [C, G, K]
+        for n in [1, 3, 5, 10, 20] {
+            let t0 = Date(); var chats: [Session] = []
+            for i in 0..<n {
+                let s = session(models[i % 3]); s.messages.append(ChatMessage(author: .you, text: "x")); chats.append(s)
+                app.engine(for: s).prewarm()
+            }
+            let opened = Date().timeIntervalSince(t0)
+            spin(25)
+            let a = look(); spin(20); let b = look()
+            let idle = (total(b, \.cpu) - total(a, \.cpu)) / 20 * 100, appIdle = (b["app"]!.cpu - a["app"]!.cpu) / 20 * 100
+            // Every chat streams at once, at about the speed models write, for 10 seconds.
+            for s in chats { s.state = .working(since: Date(), activity: "x") }
+            let c0 = look()["app"]!.cpu; var late = 0.0, last = Date(); let end = Date().addingTimeInterval(10)
+            while Date() < end {
+                for s in chats { app.handle([.text("word **bold** and more ")], in: s) }
+                spin(0.05); let gap = Date().timeIntervalSince(last) - 0.05; late = max(late, gap); last = Date()
+            }
+            let stream = (look()["app"]!.cpu - c0) / 10 * 100
+            for s in chats { app.handle([.turnDone(error: nil)], in: s) }
+            let t1 = Date(); chats.forEach { app.delete($0) }
+            var left = mine().count - 1; while left > 0, Date().timeIntervalSince(t1) < 15 { spin(0.2); left = mine().count - 1 }
+            let parts = ["app", "claude", "codex", "grok", "bridge", "other"].compactMap { k in b[k].map { "\(k) \($0.n)×\(Int($0.mem / Double($0.n)))MB" } }.joined(separator: ", ")
+            print("NUM \(n) chats: all \(Int(total(b, \.mem))) MB (\(parts)); opening blocked the app \(Int(opened * 1000)) ms; idle CPU all \(String(format: "%.1f", idle))% app \(String(format: "%.1f", appIdle))%; app while all stream \(String(format: "%.0f", stream))% longest pause \(Int(late * 1000)) ms; wrote \(String(format: "%.1f", total(b, \.disk) - total(a, \.disk))) MB idle; left after closing \(left) in \(String(format: "%.1f", Date().timeIntervalSince(t1)))s; app then \(Int(look()["app"]!.mem)) MB")
+            check("crowd: \(n) idle chats leave the processor alone", idle < 15, "\(String(format: "%.1f", idle))%")
+            check("crowd: nothing is left running after \(n) chats", left == 0, "\(left) left")
+        }
+    }
+
     app.shutdownAll()
-    print("\n\(passed) passed, \(failed) failed")
+    print("\n\(passed) passed, \(failed) failed" + (blocked > 0 ? ", \(blocked) blocked (something they need isn’t available here)" : ""))
     if !skipped.isEmpty { print("Not run, they message models and spend your plans: \(skipped.joined(separator: ", ")). Run with --spend to include them.") }
     exit(failed == 0 ? 0 : 1)
 }

@@ -108,6 +108,8 @@ extension AppModel {
                 if run.afterStep, !run.text.isEmpty, !run.text.hasSuffix("\n") { run.text += "\n\n" }
                 run.afterStep = false
                 run.text += t
+            case let .dropText(t):
+                if run.text.hasSuffix(t) { run.text.removeLast(t.count) }
             case let .step(st):
                 if let i = run.steps.firstIndex(where: { $0.id == st.id }) {
                     let old = run.steps[i]; run.steps[i] = st
@@ -123,14 +125,14 @@ extension AppModel {
             case let .approval(a):
                 // Allowed for this chat already: through without asking.
                 if s.allowedThisSession.contains(run.model + "|" + a.tool) { run.engine?.answer(a, allow: true) }
-                else { run.approvals.append(a); waiting(s, "\(Provider.of(run.model).agent) \(a.title)") }
+                else { run.approvals.append(a); waiting(s, "\(ModelChoice.short(run.model)) needs your OK", "It wants to \(a.plain)") }
             case let .approvalCancelled(id): run.approvals.removeAll { $0.id == id }
-            case let .question(q): run.questions.append(q); waiting(s, "\(Provider.of(run.model).agent) has a question for you")
+            case let .question(q): run.questions.append(q); waiting(s, "\(ModelChoice.short(run.model)) has a question for you", q.items.first?.question ?? "")
             // A step beside another doesn't hand plans back: it reports instead.
             case let .plan(p): run.engine?.answer(p, approve: false, then: nil, note: "This step doesn't change files. Report what you found instead.")
             case let .turnTokens(t): run.tokens = t
             case let .turnDone(error): endSide(run, in: s, error: run.stopped ? nil : error)
-            case .exited: endSide(run, in: s, error: run.stopped ? nil : "\(Provider.of(run.model).agent) stopped before it finished.")
+            case .exited: endSide(run, in: s, error: run.stopped ? nil : "\(ModelChoice.short(run.model)) stopped before it finished.")
             default: break
             }
         }
@@ -180,6 +182,7 @@ extension AppModel {
                                       speaker: run.model, role: m?.role.name)
                 msg.tokens = run.tokens
                 s.messages.append(msg)
+                noteLimit(msg.id, in: s)
             }
             save(s)
             return
@@ -215,7 +218,7 @@ struct SideRunCard: View {
             HStack(spacing: 8) {
                 Spinner(size: 12).frame(width: 12, height: 12)
                 Avatar(provider: Provider.of(run.model), size: 18)
-                Text(Provider.of(run.model).agent).font(Fonts.smallStrong).foregroundStyle(Palette.text)
+                Text(ModelChoice.short(run.model)).font(Fonts.smallStrong).foregroundStyle(Palette.text)
                 Text(step?.text ?? "").font(Fonts.small).foregroundStyle(Palette.text2).lineLimit(1)
                 Spacer(minLength: 8)
                 Text(run.started, style: .timer).font(Fonts.small).foregroundStyle(Palette.text3).monospacedDigit()
@@ -229,7 +232,7 @@ struct SideRunCard: View {
             ForEach(run.approvals) { a in
                 HStack(spacing: 8) {
                     Circle().fill(Palette.amber).frame(width: 6, height: 6)
-                    Text("\(Provider.of(run.model).agent) \(a.title): \(a.summary.components(separatedBy: "\n").first ?? "")")
+                    Text("\(ModelChoice.short(run.model)) needs your OK to \(a.plain): \(a.summary.components(separatedBy: "\n").first ?? "")")
                         .font(Fonts.small).foregroundStyle(Palette.text).lineLimit(1).truncationMode(.middle)
                     Spacer(minLength: 8)
                     small("Deny") { model.answerSide(a, run: run, allow: false, in: session) }

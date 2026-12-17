@@ -10,6 +10,7 @@ final class TermTab: Identifiable {
     var exited = false
     @ObservationIgnored let view: LocalProcessTerminalView
     @ObservationIgnored var lastOutput = Date()
+    let opened = Date()
     @ObservationIgnored private let delegate = Delegate()
 
     init(title: String, folder: URL) {
@@ -27,6 +28,21 @@ final class TermTab: Identifiable {
         env["TERM_PROGRAM"] = "Harness"
         view.startProcess(executable: shell, args: ["-l"], environment: env.map { "\($0.key)=\($0.value)" },
                           execName: "-" + (shell as NSString).lastPathComponent, currentDirectory: folder.path)
+    }
+
+    /// Closes the shell and what it's running, the way closing a Terminal window does. A shell at its prompt ignores a plain terminate.
+    func hangUp() {
+        if !exited, let p = view.process, p.shellPid > 0 {
+            if p.childfd >= 0 { let front = tcgetpgrp(p.childfd); if front > 0, front != p.shellPid { killpg(front, SIGHUP) } }
+            killpg(p.shellPid, SIGHUP)
+        }
+        view.terminate()
+    }
+
+    /// Whether the shell is back at its prompt: no command of its own holds the terminal.
+    var atPrompt: Bool {
+        guard !exited, let p = view.process, p.childfd >= 0, p.shellPid > 0 else { return exited }
+        return tcgetpgrp(p.childfd) == p.shellPid
     }
 
     /// Everything in the shell's history, as plain lines, without the empty rows below the cursor.
@@ -72,9 +88,11 @@ final class TerminalSet {
         return t
     }
 
+    static func closeAll() { for set in sets.values { set.tabs.forEach { $0.hangUp() } } }
+
     static func close(_ t: TermTab, in s: Session) {
         let set = set(for: s)
-        t.view.terminate()
+        t.hangUp()
         set.tabs.removeAll { $0.id == t.id }
         if set.current == t.id { set.current = set.tabs.last?.id }
         if set.tabs.isEmpty { set.open = false }
@@ -83,7 +101,7 @@ final class TerminalSet {
     nonisolated static let instructions = "Meldryn’s terminal: shell tabs in this chat's folder, shown under the chat, which the user sees and can type in. Use it for things the user should watch or that keep running, like dev servers. Each tab keeps its shell between calls."
 
     nonisolated static let tools: [[String: Any]] = [
-        Browser.tool("run_in_terminal", "Type a command into a terminal tab and press Enter. Waits until the output goes quiet (or wait_seconds) and returns what it printed. Long-running commands, like dev servers, keep running in the tab.",
+        Browser.tool("run_in_terminal", "Type a command into a terminal tab and press Enter. Waits until the command finishes (or wait_seconds) and returns what it printed, saying so if it's still running. Long-running commands, like dev servers, keep running in the tab.",
                      ["command": ["type": "string"], "tab": ["type": "string", "description": "A tab's name; leave out for the current one, or 'new' for a new tab"],
                       "wait_seconds": ["type": "number", "description": "How long to wait at most, 1 to 120. Default 20."]], ["command"]),
         Browser.tool("read_terminal", "The last lines of a terminal tab, as the user sees them.",
@@ -93,39 +111,52 @@ final class TerminalSet {
                      ["keys": ["type": "string", "description": "Text, or one of ctrl-c, ctrl-d, enter, tab, escape"], "tab": ["type": "string"]], ["keys"]),
     ]
 
-    private static func pick(_ name: String?, in s: Session, agent: String) -> TermTab {
+    private static func pick(_ name: String?, in s: Session, agent: String, forCommand: Bool = false) -> TermTab {
         let set = set(for: s)
         if let name, name == "new" { return newTab(in: s, title: agent, by: agent) }
         if let name, !name.isEmpty, let t = set.tabs.first(where: { $0.title.caseInsensitiveCompare(name) == .orderedSame }) { set.current = t.id; return t }
-        if let t = set.tab, !t.exited { return t }
+        // The current tab if its shell is free, else another that is: a dev server keeps its own.
+        if let t = set.tab, !t.exited, t.atPrompt || !forCommand { return t }
+        if forCommand, let t = set.tabs.first(where: { !$0.exited && $0.by != nil && $0.atPrompt }) { set.current = t.id; return t }
         return newTab(in: s, title: agent, by: agent)
     }
 
     static func call(_ name: String, _ input: [String: Any], in s: Session, done: @escaping (ToolResult) -> Void) {
-        let agent = s.provider.agent
+        let agent = s.who
         let set = set(for: s)
         switch name {
         case "run_in_terminal":
             let cmd = (input["command"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             guard !cmd.isEmpty else { return done(.fail("No command.")) }
-            let t = pick(input["tab"] as? String, in: s, agent: agent)
+            let t = pick(input["tab"] as? String, in: s, agent: agent, forCommand: true)
             t.by = agent
             let wait = min(120, max(1, (input["wait_seconds"] as? Double) ?? (input["wait_seconds"] as? Int).map(Double.init) ?? 20))
             // A new shell prints its prompt first; give it a moment.
-            let start = Date().timeIntervalSince(t.lastOutput) > 0.6 && t.lines.count > 0 ? 0.0 : 0.8
-            later(start) {
+            func whenReady(_ tries: Int, _ go: @escaping @MainActor () -> Void) {
+                if tries == 0 || (t.lines.count > 0 && t.atPrompt && Date().timeIntervalSince(t.lastOutput) > 0.4) { return go() }
+                later(0.1) { whenReady(tries - 1, go) }
+            }
+            // Something is already running here: typing into it would go to that, not the shell.
+            if t.lines.count > 0, !t.atPrompt, Date().timeIntervalSince(t.opened) > 5, input["tab"] as? String != nil || set.tabs.count > 8 {
+                return done(.fail("“\(t.title)” is still running something. Use another tab (tab: \"new\"), read_terminal to see it, or send_keys ctrl-c to stop it."))
+            }
+            whenReady(50) {
                 let before = max(0, t.lines.count - 1)
                 t.view.send(txt: cmd + "\r")
                 let began = Date()
+                var promptSince: Date?
                 @MainActor func check() {
                     let quiet = Date().timeIntervalSince(t.lastOutput)
                     let elapsed = Date().timeIntervalSince(began)
-                    if (elapsed > 0.5 && quiet > 1.2) || elapsed > wait || t.exited {
+                    // Done is when the shell has the terminal back, not when it goes quiet: a slow command is quiet too.
+                    promptSince = t.atPrompt ? promptSince ?? Date() : nil
+                    let done_ = promptSince.map { Date().timeIntervalSince($0) > 0.35 } ?? false
+                    if (elapsed > 0.5 && done_ && quiet > 0.3) || elapsed > wait || t.exited {
                         let out = t.lines.dropFirst(before).joined(separator: "\n")
-                        let still = quiet <= 1.2 && !t.exited
+                        let still = !done_ && !t.exited
                         done(ToolResult(text: "In tab “\(t.title)”:\n" + String(out.suffix(8000)) + (still ? "\n\n(Still running after \(Int(wait))s. It keeps running in the tab; read_terminal shows more later.)" : "")))
                     } else {
-                        later(0.2, check)
+                        later(0.1, check)
                     }
                 }
                 later(0.3, check)
@@ -164,7 +195,7 @@ struct TerminalPane: View {
                 ForEach(set.tabs) { t in
                     let on = t.id == set.tab?.id
                     HStack(spacing: 6) {
-                        if let by = t.by { Avatar(provider: by == "GPT" ? .openai : by == "Grok" ? .grok : .claude, size: 12) }
+                        if let by = t.by { Avatar(provider: Provider.named(by), size: 12) }
                         Text(t.title).font(on ? Fonts.smallStrong : Fonts.small).foregroundStyle(on ? Palette.text : Palette.text2)
                         if t.exited { Text("ended").font(Fonts.small).foregroundStyle(Palette.text3) }
                         if on {

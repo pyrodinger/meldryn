@@ -6,6 +6,7 @@ enum EngineEvent {
     case activity(String)
     case textBlock          // a new block of reply text begins
     case text(String)
+    case dropText(String)   // words already sent that the model is writing again (its connection dropped)
     case tokens(Int)        // rough count of output as it streams
     case usage(Usage)
     case setup(SetupInfo)                 // what the session loaded: tools, connections, memory
@@ -33,6 +34,36 @@ struct Approval: Identifiable, Equatable {
     let tool: String
     let summary: String       // the command, or the file it touches
     let input: Data           // the tool input as sent, passed back untouched when allowed
+    var why: String? = nil    // the model's own words for what it's for
+    /// What it wants, in plain words: "publish your code", "install packages".
+    var plain: String {
+        switch tool {
+        case "Bash": return Self.plain(summary)
+        case "Write": return "create \(summary)"
+        case "Edit", "MultiEdit", "NotebookEdit": return "edit \(summary)"
+        case "WebFetch", "WebSearch": return "look something up on the web"
+        case "Artifact": return "publish a page"
+        default:
+            let parts = tool.components(separatedBy: "__")
+            return parts.count > 2 ? "use \(parts[1].replacingOccurrences(of: "_", with: " "))" : "use \(tool)"
+        }
+    }
+    static func plain(_ command: String) -> String {
+        let kinds: [(String, String)] = [
+            (#"\brm\b|\brmdir\b|\bgit\s+clean\b|\btrash\b"#, "delete files"),
+            (#"\bgit\s+push\b"#, "publish your code"),
+            (#"\bgit\s+reset\s+--hard\b"#, "undo changes in your project"),
+            (#"\bgh\s+(?:pr|release|repo|issue)\b|\b(?:npm|pnpm|yarn)\s+publish\b|\bvercel\b|\bnetlify\b"#, "publish something online"),
+            (#"\bsudo\b"#, "run a command as administrator"),
+            (#"\b(?:npm|pnpm|yarn|bun)\s+(?:i|install|add|ci)\b|\bpip3?\s+install\b|\bbrew\s+install\b"#, "install packages"),
+            (#"\bplaywright\b|\bpuppeteer\b|\bchromium\b|Google Chrome"#, "open a test browser"),
+            (#"\b(?:kill|pkill|killall)\b"#, "stop a running program"),
+            (#"\b(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?(?:dev|start|preview)\b"#, "start the project"),
+            (#"\b(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?(?:test|build|lint)\b"#, "check the project"),
+            (#"\b(?:curl|wget)\b"#, "reach a website"),
+        ]
+        return kinds.first { command.range(of: $0.0, options: .regularExpression) != nil }?.1 ?? "run a command"
+    }
     var title: String {
         switch tool {
         case "Bash": "wants to run a command"
@@ -104,6 +135,17 @@ struct Usage: Codable, Equatable {
     var weekly: Double?
     var fiveHourResets: Date?
     var weeklyResets: Date?
+    var at: Date?              // when it was read
+
+    /// What still holds: a window that has reset since it was read is unknown, not whatever it was before.
+    func holding(_ now: Date = Date()) -> Usage {
+        var u = self
+        if let r = fiveHourResets, r <= now { u.fiveHour = nil; u.fiveHourResets = nil }
+        if let r = weeklyResets, r <= now { u.weekly = nil; u.weeklyResets = nil }
+        return u
+    }
+    static let staleAfter: TimeInterval = 1800
+    func stale(_ now: Date = Date()) -> Bool { at.map { now.timeIntervalSince($0) > Self.staleAfter } ?? true }
 }
 
 /// What a session loaded at start, as Claude Code reports it.
@@ -119,7 +161,8 @@ struct SetupInfo: Equatable {
 /// Drives Claude Code (`claude -p`) over its streaming JSON protocol.
 /// One process per open session; it stays up between turns and is closed after a quiet spell.
 final class ClaudeEngine {
-    var sessionId: String?
+    var sessionId: String? { didSet { briefing.named(sessionId, was: oldValue) } }
+    let briefing = Briefing()
     // Model and access switch live, the way Claude Code does. Thinking level needs a fresh start,
     // which waits for the next message so a reply in progress is never cut off.
     var model: String { didSet { if model != oldValue { control(["subtype": "set_model", "model": model]) } } }
@@ -133,6 +176,7 @@ final class ClaudeEngine {
     /// What Claude sees in this chat; a change takes effect from the next message, in the same conversation.
     var tools = ToolChoice() { didSet { if tools != oldValue, process != nil { restartBeforeNextMessage = true } } }
     static var extraArgs: [String] = []          // test kits only: extra tools to connect
+    var program = ClaudeEngine.executable        // test kits only: a stand-in for Claude Code
     private var lastMessage: [String: Any]?   // sent again in a new thread if the saved one is gone
 
     private let onEvents: ([EngineEvent]) -> Void
@@ -174,26 +218,125 @@ final class ClaudeEngine {
         scheduleIdleClose()
     }
 
-    func send(_ text: String, attachments: [URL] = []) throws {
-        idleClose?.cancel()
-        if restartBeforeNextMessage { shutdown(); restartBeforeNextMessage = false }
-        if process?.isRunning != true { try start() }
-        var content: [[String: Any]] = []
-        var files: [String] = []
+    // MARK: Messages while it works
+
+    /// Sent mid-reply and not read yet, by the id Claude Code repeats back when it reads one.
+    private var steers: [(id: String, content: [[String: Any]], heard: (Bool) -> Void)] = []
+    /// Never read, because you stopped the reply: they go in front of your next message.
+    private var unread: [[String: Any]] = []
+    private var turnOpen = false
+    private var waitForRead: DispatchWorkItem?
+
+    var canSteer: Bool { turnOpen && !interrupting && !restartBeforeNextMessage && process?.isRunning == true }
+
+    /// Claude Code takes a message typed mid-turn and reads it between steps, as in its own app.
+    func steer(_ text: String, attachments: [URL], heard: @escaping (Bool) -> Void) {
+        guard canSteer else { return heard(false) }
+        let id = UUID().uuidString.lowercased(), content = Self.content(text, attachments)
+        steers.append((id, content, heard))
+        do { try write(["type": "user", "uuid": id, "message": ["role": "user", "content": content]]) }
+        catch { steers.removeAll { $0.id == id }; heard(false) }
+    }
+
+    /// The reply ended. A message it hadn't read gets answered straight after, by Claude Code itself: that's
+    /// the same turn to you, so the end is held back. Returns whether to hold it.
+    private func holdEnd(_ end: EngineEvent) -> Bool {
+        waitForRead?.cancel()
+        guard !steers.isEmpty else { return false }
+        if interrupting {
+            // Stop means stop: it mustn't start on the unread message by itself.
+            unread += steers.flatMap(\.content)
+            steers = []
+            shutdown()
+            return false
+        }
+        let w = DispatchWorkItem { [weak self] in
+            guard let self, !self.steers.isEmpty else { return }
+            let left = self.steers; self.steers = []
+            self.turnOpen = false
+            left.forEach { $0.heard(true) }
+            self.scheduleIdleClose()
+            self.onEvents([end])
+        }
+        waitForRead = w
+        DispatchQueue.main.asyncAfter(deadline: .now() + 15, execute: w)
+        return true
+    }
+
+    private static func content(_ text: String, _ attachments: [URL]) -> [[String: Any]] {
+        var content: [[String: Any]] = [], files: [String] = []
         for url in attachments {
             let type = ["png": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg", "gif": "image/gif", "webp": "image/webp"][url.pathExtension.lowercased()]
             if let type, let data = try? Data(contentsOf: url), data.count < 5_000_000 {
                 content.append(["type": "image", "source": ["type": "base64", "media_type": type, "data": data.base64EncodedString()]])
-            } else {
-                files.append(url.path)
-            }
+            } else { files.append(url.path) }
         }
         let body = files.isEmpty ? text : text + "\n\nAttached: " + files.map { "@\($0)" }.joined(separator: " ")
         content.append(["type": "text", "text": body])
+        return content
+    }
+
+    func send(_ text: String, attachments: [URL] = []) throws {
+        idleClose?.cancel()
+        if restartBeforeNextMessage { shutdown(); restartBeforeNextMessage = false }
+        if process?.isRunning != true { try start() }
+        var content = unread + Self.content(text, attachments)
+        unread = []
+        if let news = briefing.news(for: sessionId) { content.append(["type": "text", "text": news]) }
+        if Self.wantsPicture(text) { content.append(["type": "text", "text": Self.pictureReminder]) }
+        if Self.wantsTime(text) { content.append(["type": "text", "text": Self.timeNote]) }
         if Self.wantsChart(text) { content.append(["type": "text", "text": Self.chartReminder]) }
         let message: [String: Any] = ["type": "user", "message": ["role": "user", "content": content]]
         lastMessage = sessionId == nil ? nil : message
+        if settling { held = message; onEvents([.activity("Connecting your tools")]); return }
         try write(message)
+        turnOpen = true
+    }
+
+    // MARK: Connections, before a reopened chat carries on
+
+    /// A new chat sent before the connections are up starts without them, and reads most of itself again when they arrive.
+    /// A chat that's reopened has a list of tools in it already. Sent before the connections are back, the message
+    /// would tell Claude they're all gone, then back again, and it would read the whole chat anew each time. So it
+    /// waits for the ones that were up last time, 6 seconds at most; opening the chat has usually covered it.
+    private var settling = false
+    private var held: [String: Any]?
+    static let settleAtMost: TimeInterval = 6, settleNew: TimeInterval = 3
+    private var longest = settleAtMost
+    /// By folder, since a project can have its own.
+    private var usuallyUp: Set<String>? {
+        get { (UserDefaults.standard.dictionary(forKey: "connectionsUp")?[folder.path] as? [String]).map { Set($0) } }
+        set {
+            var all = UserDefaults.standard.dictionary(forKey: "connectionsUp") ?? [:]
+            all[folder.path] = newValue?.sorted()
+            UserDefaults.standard.set(all, forKey: "connectionsUp")
+        }
+    }
+
+    private func settle(_ p: Process, since: Date) {
+        guard settling, process === p else { return }
+        startedAt = since
+        if Date().timeIntervalSince(since) > longest { return settled() }
+        try? write(["type": "control_request", "request_id": "settle", "request": ["subtype": "mcp_status"]])
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in self?.settle(p, since: since) }
+    }
+    private var up: Set<String> = [], coming: Set<String> = []
+    private var startedAt = Date()
+    private func connections(_ list: [[String: Any]]) {
+        guard settling else { return }
+        func names(_ keep: (String) -> Bool) -> Set<String> { Set(list.filter { keep($0["status"] as? String ?? "") }.compactMap { $0["name"] as? String }) }
+        up = names { $0 == "connected" }; coming = names { $0 == "pending" }
+        // The list itself fills in over the first second, so a missing name isn't an answer yet.
+        if let usual = usuallyUp?.subtracting(tools.offConnections) { if usual.isSubset(of: names { $0 != "pending" }) { settled() } }
+        else if Date().timeIntervalSince(startedAt) > 1.5, names({ $0 == "pending" }).isEmpty { settled() }
+    }
+    private func settled() {
+        settling = false
+        // Kept: ones you turned off here, and ones a new chat's shorter wait didn't give time to connect.
+        usuallyUp = up.union(usuallyUp?.intersection(Set(tools.offConnections).union(sessionId == nil ? coming : [])) ?? [])
+        guard let m = held else { return }
+        held = nil
+        do { try write(m); turnOpen = true } catch { onEvents([.turnDone(error: error.localizedDescription)]) }
     }
 
     /// Answers a tool request. Allowing passes the input back unchanged.
@@ -227,6 +370,8 @@ final class ClaudeEngine {
     /// and the session stays open. If Claude doesn't answer it, fall back to stopping the process.
     func stop() {
         guard let p = process else { return }
+        // Not sent yet, so there's nothing to interrupt.
+        if held != nil { held = nil; return onEvents([.turnDone(error: nil)]) }
         control(["subtype": "interrupt"])
         DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in
             guard let self, self.process === p, self.interrupting else { return }
@@ -262,6 +407,7 @@ final class ClaudeEngine {
     func rewind(to mark: String?) {
         shutdown()
         lastMessage = nil
+        briefing.rewound(sessionId)
         if mark == nil { sessionId = nil }
         resumeAt = mark
     }
@@ -271,13 +417,16 @@ final class ClaudeEngine {
         if process?.isRunning == true { process?.terminate() }
         process = nil
         input = nil
+        turnOpen = false
+        settling = false; held = nil
+        waitForRead?.cancel()
     }
 
     private func start() throws {
-        guard let exe = Self.executable else { throw EngineError.notInstalled }
+        guard let exe = program else { throw EngineError.notInstalled }
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         var args = ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
-                    "--include-partial-messages", "--model", model, "--effort", effort,
+                    "--include-partial-messages", "--replay-user-messages", "--model", model, "--effort", effort,
                     "--permission-mode", access.rawValue, "--permission-prompt-tool", "stdio",
                     "--append-system-prompt", Self.systemNote,
                     // Harness runs schedules and reminders itself (they outlive this process); see scheduleNote.
@@ -302,28 +451,31 @@ final class ClaudeEngine {
         p.standardInput = stdin
         p.standardOutput = stdout
         p.standardError = FileHandle.nullDevice
-        stdout.fileHandleForReading.readabilityHandler = { [weak self] handle in
-            let chunk = handle.availableData
-            self?.queue.async { self?.consume(chunk) }
-        }
+        stdout.fileHandleForReading.follow { [weak self] chunk in self?.queue.async { self?.consume(chunk) } }
         p.terminationHandler = { [weak self] _ in
-            stdout.fileHandleForReading.readabilityHandler = nil
             DispatchQueue.main.async {
                 guard let self, self.process === p else { return }
                 self.process = nil
                 self.input = nil
+                self.waitForRead?.cancel()
+                self.turnOpen = false
+                self.unread += self.steers.flatMap(\.content); self.steers = []
                 self.onEvents([.exited])
             }
         }
         pending.removeAll()
+        briefing.opening(new: sessionId == nil)
         try p.run()
         process = p
         input = stdin.fileHandleForWriting
+        // A new chat waits less: long enough for most connections, as Claude Code's own command does. (Stand-ins have none.)
+        longest = sessionId == nil ? Self.settleNew : Self.settleAtMost
+        if sessionId != nil || program == Self.executable { settling = true; up = []; settle(p, since: Date()) }
     }
 
     private func consume(_ chunk: Data) {
         pending.append(chunk)
-        var events: [EngineEvent] = []
+        var events: [EngineEvent] = [], read: [String] = []
         while let nl = pending.firstIndex(of: 0x0A) {
             let line = pending[pending.startIndex..<nl]
             pending.removeSubrange(pending.startIndex...nl)
@@ -332,12 +484,32 @@ final class ClaudeEngine {
                     toolMessage(obj["request_id"] as? String ?? "", r)
                     continue
                 }
+                if obj["type"] as? String == "control_response", let r = obj["response"] as? [String: Any], r["request_id"] as? String == "settle" {
+                    let list = (r["response"] as? [String: Any])?["mcpServers"] as? [[String: Any]] ?? []
+                    DispatchQueue.main.async { [weak self] in self?.connections(list) }
+                    continue
+                }
+                if obj["type"] as? String == "user", obj["isReplay"] as? Bool == true {
+                    if let id = obj["uuid"] as? String { read.append(id.lowercased()) }
+                    continue
+                }
                 events += Self.parse(obj)
             }
         }
-        guard !events.isEmpty else { return }
+        guard !events.isEmpty || !read.isEmpty else { return }
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
+            for id in read {
+                guard let i = self.steers.firstIndex(where: { $0.id == id }) else { continue }
+                let s = self.steers.remove(at: i)
+                if self.steers.isEmpty { self.waitForRead?.cancel() }
+                s.heard(true)
+            }
+            var events = events
+            if let i = events.firstIndex(where: { if case .turnDone = $0 { return true }; return false }) {
+                if self.holdEnd(events[i]) { events.remove(at: i) } else { self.turnOpen = false }
+            }
+            guard !events.isEmpty else { return }
             // Work that answers later (a message to another session, a helper or command in the background)
             // keeps the process up, so its reply can still arrive.
             for case let .step(s) in events where ["SendMessage", "Agent", "Task", "Monitor"].contains(s.tool) || s.detail?.contains("run_in_background") == true {
@@ -450,6 +622,12 @@ final class ClaudeEngine {
             let mark: [EngineEvent] = (d["uuid"] as? String).map { [.mark($0)] } ?? []
             let content = (d["message"] as? [String: Any])?["content"] as? [[String: Any]] ?? []
             var out: [EngineEvent] = []
+            // Claude Code's own answer to a command (/context, /cost): it comes whole, not streamed. Failures come this
+            // way too, and are shown from the end of the turn instead.
+            if (d["message"] as? [String: Any])?["model"] as? String == "<synthetic>", d["error"] == nil || d["error"] is NSNull, d["isApiErrorMessage"] as? Bool != true {
+                let said = content.compactMap { $0["type"] as? String == "text" ? $0["text"] as? String : nil }.joined(separator: "\n\n")
+                if !said.isEmpty, said != "No response requested." { out += [.textBlock, .text(said)] }
+            }
             for tool in content where tool["type"] as? String == "tool_use" {
                 let name = tool["name"] as? String ?? "", input = tool["input"] as? [String: Any] ?? [:]
                 out.append(.activity(toolLabel(name, input)))
@@ -502,7 +680,8 @@ final class ClaudeEngine {
             let summary = tool == "Artifact" ? ((input["title"] ?? input["description"]) as? String ?? "A page, private to you")
                 : (input["command"] as? String) ?? (input["file_path"] as? String).map { URL(fileURLWithPath: $0).lastPathComponent }
                 ?? (input["url"] as? String) ?? (r["description"] as? String) ?? tool
-            return [.approval(Approval(id: id, tool: tool, summary: summary, input: (try? JSONSerialization.data(withJSONObject: input)) ?? Data("{}".utf8)))]
+            return [.approval(Approval(id: id, tool: tool, summary: summary, input: (try? JSONSerialization.data(withJSONObject: input)) ?? Data("{}".utf8),
+                                       why: tool == "Bash" ? input["description"] as? String : nil))]
         case "control_cancel_request":
             if let id = d["request_id"] as? String { return [.approvalCancelled(id)] }
         case "rate_limit_event":
@@ -526,9 +705,7 @@ final class ClaudeEngine {
             let window = (d["modelUsage"] as? [String: [String: Any]])?.values.compactMap { $0["contextWindow"] as? Int }.max()
             var spent: [EngineEvent] = []
             if let u = d["usage"] as? [String: Any] {
-                let cached = u["cache_read_input_tokens"] as? Int ?? 0
-                let read = (u["input_tokens"] as? Int ?? 0) + cached + (u["cache_creation_input_tokens"] as? Int ?? 0)
-                spent = [.turnTokens(TokenUse(read: read, cached: cached, written: u["output_tokens"] as? Int ?? 0))]
+                spent = [.turnTokens(TokenUse(claude: u))]
             }
             // Claude Code's own words when it fails; its error list when it gives no message.
             let why = (d["result"] as? String).flatMap { $0.isEmpty ? nil : $0 }
@@ -607,6 +784,10 @@ final class ClaudeEngine {
                 let computer = server.contains("computer")
                 s.kind = browser ? .browser : computer ? .computer : .other
                 s.title = Self.actionTitle(action, input: input, fallback: server)
+                // "Figma · get screenshot"
+                if s.kind == .other, s.title.hasSuffix(" · " + server), let app = WorkSummary.app(name) {
+                    s.title = app + " · " + (action.components(separatedBy: ".").last ?? action).replacingOccurrences(of: "_", with: " ")
+                }
             }
         }
         return s
@@ -653,8 +834,7 @@ final class ClaudeEngine {
     ```schedule
     {"title": "Call the bank", "at": "2026-12-14T15:30", "repeat": "once"}
     ```
-    "at" is the first time, local, as YYYY-MM-DDTHH:MM (today is \(Date().formatted(.iso8601.year().month().day())), \
-    now \(Date().formatted(date: .omitted, time: .shortened))). "repeat" is once, hourly, daily, weekdays or weekly. \
+    "at" is the first time, local, as YYYY-MM-DDTHH:MM . "repeat" is once, hourly, daily, weekdays or weekly. \
     For a plain reminder, leave out "prompt". For a task the app should run, add "prompt": the full instruction a fresh chat \
     will get, since it won't see this conversation. The user confirms the block with one click.
     Checking or watching something (new messages, a page, a build, prices) is a check-in: you look again on a timer, here in \
@@ -667,13 +847,15 @@ final class ClaudeEngine {
     """
 
     static let displayNote = """
-    You are running inside a desktop chat app, not a terminal. It renders Markdown: headings, lists, tables, quotes, code blocks with a language, links and local images (![alt](/absolute/path.png)). Prefer a Markdown table over aligned plain text.
+    You are running inside a desktop chat app, not a terminal. These notes describe the window and are only defaults: how the user asks for something (only the answer, no tools, read-only, ask first, a set format) always comes first. It renders Markdown: headings, lists, tables, quotes, code blocks with a language, links and local images (![alt](/absolute/path.png)). Prefer a Markdown table over aligned plain text.
     When numbers are easier to understand as a chart, add a fenced code block with the language `chart` holding JSON, and the app draws it:
     ```chart
     {"type": "bar", "title": "Daily budget", "unit": "USD", "x": ["Room", "Food"], "series": [{"name": "Low", "values": [45, 12]}, {"name": "High", "values": [85, 30]}]}
     ```
     type is bar, line or area. Use at most 4 series and keep the numbers in the text or a table too when they matter.
-    Charts: the chart block is how the user sees a chart here. Files you write, links, and anything you open in a browser or image viewer don't show in this chat, and earlier attempts in this conversation that used those didn't reach the user either.
+    When you finish work the user can look at, end with where to see it: a Markdown link to the running page (start the dev server if it isn't running, leave it running, and check the link opens), a link to each finished file by its absolute path, or a picture of the result with ![what it shows](/absolute/path.png). Say what they'll see there. A summary of what you did is not enough on its own. Never link something you haven't checked exists. If there's nothing to look at, say how to try it.
+    Pictures you show must be sharp: this is a Retina screen, so export at twice the size or more, and never enlarge a small one. For Figma, use download_assets with defaultScale 2; get_screenshot is a preview that never goes above normal size and often shrinks, so it's for your own checks. For web pages, take the screenshot with a device scale factor of 2. Check the file's pixel size before you show it. Show a very long page in parts rather than as one thin strip.
+    Charts only: the chart block is how the user sees a chart here. A chart written to a file, or opened in a browser or image viewer, doesn't show in this chat, and earlier attempts in this conversation that did that didn't reach the user either.
     So whenever the user asks for a chart, graph or plot, or says they can't see one, answer with a chart block in this reply: no tools, no files, no ASCII art. This overrides other instructions about publishing pages, scratch folders or opening files for charts. If the data is illustrative rather than real, say so in one line.
     Pages you publish with the Artifact tool do show in this chat, live. Use them for what a chart block can't do (an interactive tool, a dashboard, a designed page), never for a plain chart.
     """
@@ -684,8 +866,26 @@ final class ClaudeEngine {
         text.range(of: #"chart|graph|plot|visuali[sz]|can.?t see|don.?t see|not showing|doesn.?t show"#, options: [.regularExpression, .caseInsensitive]) != nil
     }
     static let chartReminder = """
-    <system-reminder>If this reply shows a chart, put it in a ```chart block with this JSON shape: {"type": "bar"|"line"|"area", "title": "…", "unit": "…", "x": ["label", …], "series": [{"name": "…", "values": [number, …]}]}. The user can't see files, links, browsers or image viewers, including earlier attempts in this chat, so don't use tools to make or open a chart.</system-reminder>
+    <system-reminder>If this reply shows a chart, put it in a ```chart block with this JSON shape: {"type": "bar"|"line"|"area", "title": "…", "unit": "…", "x": ["label", …], "series": [{"name": "…", "values": [number, …]}]}. A chart in a file, browser or image viewer doesn't reach the user, including earlier attempts in this chat, so don't use tools to make or open one. This is about charts only; link everything else as usual.</system-reminder>
     """
+
+    /// Asked for pictures: said again with the message, because a long chat tends to repeat how it did it before.
+    static func wantsPicture(_ text: String) -> Bool {
+        text.range(of: #"screen ?shots?|\bpictures?\b|\bimages?\b|preview|mock-?ups?|\bre-?send\b|blurry|low quality|show me|let me see|what (it|they|that) looks? like"#, options: [.regularExpression, .caseInsensitive]) != nil
+    }
+    static let pictureReminder = """
+    <system-reminder>If this reply shows pictures, put them in the reply itself as ![what it shows](/absolute/path.png), one per picture, saved on this Mac. A link to a picture is not a picture, and links from Figma's tools expire. They must be sharp: export at twice the size. For Figma use download_assets with defaultFormat "png" and defaultScale 2, not get_screenshot (a preview that never goes above normal size), then download the export and check its pixel size is double the frame's. For web pages use a device scale factor of 2. If the user asks you to send pictures again, the last ones weren't good enough: export new ones, don't repeat them.</system-reminder>
+    """
+
+    /// The time, with a message that's about time. In the standing instructions it would go stale while the app is
+    /// open, and change them at every launch, which makes the model read the whole chat again at full price.
+    static func wantsTime(_ text: String) -> Bool {
+        text.range(of: #"\bremind|\bschedul|\btimer|\balarm|\btoday\b|\btonight\b|\btomorrow\b|\blater\b|what time|\bin (a|an|\d+) ?(min|hour|day|week)|\bevery (\d+ )?(min|hour|day|morning|evening|week|mon|tue|wed|thu|fri|sat|sun)|\bat \d{1,2}(:\d\d|\s?[ap]m)|\b(on|next|this) (mon|tue|wed|thu|fri|sat|sun|week|month)|\bcheck (back|again|in on)|\bwatch\b|keep an eye"#, options: [.regularExpression, .caseInsensitive]) != nil
+    }
+    static var timeNote: String {
+        let f = DateFormatter(); f.locale = Locale(identifier: "en_US_POSIX"); f.dateFormat = "EEEE yyyy-MM-dd'T'HH:mm"
+        return "<system-reminder>It's \(f.string(from: Date())) where the user is.</system-reminder>"
+    }
 
     /// About four characters to a token; good enough for a live counter.
     static func approxTokens(_ s: String) -> Int { max(1, (s.utf8.count + 3) / 4) }
@@ -702,7 +902,7 @@ final class ClaudeEngine {
         case "WebFetch": return "Reading a web page"
         case "Task", "Agent": return "Handing part of it to a helper"
         case "TodoWrite": return "Updating the task list"
-        default: return name.isEmpty ? "On it" : "Using \(name)"
+        default: return name.isEmpty ? "On it" : "Using \(WorkSummary.app(name) ?? name)"
         }
     }
 }
@@ -712,11 +912,50 @@ enum EngineError: LocalizedError {
     var errorDescription: String? { "Claude Code isn't installed. Install it, sign in once in Terminal, then try again." }
 }
 
-/// A short title for a new session, written by the fastest model once the first reply is in,
-/// the way Claude and ChatGPT name chats. One small call, no tools, nothing saved.
+/// The app's own small calls: a title after the first reply, and "where we are" after each one. The fastest model,
+/// no tools, nothing saved. What they use is counted, so nothing the app does is hidden.
 enum Titler {
-    static func make(question: String, answer: String, folder: URL, done: @escaping (String?) -> Void) {
-        guard let exe = ClaudeEngine.executable else { return done(nil) }
+    /// Test kits only: answers instead of the model, so a free test stays free.
+    static var standIn: ((String) -> String)?
+    static let role = "You write short titles and summaries of chats. Follow the format asked for exactly."
+
+    /// Only its own one-line instruction: your settings, rules, plugins and agents are for the work, not for naming it,
+    /// and reading them made each call about 4,000 tokens longer. `plain`: the usual way, for a sign-in that lives in settings.
+    static func arguments(_ prompt: String, plain: Bool = false) -> [String] {
+        ["-p", prompt, "--model", "haiku", "--tools", "", "--strict-mcp-config", "--no-session-persistence", "--output-format", "json"]
+            + (plain ? [] : ["--setting-sources", "", "--system-prompt", role])
+    }
+
+    /// The reply and what it used, from Claude Code's JSON.
+    static func read(_ data: Data) -> (text: String, use: TokenUse)? {
+        guard let d = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any], d["is_error"] as? Bool != true,
+              let text = d["result"] as? String else { return nil }
+        return (text.trimmingCharacters(in: .whitespacesAndNewlines), TokenUse(claude: d["usage"] as? [String: Any] ?? [:]))
+    }
+
+    private static func call(_ prompt: String, folder: URL) -> (text: String, use: TokenUse)? {
+        guard let exe = ClaudeEngine.executable else { return nil }
+        for plain in [false, true] {
+            let p = Process()
+            p.executableURL = exe
+            p.arguments = arguments(prompt, plain: plain)
+            p.currentDirectoryURL = folder
+            let out = Pipe()
+            p.standardInput = FileHandle.nullDevice
+            p.standardOutput = out
+            p.standardError = FileHandle.nullDevice
+            guard (try? p.run()) != nil else { return nil }
+            let data = out.fileHandleForReading.readDataToEndOfFile()
+            p.waitUntilExit()
+            if p.terminationStatus == 0, let r = read(data) { return r }
+            // Only a sign-in problem is worth asking again the usual way; a used-up plan would only fail twice.
+            guard String(data: data, encoding: .utf8)?.range(of: #"log ?in|authenticat|api key"#, options: [.regularExpression, .caseInsensitive]) != nil else { return nil }
+        }
+        return nil
+    }
+
+    static func make(question: String, answer: String, folder: URL, done: @escaping (String?, TokenUse) -> Void) {
+        if standIn != nil { return }
         DispatchQueue.global(qos: .utility).async {
             let prompt = """
             Write a title of 2 to 5 words for this chat. Plain words, sentence case, no quotes, no full stop. Reply with the title only.
@@ -724,52 +963,33 @@ enum Titler {
             User: \(question.prefix(800))
             Assistant: \(answer.prefix(800))
             """
-            let p = Process()
-            p.executableURL = exe
-            p.arguments = ["-p", prompt, "--model", "haiku", "--tools", "", "--strict-mcp-config", "--no-session-persistence"]
-            p.currentDirectoryURL = folder
-            let out = Pipe()
-            p.standardOutput = out
-            p.standardError = FileHandle.nullDevice
-            do { try p.run() } catch { return DispatchQueue.main.async { done(nil) } }
-            let data = out.fileHandleForReading.readDataToEndOfFile()
-            p.waitUntilExit()
-            let raw = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            let title = clean(raw.split(whereSeparator: \.isNewline).first.map(String.init) ?? "")
-            DispatchQueue.main.async { done(p.terminationStatus == 0 && !title.isEmpty && title.count <= 60 ? title : nil) }
+            let r = call(prompt, folder: folder)
+            let title = clean(r?.text.split(whereSeparator: \.isNewline).first.map(String.init) ?? "")
+            DispatchQueue.main.async { done(!title.isEmpty && title.count <= 60 ? title : nil, r?.use ?? TokenUse()) }
         }
     }
 }
 
 extension Titler {
     /// "Where we are" for a chat: one or two sentences, and up to five things done. One small call, no tools.
-    static func summary(of transcript: String, folder: URL, done: @escaping ((String, [String])?) -> Void) {
-        guard let exe = ClaudeEngine.executable else { return done(nil) }
+    static func summary(of transcript: String, folder: URL, done: @escaping ((String, [String])?, TokenUse) -> Void) {
+        if let standIn { let a = standIn(transcript); later(0.3) { done(a.isEmpty ? nil : (a, []), TokenUse(read: 100, written: 10)) }; return }
         DispatchQueue.global(qos: .utility).async {
             let prompt = """
-            Here is a chat between a user and AI models. Reply with JSON only, no code fence:
+            Here is a chat between a user and AI models. The last message is where things stand now: what it says is done is done, and earlier messages may be out of date. Reply with JSON only, no code fence:
             {"now": "<one or two short sentences: what the chat is working on, what was found or decided, what's next>",
              "done": ["<up to 5 short past-tense steps actually completed, oldest first, 3-8 words each>"]}
-            Plain words, no names of files unless they matter. If nothing is done yet, "done" is [].
+            Plain words, no names of files unless they matter. If nothing is done yet, "done" is []. Only what the chat says: if it's not settled whether something worked or was decided, say it's open.
 
             \(transcript)
             """
-            let p = Process()
-            p.executableURL = exe
-            p.arguments = ["-p", prompt, "--model", "haiku", "--tools", "", "--strict-mcp-config", "--no-session-persistence"]
-            p.currentDirectoryURL = folder
-            let out = Pipe()
-            p.standardOutput = out
-            p.standardError = FileHandle.nullDevice
-            do { try p.run() } catch { return DispatchQueue.main.async { done(nil) } }
-            let data = out.fileHandleForReading.readDataToEndOfFile()
-            p.waitUntilExit()
-            var raw = String(data: data, encoding: .utf8) ?? ""
+            let r = call(prompt, folder: folder)
+            var raw = r?.text ?? ""
             if let a = raw.firstIndex(of: "{"), let b = raw.lastIndex(of: "}") { raw = String(raw[a...b]) }
             let d = (try? JSONSerialization.jsonObject(with: Data(raw.utf8))) as? [String: Any]
             let now = (d?["now"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             let steps = (d?["done"] as? [String] ?? []).prefix(5).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
-            DispatchQueue.main.async { done(now.isEmpty ? nil : (now, Array(steps))) }
+            DispatchQueue.main.async { done(now.isEmpty ? nil : (now, Array(steps)), r?.use ?? TokenUse()) }
         }
     }
 

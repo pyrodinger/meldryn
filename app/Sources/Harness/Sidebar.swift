@@ -13,34 +13,43 @@ struct Sidebar: View {
         @Bindable var model = model
         VStack(alignment: .leading, spacing: 0) {
             Color.clear.frame(height: 40) // room for the window buttons
-            PrimaryButton(label: "New session", icon: "plus", fill: true) { model.newSession() }
-                .padding(.horizontal, 12)
+            HStack(spacing: 6) {
             // Search never takes the cursor on its own: until you click it or press ⌘K it is only a label,
             // so nothing you type elsewhere can land in it.
             HStack(spacing: 8) {
                 Image(systemName: "magnifyingglass").font(.system(size: 12)).foregroundStyle(Palette.text2)
                 if searching.value || !model.search.isEmpty {
-                    TextField("Search sessions", text: $model.search)
-                        .textFieldStyle(.plain).font(Fonts.small).foregroundStyle(Palette.text)
+                    TextField("Search", text: $model.search)
+                        .textFieldStyle(.plain).font(Fonts.panel).foregroundStyle(Palette.text)
                         .focused($searchFocused)
                         .onExitCommand { model.search = ""; searching.value = false }
                         .onChange(of: searchFocused) { if !searchFocused && model.search.isEmpty { searching.value = false } }
                 } else {
-                    Text("Search sessions").font(Fonts.small).foregroundStyle(Palette.text3)
+                    Text("Search").font(Fonts.panel).foregroundStyle(Palette.text3)
                     Spacer(minLength: 0)
                 }
-                Text("⌘K").font(Fonts.small).foregroundStyle(Palette.text2)
+                Text("⌘K").font(Fonts.small).foregroundStyle(Palette.text3)
             }
-            .padding(.horizontal, 12).frame(height: 32)
+            .padding(.horizontal, 8).frame(height: 30)
             .contentShape(Rectangle())
             .onTapGesture { startSearch() }
-            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(searchFocused ? Palette.accent : Palette.borderStrong))
-            .padding(.horizontal, 12).padding(.top, 12)
+            .background(Palette.surface, in: RoundedRectangle(cornerRadius: 6))
+            .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(searchFocused ? Palette.accent : Palette.border))
+            Button { model.newSession() } label: {
+                Image(systemName: "square.and.pencil").font(.system(size: 13)).foregroundStyle(Palette.text)
+                    .frame(width: 30, height: 30)
+                    .background(Palette.surface, in: RoundedRectangle(cornerRadius: 6))
+                    .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Palette.border))
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain).help("New chat (⌘N)").accessibilityLabel("New chat")
+            }
+            .padding(.horizontal, 8)
             .background(Button("") { startSearch() }.keyboardShortcut("k").opacity(0))
 
-            ScheduledEntry().padding(.horizontal, 12).padding(.top, 8)
+            ScheduledEntry().padding(.horizontal, 8).padding(.top, 8)
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 0) {
+                LazyVStack(alignment: .leading, spacing: 2) {
                     ForEach(groups, id: \.0) { name, items in
                         if name == "Archived" {
                             Button { showArchived.value.toggle() } label: {
@@ -54,7 +63,7 @@ struct Sidebar: View {
                             }
                             .buttonStyle(.plain)
                         } else {
-                            Text(name).font(Fonts.small).foregroundStyle(Palette.text2)
+                            Text(name).font(Fonts.smallStrong).foregroundStyle(Palette.text3)
                                 .padding(.horizontal, 8).padding(.top, 16).padding(.bottom, 4)
                         }
                         if name != "Archived" || showArchived.value {
@@ -71,8 +80,9 @@ struct Sidebar: View {
                         }
                     }
                 }
-                .padding(.horizontal, 12)
+                .padding(.horizontal, 8)
             }
+            .scrollIndicators(.hidden)
             .frame(maxHeight: .infinity)
 
             UpdateNotice()
@@ -103,16 +113,18 @@ struct Sidebar: View {
         let list = q.isEmpty ? model.sessions : model.sessions.filter { $0.title.lowercased().contains(q) }
         // A new chat stays out of the list until you send something.
         let live = list.filter { !$0.archived && (!$0.messages.isEmpty || $0.isWorking) }
-        let pinned = live.filter(\.pinned)
+        // Whatever is stuck until you answer comes first, wherever it would sit otherwise.
+        let waiting = live.filter(\.needsYou)
+        let pinned = live.filter { $0.pinned && !$0.needsYou }
         // Rows carry no times; these groups say when instead.
         let cal = Calendar.current
         let weekAgo = cal.date(byAdding: .day, value: -7, to: cal.startOfDay(for: Date()))!
-        let rest = live.filter { !$0.pinned }
+        let rest = live.filter { !$0.pinned && !$0.needsYou }
         let today = rest.filter { cal.isDateInToday($0.updated) }
         let yesterday = rest.filter { cal.isDateInYesterday($0.updated) }
         let week = rest.filter { !cal.isDateInToday($0.updated) && !cal.isDateInYesterday($0.updated) && $0.updated >= weekAgo }
         let older = rest.filter { $0.updated < weekAgo }
-        return [("Pinned", pinned), ("Today", today), ("Yesterday", yesterday), ("Previous 7 days", week), ("Older", older),
+        return [("Needs you", waiting), ("Pinned", pinned), ("Today", today), ("Yesterday", yesterday), ("Previous 7 days", week), ("Older", older),
                 ("Archived", list.filter(\.archived))].filter { !$0.1.isEmpty }
     }
 }
@@ -126,13 +138,13 @@ private struct ScheduledEntry: View {
         let count = model.schedules.filter(\.on).count
         Button { model.showSchedules = true } label: {
             HStack(spacing: 8) {
-                Image(systemName: "clock").font(.system(size: 12)).foregroundStyle(Palette.text2).frame(width: 12)
-                Text("Scheduled").font(Fonts.small).foregroundStyle(model.showSchedules ? Palette.text : Palette.text2)
+                Image(systemName: "clock").font(.system(size: 12)).foregroundStyle(Palette.text2).frame(width: 14)
+                Text("Scheduled").font(Fonts.panel).foregroundStyle(model.showSchedules ? Palette.text : Palette.text2)
                 Spacer()
                 if count > 0 { CountBadge(count: count) }
             }
-            .padding(.horizontal, 8).frame(height: 32)
-            .background(model.showSchedules ? Palette.surface2 : hover.value ? Palette.surface2.opacity(0.5) : .clear, in: RoundedRectangle(cornerRadius: 8))
+            .padding(.horizontal, 8).frame(height: 28)
+            .background(model.showSchedules ? Palette.surface2 : hover.value ? Palette.surface2.opacity(0.5) : .clear, in: RoundedRectangle(cornerRadius: 6))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -140,8 +152,7 @@ private struct ScheduledEntry: View {
     }
 }
 
-/// One line: who it's with (the model's mark, a spinner while working), the title, and a blue dot
-/// for a reply you haven't read. Times live in the group names, not on rows.
+/// One line: what it's doing, the title, and who's in it. Times live in the group names, not on rows.
 struct SessionRow: View {
     let session: Session
     let selected: Bool
@@ -152,50 +163,36 @@ struct SessionRow: View {
     @StateObject private var draft = Box("")
     @FocusState private var editing: Bool
 
+    private var companies: [Provider] {
+        guard session.isCollab else { return [session.provider] }
+        return session.members.filter { !$0.once }.map(\.provider).reduce(into: []) { if !$0.contains($1) { $0.append($1) } }
+    }
+
     var body: some View {
         let strong = selected || session.unread
         HStack(spacing: 8) {
-            if session.isCollab && !session.isWorking {
-                // A collaboration shows each company in it, overlapped like a group chat.
-                let companies = session.members.filter { !$0.once }.map(\.provider).reduce(into: [Provider]()) { if !$0.contains($1) { $0.append($1) } }
-                HStack(spacing: -4) {
-                    ForEach(companies.prefix(3), id: \.self) { p in
-                        ZStack {
-                            Circle().fill(selected ? Palette.surface2 : Palette.surface)
-                            if let logo = p.logo {
-                                Image(nsImage: logo).resizable().renderingMode(.template).interpolation(.high)
-                                    .foregroundStyle(Palette.text2).frame(width: 10, height: 10)
-                            }
-                        }
-                        .frame(width: 16, height: 16)
-                        .overlay(Circle().strokeBorder(Palette.bg, lineWidth: 1.5))
-                    }
-                }
-                .help("Collaboration · " + companies.map(\.agent).joined(separator: ", "))
-            } else {
-                ZStack {
-                    if session.isWorking { Spinner() }
-                    else if let logo = session.provider.logo {
-                        Image(nsImage: logo).resizable().renderingMode(.template).interpolation(.high)
-                            .foregroundStyle(Palette.text2).frame(width: 12, height: 12)
-                    }
-                }
-                .frame(width: 12, height: 12)
-                .help(session.provider.agent)
+            // What it's doing, first: working, stuck on you, something new, or done.
+            Group {
+                if session.needsYou { Circle().fill(Palette.amber).frame(width: 8, height: 8) }
+                else if session.isWorking { Spinner(tint: session.provider.tint) }
+                else if session.unread { Circle().fill(Palette.accent).frame(width: 8, height: 8) }
+                else if session.didntAnswer { Image(systemName: "exclamationmark").font(.system(size: 10, weight: .semibold)).foregroundStyle(Palette.amber).help("The last reply didn’t finish") }
+                else { Image(systemName: "checkmark").font(.system(size: 10, weight: .medium)).foregroundStyle(Palette.text3) }
             }
+            .frame(width: 14)
             if renaming {
                 TextField("", text: $draft.value)
-                    .textFieldStyle(.plain).font(Fonts.small).foregroundStyle(Palette.text)
+                    .textFieldStyle(.plain).font(Fonts.panel).foregroundStyle(Palette.text)
                     .focused($editing)
                     .onAppear { draft.value = session.title; editing = true }
                     .onSubmit { rename(draft.value) }
                     .onExitCommand { draft.value = session.title; rename(nil) }
                     .onChange(of: editing) { if !editing { rename(draft.value) } }
             } else {
-                Text(session.title).font(session.unread ? Fonts.smallStrong : Fonts.small)
+                Text(session.title).font(strong ? Font.custom("Geist", size: 13).weight(.medium) : Fonts.panel)
                     .foregroundStyle(strong ? Palette.text : Palette.text2).lineLimit(1)
             }
-            Spacer(minLength: 8)
+            Spacer(minLength: 4)
             if hovered && !renaming {
                 // The same menu as right-click, for people who don't right-click.
                 GeometryReader { g in
@@ -206,13 +203,17 @@ struct SessionRow: View {
                     .buttonStyle(.plain).help("More")
                 }
                 .frame(width: 20, height: 16)
-            } else if session.unread && !renaming {
-                Circle().fill(Palette.accent).frame(width: 8, height: 8)
+            } else if !renaming {
+                // Who's in it, at the end of the row.
+                HStack(spacing: 4) {
+                    ForEach(companies.prefix(3), id: \.self) { Avatar(provider: $0, size: 16) }
+                }
+                .help(session.isCollab ? "Collaboration · " + session.members.filter { !$0.once }.map(\.name).joined(separator: ", ") : session.who)
             }
         }
-        .padding(.horizontal, 8).frame(height: 32)
-        .background(selected ? Palette.surface2 : hovered ? Palette.surface2.opacity(0.5) : .clear, in: RoundedRectangle(cornerRadius: 8))
-        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(renaming ? Palette.accent : .clear))
+        .padding(.horizontal, 8).frame(height: 28)
+        .background(selected ? Palette.surface2 : hovered ? Palette.surface2.opacity(0.5) : .clear, in: RoundedRectangle(cornerRadius: 6))
+        .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(renaming ? Palette.accent : .clear))
         .contentShape(Rectangle())
     }
 }
@@ -277,42 +278,22 @@ struct AccountButton: View {
             } label: { label }
             .buttonStyle(.plain)
         }
-        .frame(height: 52)
-        .overlay(alignment: .top) { Rectangle().fill(Palette.border).frame(height: 1) }
+        .frame(height: 40).padding(.bottom, 12)
     }
 
     private var label: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: 8) {
             Text(String(NSFullUserName().prefix(1)).uppercased())
                 .font(Fonts.smallStrong).foregroundStyle(Palette.onColor)
-                .frame(width: 28, height: 28).background(Palette.accentFill, in: Circle())
-            VStack(alignment: .leading, spacing: 0) {
-                Text(NSFullUserName().components(separatedBy: " ").first ?? "You")
-                    .font(Fonts.smallStrong).foregroundStyle(Palette.text)
-                let usage = planLeft
-                if usage.isEmpty {
-                    Text(subtitle).font(Fonts.small).foregroundStyle(Palette.text2)
-                } else {
-                    // Each plan's tightest limit, as % left, behind its company's logo.
-                    HStack(spacing: 8) {
-                        ForEach(usage, id: \.0) { p, left in
-                            HStack(spacing: 4) {
-                                if let logo = p.logo {
-                                    Image(nsImage: logo).resizable().renderingMode(.template).interpolation(.high)
-                                        .foregroundStyle(p.tint).frame(width: 10, height: 10)
-                                }
-                                Text("\(left)%").font(Fonts.small).foregroundStyle(Palette.text2).monospacedDigit()
-                            }
-                        }
-                    }
-                    .help("Plan usage left. Click for details.")
-                }
-            }
+                .frame(width: 24, height: 24).background(Palette.accentFill, in: RoundedRectangle(cornerRadius: 6))
+            Text(NSFullUserName().components(separatedBy: " ").first ?? "You")
+                .font(Fonts.panel.weight(.medium)).foregroundStyle(Palette.text)
             Spacer(minLength: 8)
             Image(systemName: "chevron.up.chevron.down").font(.system(size: 10, weight: .semibold)).foregroundStyle(Palette.text2)
         }
-        .padding(12)
+        .padding(.horizontal, 16).frame(height: 40)
         .contentShape(Rectangle())
+        .help(planLeft.isEmpty ? subtitle : planLeft.map { "\($0.0.name) \($0.1)% left" }.joined(separator: " · "))
     }
 
     /// Your plans at a glance: each one's tightest limit, as % left. Click for the bars.

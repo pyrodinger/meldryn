@@ -171,7 +171,7 @@ extension AppModel {
             }
             DispatchQueue.main.async {
                 let folder = rel.isEmpty ? dir : dir + "/" + rel
-                let n = Session(record: SessionRecord(id: UUID(), title: s.title + " · try " + Provider.of(modelId).agent, updated: Date(),
+                let n = Session(record: SessionRecord(id: UUID(), title: s.title + " · try " + ModelChoice.short(modelId), updated: Date(),
                                                       messages: s.messages.filter { $0.author != .notice }, claudeSessionId: nil, model: modelId,
                                                       effort: ModelChoice.efforts(for: modelId).contains { $0.0 == s.effort } ? s.effort : "medium",
                                                       folder: folder, unread: false))

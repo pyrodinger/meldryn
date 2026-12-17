@@ -2,6 +2,7 @@ import SwiftUI
 
 /// Above a reply: what its model was handed before answering, and what it didn't get. Folded to one line.
 struct HandoffLine: View {
+    @Environment(AppModel.self) private var model
     let handoff: Handoff
     let agent: String
     @StateObject private var open = Box(false)
@@ -13,7 +14,7 @@ struct HandoffLine: View {
     }
     private var rest: String {
         var p = ["~" + DetailsPanel.k(handoff.tokens) + " tokens"]
-        if !handoff.left.isEmpty { p.append(handoff.left.count == 1 ? "1 thing not carried" : "\(handoff.left.count) things not carried") }
+        if !handoff.left.isEmpty { p.append(handoff.sentRest == true ? "the rest goes with your next message" : "long outputs shortened") }
         return " · " + p.joined(separator: " · ")
     }
 
@@ -22,7 +23,7 @@ struct HandoffLine: View {
             Button { open.value.toggle() } label: {
                 HStack(spacing: 8) {
                     Image(systemName: "arrow.left.arrow.right").font(.system(size: 10)).foregroundStyle(Palette.text2)
-                    (Text(headline).font(Fonts.smallStrong).foregroundColor(Palette.text) + Text(rest).font(Fonts.small).foregroundColor(Palette.text2))
+                    (Text(headline).font(Fonts.small).foregroundColor(Palette.text2) + Text(rest).font(Fonts.small).foregroundColor(Palette.text3))
                         .lineLimit(1)
                     Image(systemName: open.value ? "chevron.down" : "chevron.right").font(.system(size: 9, weight: .semibold)).foregroundStyle(Palette.text3)
                 }
@@ -34,16 +35,23 @@ struct HandoffLine: View {
                 row("Carried", handoff.from.isEmpty ? "Your messages, as text"
                     : "Every message, as text" + (handoff.work.map { ", plus what the tools did: " + $0.joined(separator: ", ") }
                         ?? ": yours and \(ListFormatter.localizedString(byJoining: handoff.from))’s"))
-                row("Not carried", handoff.left.isEmpty ? "Nothing: there was no tool work in between" : handoff.left.joined(separator: " · "))
+                row("Not carried", handoff.left.isEmpty ? "Nothing that matters. Files, pictures and pages go as paths and links; a model’s private thinking stays its own" : handoff.left.joined(separator: " · "))
                 row("Tokens", "~\(DetailsPanel.k(handoff.tokens)), read once by \(agent). Later turns use \(agent)’s own thread.")
-                Button("See what was sent") { showSent.value = true }
-                    .buttonStyle(.plain).font(Fonts.smallStrong).foregroundStyle(Palette.accent)
-                    .popover(isPresented: $showSent.value, arrowEdge: .bottom) { SentText(text: handoff.sent) }
+                HStack(spacing: 16) {
+                    Button("See what was sent") { showSent.value = true }
+                        .buttonStyle(.plain).font(Fonts.smallStrong).foregroundStyle(Palette.accent)
+                        .popover(isPresented: $showSent.value, arrowEdge: .bottom) { SentText(text: handoff.sent) }
+                    if handoff.about != nil, let s = model.selected {
+                        Button(handoff.sentRest == true ? "Don’t send the rest" : "Send the rest too") { model.sendRest(of: handoff, in: s) }
+                            .buttonStyle(.plain).font(Fonts.smallStrong).foregroundStyle(Palette.accent)
+                            .help("Adds the full outputs to your next message to \(agent)")
+                    }
+                }
             }
         }
-        .padding(.horizontal, 12).padding(.vertical, 8)
-        .background(Palette.surface, in: RoundedRectangle(cornerRadius: 8))
-        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Palette.border))
+        .padding(.horizontal, open.value ? 12 : 0).padding(.vertical, open.value ? 10 : 0)
+        .background(open.value ? Palette.surface : .clear, in: RoundedRectangle(cornerRadius: 8))
+        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(open.value ? Palette.border : .clear))
         .fixedSize(horizontal: !open.value, vertical: false)
     }
 
@@ -97,7 +105,7 @@ struct TokensBlock: View {
             guard let t = m.tokens else { continue }
             let agent = m.agent
             if let i = out.firstIndex(where: { $0.id == agent }) { out[i].use = out[i].use + t; out[i].replies += 1 }
-            else { out.append(Row(id: agent, provider: agent == "GPT" ? .openai : agent == "Grok" ? .grok : .claude, use: t, replies: 1)) }
+            else { out.append(Row(id: agent, provider: m.provider, use: t, replies: 1)) }
         }
         return out.sorted { $0.use.total > $1.use.total }
     }
@@ -143,6 +151,14 @@ struct TokensBlock: View {
                     }
                 }
                 }
+                if open.value {
+                    Text("Added up over every step. A model reads its instructions, tools and the whole chat again each step; the cached part counts for much less.")
+                        .font(Fonts.small).foregroundStyle(Palette.text3).fixedSize(horizontal: false, vertical: true)
+                }
+                if open.value, let b = session.background, b.total > 0 {
+                    Text("Titles and summaries, written by Haiku in the background, used ~\(DetailsPanel.k(b.total)) more.")
+                        .font(Fonts.small).foregroundStyle(Palette.text3).fixedSize(horizontal: false, vertical: true)
+                }
                 if open.value && !handoffs.isEmpty {
                     Rectangle().fill(Palette.border).frame(height: 1)
                     Text("\(handoffs.count) \(handoffs.count == 1 ? "hand-off" : "hand-offs") re-sent ~\(DetailsPanel.k(handoffs.reduce(0) { $0 + $1.tokens })) tokens of chat to a model that hadn’t seen it.")
@@ -164,7 +180,9 @@ struct ToolsMenu: View {
 
     var body: some View {
         let t = session.tools
-        let connections = session.setup?.connections.map(\.id) ?? []
+        // One that's off isn't started, so Claude Code no longer lists it; it stays here to turn back on.
+        let listed = session.setup?.connections.map(\.id) ?? []
+        let connections = listed + t.offConnections.filter { !listed.contains($0) }
         let plugins = Array(Set((session.setup?.pluginIds ?? []) + t.offPlugins)).sorted()
         ScrollView {
             VStack(alignment: .leading, spacing: 0) {
@@ -247,7 +265,7 @@ extension AppModel {
         var u = FolderToolUse()
         let path = folder.standardizedFileURL.path
         for s in sessions where s.folder.standardizedFileURL.path == path {
-            let claude = s.messages.filter { $0.author == .claude && $0.agent == "Claude" }
+            let claude = s.messages.filter { $0.author == .claude && $0.provider == .claude }
             guard !claude.isEmpty else { continue }
             u.chats += 1
             for st in claude.flatMap({ $0.steps ?? [] }) {
@@ -339,5 +357,27 @@ struct ToolHintSlot: View {
                 .frame(maxWidth: 720).padding(.horizontal, 24).padding(.bottom, 8)
                 .frame(maxWidth: .infinity)
         }
+    }
+}
+
+extension AppModel {
+    /// Marks a hand-off's shortened outputs to go, in full, with the next message to the model that got it.
+    func sendRest(of h: Handoff, in s: Session) {
+        guard let i = s.messages.lastIndex(where: { $0.handoff == h }) else { return }
+        s.messages[i].handoff?.sentRest = h.sentRest == true ? nil : true
+        save(s)
+    }
+
+    /// The full outputs you asked to send, for the model answering now; once.
+    func rest(for modelId: String, in s: Session) -> String? {
+        var out: [String] = []
+        for i in s.messages.indices where s.messages[i].handoff?.sentRest == true && (s.messages[i].speaker ?? s.model) == modelId {
+            let ids = Set(s.messages[i].handoff?.about ?? [])
+            out += s.messages.filter { ids.contains($0.id) }.compactMap { $0.toolWork(full: true) }
+            s.messages[i].handoff?.sentRest = nil
+            s.messages[i].handoff?.about = nil
+            s.messages[i].handoff?.left = []
+        }
+        return out.isEmpty ? nil : "<full_outputs>\nThe outputs that were shortened before, in full:\n\n" + out.joined(separator: "\n\n") + "\n</full_outputs>"
     }
 }

@@ -59,9 +59,63 @@ extension AppModel {
         // One Lead: the old Lead becomes a Builder.
         if role == .lead, let j = s.members.firstIndex(where: { $0.role == .lead }), j != i { s.members[j].role = .builder }
         s.members[i].role = role
-        let access: Access = role == .reviewer ? .plan : (s.members[i].access == .plan ? .ask : s.members[i].access)
+        let now = s.synced[i].access
+        let access: Access = role == .reviewer ? .plan : (now == .plan ? .ask : now)
         if s.speaker == id { setAccess(s, access) } else { s.members[i].access = access; s.engines[id]?.access = access }
         save(s)
+    }
+
+    /// "Claude reviews, GPT builds": the roles a message gives out. Only when it gives two members
+    /// different jobs, or names a role outright ("Opus is the reviewer"); a question never does.
+    static func roles(in text: String, for s: Session) -> [(UUID, Member.Role)] {
+        let here = s.members.filter { !$0.once }
+        guard here.count > 1 else { return [] }
+        let verbs: [(Member.Role, String)] = [
+            (.reviewer, "reviews?|checks?"), (.builder, "builds?|codes?|implements?|designs?|writes? the code"), (.lead, "leads?"),
+        ]
+        var loose: [(UUID, Member.Role)] = [], outright: [(UUID, Member.Role)] = []
+        for sentence in text.replacingOccurrences(of: #"[.!;](?=\s|$)|(?<=\?)"#, with: "\n", options: .regularExpression)   // not the dot in "Opus 5.5"
+            .components(separatedBy: "\n") where !sentence.contains("?") {
+            // Where each member is named; what follows, up to the next name, is said about that member.
+            var at: [(Range<String.Index>, Member)] = []
+            for m in here {
+                let names = m.tags.filter { $0 != m.role.name }.filter { n in here.filter { $0.tags.contains(n) }.count == 1 }
+                let any = names.map(NSRegularExpression.escapedPattern(for:)).joined(separator: "|")
+                if !any.isEmpty, let r = sentence.range(of: "\\b(?:\(any))\\b", options: [.regularExpression, .caseInsensitive]) { at.append((r, m)) }
+            }
+            at.sort { $0.0.lowerBound < $1.0.lowerBound }
+            for (i, (r, m)) in at.enumerated() {
+                let end = i + 1 < at.count ? at[i + 1].0.lowerBound : sentence.endIndex
+                guard r.upperBound <= end else { continue }
+                let said = String(sentence[r.upperBound..<end])
+                if said.range(of: #"\b(?:not|never|didn|don|doesn)\b|n['’]t\b"#, options: [.regularExpression, .caseInsensitive]) != nil { continue }
+                for (role, verb) in verbs {
+                    if said.range(of: "^\\s*(?:(?:is|as|be|becomes|should be|will be|can be|to be)\\s+(?:the |a |our )?|(?:the|our) )\(role.rawValue)\\b", options: [.regularExpression, .caseInsensitive]) != nil {
+                        outright.append((m.id, role)); break
+                    }
+                    if said.range(of: "^\\s*(?:(?:should|will|can|to|does the)\\s+)?(?:\(verb))\\b", options: [.regularExpression, .caseInsensitive]) != nil {
+                        loose.append((m.id, role)); break
+                    }
+                }
+            }
+        }
+        let all = outright + loose
+        return !outright.isEmpty || Set(all.map(\.0)).count > 1 && Set(all.map(\.1)).count > 1 ? all : []
+    }
+
+    /// Takes on the roles a message gives out, and says so in the chat.
+    func takeRoles(from text: String, in s: Session) {
+        let given = Self.roles(in: text, for: s).filter { id, role in s.members.contains { $0.id == id && $0.role != role } }
+        guard !given.isEmpty else { return }
+        // Someone who starts building works under the same rules the builders had, so it isn't asking for everything.
+        let work = s.synced.first { !$0.once && $0.access != .plan }?.access
+        for (id, role) in given {
+            let couldOnlyRead = s.synced.first { $0.id == id }?.access == .plan
+            setRole(role, of: id, in: s)
+            if role != .reviewer, couldOnlyRead, let work { setAccess(work == .full ? .auto : work, of: id, in: s) }
+        }
+        let line = given.compactMap { id, role in s.members.first { $0.id == id }.map { "\($0.name) is now the \(role.name)" } }.joined(separator: " · ")
+        s.messages.append(ChatMessage(author: .notice, text: line))
     }
 
     func setMemberModel(_ modelId: String, of id: UUID, in s: Session) {
@@ -101,15 +155,14 @@ extension AppModel {
         // what you're asking, so the Lead still takes it and can plan around it.
         let opening = Self.openingTags(text)
         let named = opening.isEmpty ? [] : s.members.filter { m in
-            let names = [m.name, m.provider.name, m.role.name, ModelChoice.displayName(nil, fallback: m.model)]
-            return names.contains { opening.range(of: "@" + $0.replacingOccurrences(of: " ", with: ""), options: [.caseInsensitive]) != nil
+            m.tags.contains { opening.range(of: "@" + $0.replacingOccurrences(of: " ", with: ""), options: [.caseInsensitive]) != nil
                 || text.lowercased().hasPrefix("@" + $0.lowercased()) }
         }
         if !named.isEmpty { return named.map(\.id) }
         if let t = s.target, s.members.contains(where: { $0.id == t }) { return [t] }
         // By default the Lead answers. The others come in when the Lead hands off to them,
         // or when there are changes to review, the way a group chat works.
-        return [(s.members.first { $0.role == .lead } ?? s.members[0]).id]
+        return [(s.members.first { $0.role == .lead } ?? s.members.first { $0.role == .builder } ?? s.members[0]).id]
     }
 
     /// You picked @Model: start it now, while you type, so the answer doesn't wait for it to start.
@@ -130,8 +183,9 @@ extension AppModel {
         // A model by name ("@Fable", "@Opus"), typed rather than picked: that model, once.
         var asked: Set<Provider> = []
         for c in ModelChoice.claude + ModelChoice.gpt + ModelChoice.grok where c.id != s.model {
-            let tag = "@" + c.name.replacingOccurrences(of: " ", with: "")
-            guard text.range(of: NSRegularExpression.escapedPattern(for: tag) + #"\b"#, options: [.regularExpression, .caseInsensitive]) != nil,
+            // "@Grok" means the company's everyday model (below), not every Grok there is.
+            let names = [c.name, ModelChoice.family(c.id)].filter { $0 != Provider.of(c.id).agent }
+            guard Member.tagged(names, in: text),
                   !s.members.contains(where: { $0.model == c.id }) else { continue }
             invite(c.id, to: s, once: true, leadSeen: s.messages.count - 1)
             asked.insert(Provider.of(c.id))
@@ -149,6 +203,10 @@ extension AppModel {
         guard !s.turns.isEmpty, let m = s.members.first(where: { $0.id == s.turns.first }) else { s.turns = []; return }
         s.turns.removeFirst()
         load(m, in: s)
+        s.engine?.access = m.access
+        // It's getting back what it handed on, so nothing more is owed to it.
+        s.returned = s.owed.filter { $0.from == m.id }
+        s.owed.removeAll { $0.from == m.id }
         // Say what it's doing while it gets ready, so the wait isn't a blank.
         let unseen = max(0, s.messages.count - m.seen)
         let ready = s.engine?.sessionId != nil && m.nativeId != nil
@@ -159,18 +217,20 @@ extension AppModel {
             guard let s, case let .working(since, a) = s.state, a == "Starting \(m.name)" else { return }
             s.state = .working(since: since, activity: "Starting \(m.name) · connecting your tools")
         }
+        s.meter = Meter(ready: ready)
         s.live = ""; s.liveSteps = []; s.liveThinking = ""; s.thoughtSeconds = 0; s.thinkingSince = nil; s.liveTokens = 0
         s.liveModelName = ModelChoice.displayName(nil, fallback: s.model)
         let what = s.messages.last { $0.author == .you }?.text ?? ""
-        checkpointThen(s, who: "Before \(m.provider.agent)", what: what) { [weak self] in
+        checkpointThen(s, who: "Before \(m.name)", what: what) { [weak self] in
             guard let self, s.isWorking, s.speaker == m.id else { return }
             do {
-                let prompt = self.prompt(for: m, in: s)
+                let prompt = [self.rest(for: m.model, in: s), self.prompt(for: m, in: s)].compactMap { $0 }.joined(separator: "\n\n")
                 // A hand-off: it reads what the others said since its last turn, not their tool work.
                 let own: (ChatMessage) -> Bool = { $0.speaker == m.model && $0.role == (m.once ? "Asked once" : m.role.name) }
                 let unseen = s.messages.dropFirst(min(m.seen, s.messages.count))
                 if let h = Self.handoff(unseen, sent: prompt, own: own), !h.from.isEmpty || h.messages > 1 { s.pendingHandoff = h }
                 try self.engine(for: s).send(prompt, attachments: files)
+                s.meter?.handed = Date()
             } catch {
                 self.finish(s, error: error.localizedDescription)
             }
@@ -185,10 +245,10 @@ extension AppModel {
         return msgs.enumerated().compactMap { i, msg -> String? in
             let short = brief && i < keepWhole
             switch msg.author {
-            case .you: return "User: \(short ? clip(msg.forModel, 800) : msg.forModel)"
+            case .you: return "User: \(short ? clip(msg.forModel, 800) : msg.forModel)" + msg.attachedLine
             case .claude:
                 if own?(msg) == true { return nil }
-                let who = msg.speaker.map { Provider.of($0).agent } ?? (msg.modelName ?? "Assistant")
+                let who = msg.agent
                 if short {
                     let did = (msg.steps ?? []).filter { [.edit, .command, .web, .browser].contains($0.kind) }.prefix(6).map(\.title)
                     return "\(who)\(msg.role.map { " (\($0))" } ?? ""): \(clip(msg.text, 500))" + (did.isEmpty ? "" : "\n[did: \(did.joined(separator: "; "))]")
@@ -216,6 +276,20 @@ extension AppModel {
         """
     }
 
+    /// How to work as a team, so you don't have to say who does what or carry messages between models.
+    static func teamwork(_ m: Member, others: [Member]) -> String {
+        let name = "@" + (others.first.map { ModelChoice.family($0.model) } ?? "Name")
+        let share = m.role == .lead || m.role == .builder && !others.contains { $0.role == .lead }
+        return " Work as a team: the user says what they want, and you and the others sort out who does what. "
+            + (share ? "Do your part and bring in the others for theirs when it helps, such as a second pair of eyes or a separate piece; don't do everything alone, and don't ask the user who should do it. "
+                     : "Do your part fully, then pass it on. ")
+            + "To pass work on or reply to someone, write \(name) in your message and say exactly what you need or found; they answer next, so never ask the user to pass it along. "
+            + "When you check someone's work, work it out yourself before you judge it. If it's right, say so in a line: that's a complete review, and there's no need to find a fault. If it's wrong, show why and send it back to whoever did it. "
+            + (share ? "When they're done you get the turn back to check it and finish, so end your message after handing on. " : "")
+            + "Tagging someone starts their turn, so don't tag anyone for small talk, to say thanks, or when you can answer alone."
+            + (share ? "" : " If you have nothing useful to add, reply with only PASS and it won't be shown.")
+    }
+
     /// Who's here, what's new since this member last spoke, and that it's their turn.
     func prompt(for m: Member, in s: Session) -> String {
         let roster = s.members.map { o in
@@ -228,7 +302,8 @@ extension AppModel {
             msg.speaker == m.model && msg.role == (m.once ? "Asked once" : m.role.name)
         }, brief: brief)
         if brief, let sum = s.summary?.text, !sum.isEmpty {
-            new.insert("Summary of the chat so far: \(sum)\n(Older messages are shortened with […]; the latest are in full.)", at: 0)
+            let upTo = s.summary?.messages ?? 0
+            new.insert("Summary of the chat\(upTo < s.messages.count ? " up to message \(upTo) of \(s.messages.count); what comes after it below is newer and wins" : " so far"): \(sum)\n(Older messages are shortened with […]; the latest are in full.)", at: 0)
         }
         let who = m.once ? "asked to give one answer" : "the \(m.role.name)"
         // A step of the team's plan: just that step, and a summary at the end.
@@ -243,7 +318,7 @@ extension AppModel {
             \(new.joined(separator: "\n\n"))
             </collaboration>
 
-            \(step)\(m.role == .reviewer ? " Don't change files." : "")
+            \(step)\(m.role == .reviewer ? " Don't change files." : "")\(backToYou(m, in: s))
             """
         }
         return """
@@ -256,11 +331,9 @@ extension AppModel {
         \(new.joined(separator: "\n\n"))
         </collaboration>
 
-        It's your turn. Answer the user directly, as \(m.name). Build on what the others said instead of repeating it.\
-        \(m.role == .lead && !m.once
-            ? " The others only speak when you hand off: write @Name (for example @\(s.members.first { $0.id != m.id }.map { MemberChips.label($0, in: s) } ?? "GPT")) when one of them should do or check something. Don't hand off for small talk or when you can answer alone."
-            : " If you have nothing useful to add, reply with only PASS and it won't be shown. Hand off with @Name only when someone else must act.")\
-        \(m.role == .reviewer || m.once ? " Don't change files." : "")\(planInstructions(for: m, in: s) ?? "")
+        It's your turn. Answer the user directly, as \(m.name). Build on what the others said instead of repeating it; if you agree, say so briefly.\
+        \(m.once ? " If you have nothing useful to add, reply with only PASS and it won't be shown." : Self.teamwork(m, others: s.members.filter { $0.id != m.id }))\
+        \(m.role == .reviewer ? " Don't change files." : "")\(planInstructions(for: m, in: s) ?? "")\(backToYou(m, in: s))
         """
     }
 
@@ -278,10 +351,75 @@ extension AppModel {
         }
     }
 
+    /// Turns the models may take between your messages before they pause and say so.
+    static let maxHops = 12
+
+    /// Who a reply brings in: anyone it tags, a Reviewer when it edited files, and a model you asked
+    /// once before (so "@Fable, can you check this?" reaches Fable).
+    func handedTo(by reply: ChatMessage, from: Member, in s: Session) -> (members: [UUID], guests: [String]) {
+        let here = s.members.filter { m in
+            m.id != from.id && !m.once && !s.turns.contains(m.id)
+                && (Member.tagged(m.tags, in: reply.text)
+                    || m.role == .reviewer && (reply.steps ?? []).contains { $0.kind == .edit })
+        }.map(\.id)
+        let all = ModelChoice.claude + ModelChoice.gpt + ModelChoice.grok
+        let guests = s.guests.map(\.model).filter { g in
+            g != from.model && !s.members.contains { $0.model == g }
+                && Member.tagged([all.first { $0.id == g }?.name, ModelChoice.short(g), ModelChoice.family(g)].compactMap { $0 }, in: reply.text)
+        }
+        return (here, guests)
+    }
+
+    /// A reply that tags someone hands work on, and whoever wrote it still owns the result. Replying to the one who
+    /// handed it to you is giving it back, and a Builder's work going to a Reviewer is already the last look.
+    func noteOwed(_ from: Member, reply: String, to next: [UUID], in s: Session) {
+        guard !from.once else { return }
+        for m in s.members where next.contains(m.id) && m.id != from.id && Member.tagged(m.tags, in: reply) {
+            if s.owed.contains(where: { $0.from == m.id }) || m.role == .reviewer && !m.once && from.role != .lead { continue }
+            let o = Owed(from: from.id, to: m.model)
+            if !s.owed.contains(o) { s.owed.append(o) }
+        }
+    }
+
+    /// Nobody is up next, but someone is waiting for work they handed on: they get the turn. Each hand-off gives
+    /// one turn back, and the cap on turns still holds, so this always ends.
+    @discardableResult
+    func handBack(_ s: Session) -> Bool {
+        guard !s.isWorking, !closing, s.turns.isEmpty, s.plan?.phase != .running, s.hops < Self.maxHops else { return false }
+        while let o = s.owed.last {
+            if s.members.contains(where: { $0.id == o.from }) { s.turns = [o.from]; nextTurn(s); save(s); return true }
+            s.owed.removeLast()
+        }
+        return false
+    }
+
+    /// The end of a turn's prompt: what it's getting back, or whose work it's picking up.
+    private func backToYou(_ m: Member, in s: Session) -> String {
+        defer { s.returned = []; s.covering = nil }
+        if let c = s.covering { return "\n\n" + c }
+        guard !s.returned.isEmpty else { return "" }
+        let who = ListFormatter.localizedString(byJoining: Array(Set(s.returned.map { ModelChoice.short($0.to) })).sorted())
+        return "\n\nYou handed work to \(who), and it's back with you. Check it against what the user asked, do whatever you said you'd do next, and finish. "
+            + "Don't redo what's right, and don't hand it on again unless something is wrong or missing. If nothing is left and the user already has the full answer, reply with only PASS and it won't be shown."
+    }
+
+    /// A reply with what it said before you stepped in, as one.
+    func whole(_ last: ChatMessage, in s: Session) -> ChatMessage {
+        var all = last
+        for m in s.messages.dropLast().reversed() {
+            if m.part == true, m.speaker == last.speaker {
+                all.text = m.text + "\n\n" + all.text
+                all.steps = (m.steps ?? []) + (all.steps ?? [])
+            } else if m.author == .claude || m.author == .you && m.heard == nil { break }
+        }
+        return all
+    }
+
     /// After a member's reply: mark what it has seen, let a once-only guest leave, then the next one goes.
     func turnEnded(_ s: Session, stopped: Bool, failed: Bool) {
         guard s.isCollab || s.members.count > 0, let id = s.speaker, let i = s.members.firstIndex(where: { $0.id == id }) else { return }
         s.members = s.synced
+        var checking = false
         // A plan step: the plan says who goes next, not hand-offs.
         let wasStep = stepEnded(s, speaker: id, stopped: stopped, failed: failed)
         // The Lead's reply may propose a plan for the team.
@@ -295,18 +433,25 @@ extension AppModel {
         } else if !stopped && !failed, let last = s.messages.last, last.author == .claude {
             // Who comes in next: anyone this reply handed off to with @, and the Reviewer when files changed.
             s.hops += 1
-            if s.hops < s.members.count * 2 {
-                for m in s.members where m.id != id && !m.once && !s.turns.contains(m.id) {
-                    let names = [m.name, MemberChips.label(m, in: s), m.role.name]
-                    let named = names.contains { last.text.range(of: "@" + $0, options: .caseInsensitive) != nil }
-                    let review = m.role == .reviewer && (last.steps ?? []).contains { $0.kind == .edit }
-                    if named || review { s.turns.append(m.id) }
+            let next = handedTo(by: whole(last, in: s), from: s.members[i], in: s)
+            if s.hops >= Self.maxHops {
+                // Never silently: say why it stopped, and how to go on.
+                if !next.members.isEmpty || !next.guests.isEmpty || !s.owed.isEmpty {
+                    s.messages.append(ChatMessage(author: .notice, text: "The models have gone back and forth \(s.hops) times, so they’ve paused · say “carry on” to let them continue"))
                 }
+            } else {
+                let me = s.members[i]
+                s.turns += next.members
+                for g in next.guests { s.turns.append(invite(g, to: s, once: true).id) }
+                noteOwed(me, reply: whole(last, in: s).text, to: s.turns, in: s)
                 // Files changed by a command aren't edit steps: look at the files themselves.
                 let idle = s.members.filter { $0.id != id && !$0.once && $0.role == .reviewer && !s.turns.contains($0.id) }.map(\.id)
-                let commands = (last.steps ?? []).filter { $0.kind == .command }.compactMap(\.detail)
+                let commands = (whole(last, in: s).steps ?? []).filter { $0.kind == .command }.compactMap(\.detail)
                 if !idle.isEmpty, !commands.isEmpty {
+                    checking = true
                     filesChanged(s, commands: commands) { [weak self, weak s] changed in
+                        // Once the check is in, whoever handed the work on gets it back, after any review.
+                        defer { if let self, let s, !s.isWorking, s.messages.last?.author != .you { self.handBack(s) } }
                         guard changed, let self, let s, let at = s.messages.firstIndex(where: { $0.id == last.id }),
                               !s.messages[at...].contains(where: { $0.author == .you }) else { return }
                         s.turns += idle.filter { r in !s.turns.contains(r) && s.speaker != r && s.members.contains { $0.id == r } }
@@ -316,7 +461,12 @@ extension AppModel {
             }
         }
         s.members[i].seen = s.messages.count
-        if stopped || failed { s.turns = [] }
+        // What was still to come is kept after a failure, so it can go on once that's sorted.
+        if stopped || failed {
+            s.waiting = failed ? s.turns : []
+            if stopped { s.owed = [] }
+            s.turns = []
+        }
         if s.members[i].once {
             let lead = s.members.first { $0.role == .lead } ?? s.members[0]
             if s.speaker == id { load(lead, in: s) }
@@ -329,7 +479,9 @@ extension AppModel {
             }
             remove(id, from: s)
         }
+        if closing { return }
         if !s.turns.isEmpty { nextTurn(s) }
+        else if !stopped, !failed, !checking, handBack(s) {}
         // A running plan carries on once nobody else is speaking (after a message of yours, say).
         else if s.plan?.phase == .running {
             later(0) { [weak self, weak s] in if let self, let s { self.runNextStep(s) } }
@@ -355,7 +507,17 @@ struct MemberChips: View {
                     chips(full: false)
                 }
             }
-            SecondaryButton(label: session.isCollab ? "Invite" : "Invite a model", icon: "person.2") { inviting.value = true }
+            Group {
+                if session.isCollab {
+                    Button { inviting.value = true } label: {
+                        Image(systemName: "plus").font(.system(size: 13)).foregroundStyle(Palette.text2)
+                            .frame(width: 28, height: 28).contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain).accessibilityLabel("Invite a model")
+                } else {
+                    SecondaryButton(label: "Invite a model", icon: "person.badge.plus") { inviting.value = true }
+                }
+            }
                 .popover(isPresented: $inviting.value, arrowEdge: .bottom) { InviteMenu(session: session) { inviting.value = false } }
                 .help("Bring another model into this chat")
         }
@@ -368,17 +530,17 @@ extension MemberChips {
             ForEach(session.synced.filter { !$0.once }) { m in
                 let label = Self.label(m, in: session)
                 Button { open.value = m.id } label: {
-                    HStack(spacing: 8) {
-                        if session.isWorking && session.speaker == m.id { LevelBars(color: Palette.accent) } else { Avatar(provider: m.provider, size: 20) }
+                    HStack(spacing: 6) {
+                        Avatar(provider: m.provider, size: 16)
                         if full {
-                            Text(label).font(Fonts.smallStrong).foregroundStyle(Palette.text)
-                            Text(m.role.name).font(Fonts.small).foregroundStyle(Palette.text2)
+                            ModelName(name: label, provider: m.provider, size: 12)
+                            Text(m.role.name).font(Fonts.small).foregroundStyle(Palette.text3)
                         }
                     }
                     .lineLimit(1).fixedSize()
-                    .padding(.leading, full ? 8 : 6).padding(.trailing, full ? 12 : 6).frame(height: 32)
-                    .overlay(Capsule().strokeBorder(session.speaker == m.id && session.isWorking ? Palette.accent : Palette.border))
-                    .contentShape(Capsule())
+                    .padding(.leading, 6).padding(.trailing, full ? 8 : 6).frame(height: 28)
+                    .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Palette.border))
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .help("\(label) · \(m.role.name)")
@@ -390,9 +552,9 @@ extension MemberChips {
         .fixedSize()
     }
 
-    /// "Claude", or the model's name when two members come from the same company ("Opus", "Sonnet").
+    /// What a member is called: its model, "Astra" or "Opus 5.5".
     static func label(_ m: Member, in s: Session) -> String {
-        s.members.filter { !$0.once && $0.provider == m.provider }.count > 1 ? ModelChoice.displayName(nil, fallback: m.model) : m.name
+        m.name
     }
 }
 
@@ -427,7 +589,7 @@ struct InviteMenu: View {
             Segmented(options: [("Ask once", false), ("Join the session", true)], selected: join.value) { join.value = $0 }
                 .padding(.top, 4)
             Text(join.value ? "It joins as a Reviewer and sees the whole chat. Change its role from its name at the top."
-                 : "It answers your next message with the chat so far, then leaves. \(session.current?.name ?? session.provider.agent) stays in charge.")
+                 : "It answers your next message with the chat so far, then leaves. \(session.who) stays in charge.")
                 .font(Fonts.small).foregroundStyle(Palette.text3).fixedSize(horizontal: false, vertical: true).padding(8)
         }
         .padding(8).frame(width: 320)
@@ -560,20 +722,6 @@ struct Segmented<T: Equatable>: View {
     }
 }
 
-/// "Next: GPT reviews", under the live reply.
-struct NextUp: View {
-    let session: Session
-    var body: some View {
-        if let id = session.turns.first, let m = session.members.first(where: { $0.id == id }) {
-            Text("Next: \(m.name) \(m.once ? "answers" : m.role == .reviewer ? "reviews" : m.role == .builder ? "builds on it" : "answers")")
-                .font(Fonts.small).foregroundStyle(Palette.text2)
-                .padding(.horizontal, 12).frame(height: 28)
-                .overlay(Capsule().strokeBorder(Palette.border))
-                .frame(maxWidth: .infinity)
-        }
-    }
-}
-
 // MARK: @ to bring in a model
 
 /// Someone you can @: a model not in the chat (asked once, or invited to stay), or a member.
@@ -589,24 +737,58 @@ struct Mention: Equatable, Identifiable {
     var provider: Provider { Provider.of(model) }
 
     /// Tag names that turn into a logo tag in your messages.
-    static let names = ["Everyone", "GPT", "Claude", "Grok", "Opus", "Sonnet", "Haiku", "Fable"]
+    static let names: [String] = {
+        var out = ["Everyone", "GPT", "Claude", "Grok"]
+        for c in ModelChoice.gpt + ModelChoice.claude + ModelChoice.grok {
+            let n = ModelChoice.family(c.id)
+            if !n.isEmpty, !out.contains(n) { out.append(n) }
+        }
+        return out
+    }()
+
+    /// "@Opus" → "@Opus 5.5", for showing: a tag says which version. Code is left alone.
+    static func versioned(_ text: String) -> String {
+        guard text.contains("@") else { return text }
+        var fenced = false
+        return text.components(separatedBy: "\n").map { line in
+            if line.trimmingCharacters(in: .whitespaces).hasPrefix("```") { fenced.toggle(); return line }
+            guard !fenced, line.contains("@") else { return line }
+            var out = line
+            // Bold or italic marks around a tag don't hide it.
+            let plain = line.replacingOccurrences(of: "*", with: " ").replacingOccurrences(of: "_", with: " ")
+            for t in TagOverlay.tags(in: plain).reversed() {
+                guard let full = t.name.contains(" ") ? t.name : full[t.name.lowercased()], let r = Range(t.range, in: out),
+                      out[..<r.lowerBound].filter({ $0 == "`" }).count % 2 == 0 else { continue }
+                // Hard spaces keep a tag on one line and leave room for its logo.
+                out.replaceSubrange(r, with: "@\u{00A0}" + full.replacingOccurrences(of: " ", with: "\u{00A0}"))
+            }
+            return out
+        }.joined(separator: "\n")
+    }
+    /// "opus" → "Opus 5.5", from the models on offer. Read each time, as a version can be learned while running.
+    private static var full: [String: String] {
+        Dictionary((ModelChoice.gpt + ModelChoice.claude + ModelChoice.grok).compactMap { c in
+            let short = ModelChoice.short(c.id)
+            return ModelName.split(short).1.isEmpty || short.split(separator: " ").count != 2 ? nil : (ModelChoice.family(c.id).lowercased(), short)
+        }, uniquingKeysWith: { a, _ in a })
+    }
 
     static func options(for s: Session, usage: (Provider) -> String?) -> [Mention] {
         var list: [Mention] = []
         if s.isCollab {
             list.append(Mention(model: "everyone", name: "Everyone", detail: "Each model in this chat answers in turn", everyone: true))
             for m in s.members where !m.once {
-                list.append(Mention(model: m.model, name: m.name, detail: "\(ModelChoice.displayName(nil, fallback: m.model)) · \(m.role.name) · in this chat", member: m.id))
+                list.append(Mention(model: m.model, name: ModelChoice.family(m.model), detail: "\(ModelChoice.displayName(nil, fallback: m.model)) · \(m.role.name) · in this chat", member: m.id))
             }
         } else {
-            list.append(Mention(model: s.model, name: s.provider.agent, detail: "\(ModelChoice.displayName(nil, fallback: s.model)) · in this chat", here: true))
+            list.append(Mention(model: s.model, name: ModelChoice.family(s.model), detail: "\(ModelChoice.displayName(nil, fallback: s.model)) · in this chat", here: true))
         }
         // Each company not in the chat yet, by its everyday model.
         for p in [Provider.openai, .grok, .claude] {
             let here = s.isCollab ? s.members.contains { $0.provider == p } : s.provider == p
             guard !here else { continue }
             let id = ModelChoice.everyday(p)
-            list.append(Mention(model: id, name: p.agent, detail: [ModelChoice.displayName(nil, fallback: id), p.name, usage(p)].compactMap { $0 }.joined(separator: " · ")))
+            list.append(Mention(model: id, name: ModelChoice.family(id), detail: [ModelChoice.displayName(nil, fallback: id), p.name, usage(p)].compactMap { $0 }.joined(separator: " · ")))
         }
         for c in ["opus", "fable"] where s.model != c && !s.members.contains(where: { $0.model == c }) {
             list.append(Mention(model: c, name: c.capitalized, detail: "Claude · a second opinion"))
@@ -639,7 +821,8 @@ struct MentionMenu: View {
                             Avatar(provider: m.provider, size: 24).opacity(m.here ? 0.5 : 1)
                         }
                         VStack(alignment: .leading, spacing: 0) {
-                            Text(m.name).font(Fonts.smallStrong).foregroundStyle(m.here ? Palette.text3 : Palette.text)
+                            if m.everyone || m.here { Text(m.everyone ? m.name : ModelChoice.short(m.model)).font(Fonts.smallStrong).foregroundStyle(m.here ? Palette.text3 : Palette.text) }
+                            else { ModelName(name: ModelChoice.short(m.model), provider: m.provider) }
                             Text(m.detail).font(Fonts.small).foregroundStyle(m.here ? Palette.text3 : Palette.text2).lineLimit(1)
                         }
                         Spacer()
@@ -670,22 +853,22 @@ struct ModelTag: View {
 
     var body: some View {
         HStack(spacing: 4) {
+            let tint = name == "Everyone" ? Palette.accent : Provider.named(name).tint
             if name == "Everyone" {
-                Image(systemName: "person.2.fill").font(.system(size: 9)).foregroundStyle(Palette.accent).frame(width: 16, height: 16)
-                    .background(Palette.surface, in: Circle())
+                Image(systemName: "person.2.fill").font(.system(size: 9)).foregroundStyle(tint).frame(width: 16, height: 16)
             } else {
-                Avatar(provider: Provider.of(name.lowercased() == "claude" ? "sonnet" : name.lowercased()), size: 16)
+                Avatar(provider: Provider.named(name), size: 16)
             }
-            Text(name).font(Fonts.smallStrong).foregroundStyle(Palette.accent)
+            Text(Mention.versioned("@" + name).dropFirst()).font(Fonts.smallStrong).foregroundStyle(tint)
             if let remove {
                 Button(action: remove) {
-                    Image(systemName: "xmark").font(.system(size: 8, weight: .bold)).foregroundStyle(Palette.accent)
+                    Image(systemName: "xmark").font(.system(size: 8, weight: .bold)).foregroundStyle(tint)
                 }
                 .buttonStyle(.plain).help("Remove")
             }
         }
         .padding(.leading, 4).padding(.trailing, 8).frame(height: 24)
-        .background(Palette.accentSoft, in: Capsule())
+        .background(name == "Everyone" ? Palette.accentSoft : Provider.named(name).soft, in: RoundedRectangle(cornerRadius: 5))
     }
 }
 
@@ -697,10 +880,12 @@ struct TagOverlay: View {
     /// Still being typed: a tag at the very end isn't one until something follows it.
     var typing = false
     var ground = Palette.surface
+    /// A reply's own words with their bold and code, so tags are found where they're really drawn.
+    var styled: AttributedString? = nil
 
     struct Spot { let name: String; let rect: CGRect; let at: CGFloat }   // at: how wide the "@" is
     static let font = NSFont(name: "Geist-Regular", size: 14) ?? .systemFont(ofSize: 14)
-    private static let pattern = try! NSRegularExpression(pattern: "(?<![^\\s(])@(" + Mention.names.joined(separator: "|") + ")(?![A-Za-z0-9_-])", options: .caseInsensitive)
+    private static let pattern = try! NSRegularExpression(pattern: "(?<![^\\s(])@\u{00A0}?(" + Mention.names.joined(separator: "|") + ")(?:[ \u{00A0}]?\\d+\\.\\d+)?(?![A-Za-z0-9_-])", options: .caseInsensitive)
 
     static func tags(in text: String, typing: Bool = false) -> [(name: String, range: NSRange)] {
         guard text.contains("@") else { return [] }
@@ -708,15 +893,38 @@ struct TagOverlay: View {
         return pattern.matches(in: text, range: NSRange(location: 0, length: ns.length)).compactMap { m in
             if typing, NSMaxRange(m.range) == ns.length { return nil }
             let said = ns.substring(with: m.range(at: 1))
-            return (Mention.names.first { $0.lowercased() == said.lowercased() } ?? said, m.range)
+            let name = Mention.names.first { $0.lowercased() == said.lowercased() } ?? said
+            // "@Opus 5.5": the version is part of the tag.
+            let rest = ns.substring(with: NSRange(location: NSMaxRange(m.range(at: 1)), length: NSMaxRange(m.range) - NSMaxRange(m.range(at: 1))))
+            return (name + rest.replacingOccurrences(of: "\u{00A0}", with: " "), m.range)
         }
     }
 
+    /// The tags in a reply: never ones inside code.
+    static func tags(in a: AttributedString) -> [(name: String, range: NSRange)] {
+        let plain = String(a.characters)
+        guard plain.contains("@") else { return [] }
+        var code: [NSRange] = []
+        for run in a.runs where run.inlinePresentationIntent?.contains(.code) == true { code.append(NSRange(run.range, in: a)) }
+        return tags(in: plain).filter { t in !code.contains { NSIntersectionRange($0, t.range).length > 0 } }
+    }
+
+    static func fonted(_ a: AttributedString) -> NSAttributedString {
+        let out = NSMutableAttributedString(string: String(a.characters), attributes: [.font: font])
+        for run in a.runs {
+            guard let i = run.inlinePresentationIntent, run.link?.scheme != PathLink.scheme else { continue }   // file links are drawn in Geist
+            let f = i.contains(.code) ? NSFont(name: "GeistMono-Regular", size: 12) : i.contains(.stronglyEmphasized) ? NSFont(name: "Geist-SemiBold", size: 14) : nil
+            if let f { out.addAttribute(.font, value: f, range: NSRange(run.range, in: a)) }
+        }
+        return out
+    }
+
     private func spots(_ width: CGFloat) -> [Spot] {
-        let found = Self.tags(in: text, typing: typing)
+        let found = styled.map { Self.tags(in: $0) } ?? Self.tags(in: text, typing: typing)
         guard !found.isEmpty, width > 0 else { return [] }
         let style = NSMutableParagraphStyle(); style.lineSpacing = spacing
-        let storage = NSTextStorage(string: text, attributes: [.font: Self.font, .paragraphStyle: style])
+        let storage = NSTextStorage(attributedString: styled.map(Self.fonted) ?? NSAttributedString(string: text, attributes: [.font: Self.font]))
+        storage.addAttribute(.paragraphStyle, value: style, range: NSRange(location: 0, length: storage.length))
         let layout = NSLayoutManager(), box = NSTextContainer(size: CGSize(width: width + 0.5, height: .greatestFiniteMagnitude))
         box.lineFragmentPadding = 0
         layout.addTextContainer(box); storage.addLayoutManager(layout)
@@ -737,20 +945,34 @@ struct TagOverlay: View {
                                 if s.name == "Everyone" {
                                     Image(systemName: "person.2.fill").font(.system(size: 8)).foregroundStyle(Palette.accent)
                                 } else {
-                                    Avatar(provider: Provider.of(s.name == "Claude" ? "sonnet" : s.name.lowercased()), size: 14)
+                                    if let logo = Provider.named(s.name).logo {
+                                        Image(nsImage: logo).resizable().renderingMode(.template).interpolation(.high)
+                                            .foregroundStyle(Provider.named(s.name).tint).frame(width: 10, height: 10)
+                                    }
                                 }
                             }
-                            .frame(width: s.at)
-                            Text(s.name).font(.custom("Geist", size: 14)).foregroundStyle(Palette.accent).fixedSize()
+                            .frame(width: s.at, alignment: .leading)
+                            Text(s.name).font(.custom("Geist", size: 14)).foregroundStyle(s.name == "Everyone" ? Palette.accent : Provider.named(s.name).tint).fixedSize()
                         }
-                        .frame(width: s.rect.width + 4, height: s.rect.height + 2)
-                        .background(Palette.accentSoft, in: RoundedRectangle(cornerRadius: 6))
+                        .frame(width: s.rect.width + 3, height: s.rect.height + 2)
+                        .background(s.name == "Everyone" ? Palette.accentSoft : Provider.named(s.name).soft, in: RoundedRectangle(cornerRadius: 5))
                         .background(ground, in: RoundedRectangle(cornerRadius: 6))
-                        .offset(x: s.rect.minX - 2, y: s.rect.minY - 1)
+                        .offset(x: s.rect.minX - 1, y: s.rect.minY - 1)
                     }
                 }
             }
             .allowsHitTesting(false).accessibilityHidden(true)
+        }
+    }
+}
+
+extension View {
+    /// A model tagging another in its reply shows the same tag yours do: logo and name.
+    @ViewBuilder func tagged(_ words: AttributedString) -> some View {
+        let links = words.runs.contains { $0.link != nil }
+        if TagOverlay.tags(in: words).isEmpty { if links { overlay { LinkHands(words: words) } } else { self } } else {
+            overlay(alignment: .topLeading) { TagOverlay(text: String(words.characters), spacing: 22 - 14 * 1.2, ground: Palette.bg, styled: words) }
+                .overlay { if links { LinkHands(words: words) } }
         }
     }
 }

@@ -114,7 +114,7 @@ enum Markdown {
 
     private static let listItem = try! NSRegularExpression(pattern: #"^(\s*)([-*+]|\d{1,3}[.)])\s+(.*)$"#)
     private static let tableRule = try! NSRegularExpression(pattern: #"^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$"#)
-    private static let imageLine = try! NSRegularExpression(pattern: #"^!\[([^\]]*)\]\(([^)\s]+)\)$"#)
+    private static let imageLine = try! NSRegularExpression(pattern: #"^!\[([^\]]*)\]\(\s*(?:<([^>]+)>|([/~][^)]*?|[^)\s]+))(?:\s+"[^"]*")?\s*\)$"#)
 
     static func parse(_ text: String) -> [MDBlock] {
         let lines = text.components(separatedBy: "\n")
@@ -238,7 +238,7 @@ enum Markdown {
                 blocks.append(.list(items)); continue
             }
             if let m = match(imageLine, t) {
-                flush(); blocks.append(.image(path: m[2], alt: m[1])); i += 1; continue
+                flush(); blocks.append(.image(path: m[2].isEmpty ? m[3] : m[2], alt: m[1])); i += 1; continue
             }
             para.append(line)
             i += 1
@@ -271,8 +271,9 @@ enum Markdown {
     }
 
     private static func style(_ s: String, size: CGFloat) -> AttributedString {
-        var a = (try? AttributedString(markdown: s, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(s)
+        var a = (try? AttributedString(markdown: PathLink.spaced(s), options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(s)
         PathLink.mark(&a)
+        PathLink.adopt(&a)
         for run in a.runs {
             let r = run.range
             if let intent = run.inlinePresentationIntent {
@@ -309,7 +310,7 @@ struct StreamingMarkdown: View {
 
     var body: some View {
         let (done, tail) = Self.split(text)
-        VStack(alignment: .leading, spacing: 16) {
+        VStack(alignment: .leading, spacing: 10) {
             if !done.isEmpty { MarkdownView(text: done).equatable() }
             if !tail.isEmpty { MarkdownView(text: tail, live: true) }
         }
@@ -342,7 +343,7 @@ struct MarkdownView: View, Equatable {
     var live = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
+        VStack(alignment: .leading, spacing: 10) {
             ForEach(Array(Markdown.blocks(text, cache: !live).enumerated()), id: \.offset) { i, block in
                 BlockView(block: block, first: i == 0, live: live)
             }
@@ -377,6 +378,7 @@ private struct BlockView: View {
         case let .paragraph(text):
             Text(inl(text)).font(Fonts.reading).foregroundStyle(Palette.reading).lineHeight(14, 22)
                 .textSelection(.enabled)
+                .tagged(inl(text))
                 .fixedSize(horizontal: false, vertical: true)
         case let .list(items):
             VStack(alignment: .leading, spacing: 8) {
@@ -386,6 +388,7 @@ private struct BlockView: View {
                             .frame(minWidth: 12, alignment: .center)
                         Text(inl(item.text)).font(Fonts.reading).foregroundStyle(Palette.reading).lineHeight(14, 22)
                             .textSelection(.enabled)
+                            .tagged(inl(item.text))
                             .fixedSize(horizontal: false, vertical: true)
                     }
                     .padding(.leading, CGFloat(item.level) * 24 + 4)
@@ -396,6 +399,7 @@ private struct BlockView: View {
                 RoundedRectangle(cornerRadius: 2).fill(Palette.borderStrong).frame(width: 3)
                 Text(inl(text)).font(Fonts.reading).foregroundStyle(Palette.text2).lineHeight(14, 22)
                     .textSelection(.enabled)
+                    .tagged(inl(text))
                     .fixedSize(horizontal: false, vertical: true)
             }
             .fixedSize(horizontal: false, vertical: true)
@@ -643,7 +647,7 @@ private struct ChartBlock: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
+        VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .top, spacing: 8) {
                 VStack(alignment: .leading, spacing: 0) {
                     if let t = spec.title { Text(t).font(Fonts.bodyStrong).foregroundStyle(Palette.text) }
@@ -763,25 +767,46 @@ private struct ChartBlock: View {
 struct ImageBlock: View {
     let path: String
     var alt = ""
-    var maxWidth: CGFloat = 480
+    var maxWidth: CGFloat = 680    // the width of the chat, so a screen's text can be read in place
     @StateObject private var hover = Box(false)
+
+    /// Sized from its real pixels, two to a point so it's sharp on a Retina screen. The size written in the file
+    /// can't be trusted: Figma's says 25 dots per inch, which blew pictures up to nearly three times their size.
+    static func shown(_ image: NSImage, upTo most: CGFloat) -> CGSize {
+        let px = image.representations.map { CGSize(width: $0.pixelsWide, height: $0.pixelsHigh) }.max { $0.width < $1.width } ?? .zero
+        guard px.width > 0, px.height > 0 else {   // a drawing (SVG, PDF) has no pixels and stays sharp at any size
+            let w = min(most, image.size.width); return CGSize(width: w, height: w * image.size.height / max(1, image.size.width))
+        }
+        let w = min(most, max(px.width / 2, min(px.width, 390)))
+        return CGSize(width: w, height: w * px.height / px.width)
+    }
 
     private var url: URL? {
         if path.hasPrefix("file://") { return URL(string: path) }
-        if path.hasPrefix("/") || path.hasPrefix("~") { return URL(fileURLWithPath: (path as NSString).expandingTildeInPath) }
+        if path.hasPrefix("/") || path.hasPrefix("~") { return URL(fileURLWithPath: PathLink.real(path)) }
         return nil
     }
 
     var body: some View {
         if let url, let image = NSImage(contentsOf: url) {
-            Image(nsImage: image).resizable().interpolation(.high).aspectRatio(contentMode: .fit)
-                .frame(maxWidth: min(maxWidth, image.size.width), alignment: .leading)
+            let size = Self.shown(image, upTo: maxWidth)
+            // A whole phone page is a long thin strip: show the top, and all of it when you click.
+            let cut = size.height > 900 && size.height > size.width * 2.5
+            Image(nsImage: image).resizable().interpolation(.high)
+                .frame(width: size.width, height: size.height)
+                .frame(height: cut ? 720 : size.height, alignment: .top).clipped()
+                .overlay(alignment: .bottom) {
+                    if cut {
+                        Text("Click for the whole page").font(Fonts.smallStrong).foregroundStyle(Palette.text)
+                            .padding(.horizontal, 12).frame(height: 28).background(Palette.bg, in: RoundedRectangle(cornerRadius: 8)).padding(12)
+                    }
+                }
                 .clipShape(RoundedRectangle(cornerRadius: 12))
                 .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Palette.border))
                 .overlay(alignment: .topTrailing) {
                     if hover.value {
                         HStack(spacing: 0) {
-                            icon("arrow.up.left.and.arrow.down.right", "Open") { NSWorkspace.shared.open(url) }
+                            icon("arrow.up.left.and.arrow.down.right", "Open") { PictureViewer.show(url) }
                             icon("doc.on.doc", "Copy") {
                                 NSPasteboard.general.clearContents()
                                 NSPasteboard.general.writeObjects([image])
@@ -794,9 +819,11 @@ struct ImageBlock: View {
                     }
                 }
                 .onHover { hover.value = $0 }
+                .onTapGesture { PictureViewer.show(url) }
                 .help(alt)
         } else {
-            Text(alt.isEmpty ? path : alt).font(Fonts.small).foregroundStyle(Palette.text2)
+            // Said plainly, so a missing picture doesn't read as part of the reply.
+            Text("Couldn’t show this picture: \(alt.isEmpty ? path : alt)").font(Fonts.small).foregroundStyle(Palette.text2).help(path)
         }
     }
 

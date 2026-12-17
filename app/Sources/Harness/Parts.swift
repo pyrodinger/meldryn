@@ -4,15 +4,18 @@ import SwiftUI
 /// A blue arc turned by Core Animation, so it costs no app CPU while it spins.
 struct Spinner: NSViewRepresentable {
     var size: CGFloat = 12
+    var tint: Color = Palette.accent
 
     func makeNSView(context: Context) -> NSView {
         let view = SpinnerView(frame: NSRect(x: 0, y: 0, width: size, height: size))
+        view.tint = tint
         return view
     }
-    func updateNSView(_ nsView: NSView, context: Context) {}
+    func updateNSView(_ nsView: NSView, context: Context) { (nsView as? SpinnerView)?.tint = tint }
     func sizeThatFits(_ proposal: ProposedViewSize, nsView: NSView, context: Context) -> CGSize? { CGSize(width: size, height: size) }
 
     final class SpinnerView: NSView {
+        var tint: Color = Palette.accent { didSet { updateColor() } }
         private let arc = CAShapeLayer()
         override init(frame: NSRect) {
             super.init(frame: frame)
@@ -43,7 +46,7 @@ struct Spinner: NSViewRepresentable {
         override func viewWillDraw() { updateColor() }
         private func updateColor() {
             effectiveAppearance.performAsCurrentDrawingAppearance {
-                arc.strokeColor = NSColor(Palette.accent).cgColor
+                arc.strokeColor = NSColor(tint).cgColor
             }
         }
     }
@@ -60,6 +63,12 @@ enum Provider: String {
     var agent: String {
         switch self { case .claude: "Claude"; case .openai: "GPT"; case .grok: "Grok" }
     }
+    /// The company behind a name in a tag: "Astra", "Opus", "Claude".
+    static func named(_ name: String) -> Provider {
+        let n = name.lowercased().split(separator: " ").first.map(String.init) ?? ""   // "Opus 5.5" → "opus"
+        for p in [Provider.openai, .grok, .claude] where n == p.agent.lowercased() || n == p.name.lowercased() { return p }
+        return (ModelChoice.gpt + ModelChoice.grok).first { ModelChoice.family($0.id).lowercased() == n }.map { .of($0.id) } ?? .of(n)
+    }
     /// The tool that runs it.
     var tool: String {
         switch self { case .claude: "Claude Code"; case .openai: "Codex"; case .grok: "Grok Build" }
@@ -68,9 +77,13 @@ enum Provider: String {
         model.hasPrefix("gpt") || model.hasPrefix("o3") || model.hasPrefix("o4") || model.hasPrefix("codex") ? .openai
             : model.hasPrefix("grok") ? .grok : .claude
     }
-    /// Claude's mark is orange; OpenAI's and Grok's are one-colour marks.
+    /// Each company's colour, the same on its logo, names and tags.
     var tint: Color {
-        switch self { case .claude: Palette.claude; case .openai, .grok: Palette.text }
+        switch self { case .claude: Palette.claude; case .openai: Palette.gpt; case .grok: Palette.grok }
+    }
+    /// The tint's quiet ground, behind its logo and tags.
+    var soft: Color {
+        switch self { case .claude: Palette.claudeSoft; case .openai: Palette.gptSoft; case .grok: Palette.grokSoft }
     }
     var logo: NSImage? { Self.logos[self] ?? nil }
 
@@ -82,13 +95,13 @@ enum Provider: String {
     })
 }
 
-/// A model's face: its company's logo on a neutral disc.
+/// A model's face: its company's logo on a small square of its own colour.
 struct Avatar: View {
     var provider: Provider = .claude
     var size: CGFloat = 28
 
     var body: some View {
-        Circle().fill(Palette.surface2).frame(width: size, height: size)
+        RoundedRectangle(cornerRadius: size * 0.25).fill(provider.soft).frame(width: size, height: size)
             .overlay {
                 if let logo = provider.logo {
                     Image(nsImage: logo).resizable().renderingMode(.template).interpolation(.high)
@@ -97,6 +110,28 @@ struct Avatar: View {
                 }
             }
             .accessibilityLabel(provider.name)
+    }
+}
+
+/// "Astra 6.3": the name in its colour, the version quiet beside it.
+struct ModelName: View {
+    let name: String
+    let provider: Provider
+    var size: CGFloat = 13
+
+    static func split(_ name: String) -> (String, String) {
+        guard let i = name.lastIndex(of: " "), name[name.index(after: i)...].first?.isNumber == true else { return (name, "") }
+        return (String(name[..<i]), String(name[name.index(after: i)...]))
+    }
+
+    var body: some View {
+        let (own, version) = Self.split(name)
+        HStack(spacing: 4) {
+            Text(own).font(Font.custom("Geist", size: size).weight(.semibold)).foregroundStyle(provider.tint)
+            if !version.isEmpty { Text(version).font(Font.custom("Geist", size: size)).foregroundStyle(Palette.text2) }
+        }
+        .lineLimit(1).fixedSize()
+        .accessibilityElement(children: .combine)
     }
 }
 
@@ -115,8 +150,8 @@ struct PrimaryButton: View {
             .foregroundStyle(Palette.onColor)
             .padding(.horizontal, 12)
             .frame(maxWidth: fill ? .infinity : nil)
-            .frame(height: 32)
-            .background(Palette.accentFill, in: RoundedRectangle(cornerRadius: 8))
+            .frame(height: 28)
+            .background(Palette.accentFill, in: RoundedRectangle(cornerRadius: 6))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -131,8 +166,8 @@ struct DangerButton: View {
     var body: some View {
         Button(action: action) {
             Text(label).font(Fonts.smallStrong).foregroundStyle(Palette.onColor)
-                .padding(.horizontal, 12).frame(height: 32)
-                .background(Palette.redFill, in: RoundedRectangle(cornerRadius: 8))
+                .padding(.horizontal, 12).frame(height: 28)
+                .background(Palette.redFill, in: RoundedRectangle(cornerRadius: 6))
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -152,8 +187,9 @@ struct SecondaryButton: View {
             }
             .foregroundStyle(Palette.text)
             .padding(.horizontal, 12)
-            .frame(height: 32)
-            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Palette.borderStrong))
+            .frame(height: 28)
+            .background(Palette.surface, in: RoundedRectangle(cornerRadius: 6))
+            .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Palette.borderStrong))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -173,7 +209,7 @@ struct GhostButton: View {
             }
             .foregroundStyle(Palette.text)
             .padding(.horizontal, 8)
-            .frame(height: 32)
+            .frame(height: 28)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)

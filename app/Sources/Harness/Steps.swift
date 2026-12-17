@@ -28,7 +28,7 @@ struct WorkSummary: View {
             }
             if !work.isEmpty {
                 FoldRow(icon: Self.icon(Self.dominant(work)), label: Self.count(work), open: openSteps.value,
-                        canOpen: true, running: live && work.contains { !$0.done }) {
+                        canOpen: true) {
                     openSteps.value.toggle()
                 }
                 if openSteps.value {
@@ -66,9 +66,29 @@ struct WorkSummary: View {
         if n(.skill) > 0 { parts.append("used \(n(.skill)) " + (n(.skill) == 1 ? "skill" : "skills")) }
         if n(.ask) > 0 { parts.append("asked \(n(.ask)) " + (n(.ask) == 1 ? "question" : "questions")) }
         if steps.contains(where: { $0.tool == "ExitPlanMode" }) { parts.append("made a plan") }
-        if n(.other) > 0 { parts.append("\(n(.other)) other " + (n(.other) == 1 ? "step" : "steps")) }
+        // "used Figma 5 times": a connection goes by its name.
+        var apps: [(name: String, times: Int)] = [], plain = 0
+        for s in steps where s.kind == .other {
+            guard let app = app(s.tool) else { plain += 1; continue }
+            if let i = apps.firstIndex(where: { $0.name == app }) { apps[i].times += 1 } else { apps.append((app, 1)) }
+        }
+        for a in apps { parts.append("used \(a.name)" + (a.times > 1 ? " \(a.times) times" : "")) }
+        if plain > 0 { parts.append("\(plain) other " + (plain == 1 ? "step" : "steps")) }
         let s = parts.joined(separator: " · ")
         return s.prefix(1).uppercased() + s.dropFirst()
+    }
+
+    /// The connection behind a tool, as people say it: "mcp__codex_apps__figma.use_figma" and
+    /// "mcp__claude_ai_Figma__get_screenshot" are both Figma. Nil for the models' own tools.
+    static func app(_ tool: String) -> String? {
+        let p = tool.components(separatedBy: "__")
+        guard p.count >= 3, p[0] == "mcp" else { return nil }
+        var name = p[1]
+        if name == "codex_apps", let dot = p[2].firstIndex(of: ".") { name = String(p[2][..<dot]) }
+        for lead in ["claude_ai_", "plugin_"] where name.hasPrefix(lead) { name = String(name.dropFirst(lead.count)) }
+        name = name.replacingOccurrences(of: "_", with: " ").replacingOccurrences(of: "-", with: " ").trimmingCharacters(in: .whitespaces)
+        guard !name.isEmpty else { return nil }
+        return name == name.lowercased() ? name.capitalized : name
     }
 
     static func dominant(_ steps: [Step]) -> Step.Kind {
@@ -101,7 +121,6 @@ private struct FoldRow: View {
     let label: String
     let open: Bool
     var canOpen = true
-    var running = false
     let action: () -> Void
     @StateObject private var hover = Box(false)
 
@@ -109,15 +128,14 @@ private struct FoldRow: View {
         Button(action: action) {
             // A quiet line, the way Claude and Codex show work between paragraphs.
             HStack(spacing: 6) {
-                if running { Spinner(size: 12).frame(width: 12, height: 12) }
-                Text(label).font(Fonts.body).foregroundStyle(hover.value ? Palette.text : Palette.text2).lineLimit(1)
                 if canOpen {
-                    Image(systemName: open ? "chevron.down" : "chevron.right").font(.system(size: 9, weight: .semibold))
-                        .foregroundStyle(hover.value ? Palette.text2 : Palette.text3)
+                    Image(systemName: "chevron.right").font(.system(size: 8, weight: .semibold)).rotationEffect(.degrees(open ? 90 : 0))
+                        .foregroundStyle(Palette.text3).frame(width: 12)
                 }
+                Text(label).font(Fonts.small).foregroundStyle(hover.value ? Palette.text2 : Palette.text3).lineLimit(1)
                 Spacer(minLength: 0)
             }
-            .frame(height: 24)
+            .frame(height: 18)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -208,6 +226,12 @@ struct StepRow: View {
 struct EditCards: View {
     let steps: [Step]
 
+    /// "2 files +8 −4", for the line that opens these.
+    static func total(_ steps: [Step]) -> (files: Int, added: Int, removed: Int) {
+        let f = EditCards(steps: steps).files
+        return (f.count, f.map(\.added).reduce(0, +), f.map(\.removed).reduce(0, +))
+    }
+
     private var files: [(path: String, added: Int, removed: Int, diff: String)] {
         var order: [String] = []
         var totals: [String: (Int, Int, [String])] = [:]
@@ -245,7 +269,7 @@ private struct EditCard: View {
                 Text("+\(added)").font(Fonts.smallStrong).foregroundStyle(Palette.green).monospacedDigit()
                 Text("−\(removed)").font(Fonts.smallStrong).foregroundStyle(Palette.red).monospacedDigit()
                 QuietButton(icon: nil, label: "Open", color: Palette.text) {
-                    NSWorkspace.shared.open(URL(fileURLWithPath: path))
+                    PictureViewer.show(URL(fileURLWithPath: path))
                 }
                 .disabled(!FileManager.default.fileExists(atPath: path))
                 if !diff.isEmpty {
@@ -286,7 +310,7 @@ struct Sources: View {
                         .background(Palette.surface, in: Capsule())
                         .overlay(Capsule().strokeBorder(Palette.border))
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.plain).hand()
                     .help(u)
                 }
             }
@@ -439,7 +463,7 @@ struct ReplyBody: View {
 
     var body: some View {
         let pieces = Self.pieces(text, steps)
-        VStack(alignment: .leading, spacing: 16) {
+        VStack(alignment: .leading, spacing: 8) {
             if let secs = thoughtSeconds, secs > 0 {
                 WorkSummary(steps: [], thoughtSeconds: secs, thinking: thinking, live: live)
             }

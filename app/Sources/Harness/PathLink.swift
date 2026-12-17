@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
 
 /// File paths in replies ("src/api/client.ts:42", `Chat.swift`) as links that open the file in
 /// your editor at that line.
@@ -35,6 +36,36 @@ enum PathLink {
         }
     }
 
+    /// A path as it is on disk. Models often write it web-style ("Application%20Support").
+    static func real(_ path: String) -> String {
+        guard path.hasPrefix("/") || path.hasPrefix("~") else { return path }   // a web address stays as it is
+        let p = (path as NSString).expandingTildeInPath
+        guard !FileManager.default.fileExists(atPath: p), let plain = p.removingPercentEncoding else { return p }
+        return plain
+    }
+
+    /// "[Preview](/My Folder/a.png)": Markdown needs the spaces encoded to see a link.
+    private static let spacedLink = try! NSRegularExpression(pattern: #"(?<=\]\()[/~][^()<>\n"]* [^()<>\n"]*(?=\))"#)
+    static func spaced(_ s: String) -> String {
+        guard s.contains("](/") || s.contains("](~") else { return s }
+        var out = s
+        for m in spacedLink.matches(in: s, range: NSRange(s.startIndex..., in: s)).reversed() {
+            guard let r = Range(m.range, in: out) else { continue }
+            out.replaceSubrange(r, with: out[r].replacingOccurrences(of: " ", with: "%20"))
+        }
+        return out
+    }
+
+    /// Links a model wrote to a file on this Mac open like any other path here.
+    static func adopt(_ a: inout AttributedString) {
+        for (link, range) in a.runs[\.link] {
+            guard let link, link.scheme == nil || link.isFileURL else { continue }
+            let path = link.isFileURL ? link.path : link.relativeString
+            guard path.hasPrefix("/") || path.hasPrefix("~") else { continue }
+            a[range].link = url(real(path))
+        }
+    }
+
     static func url(_ path: String) -> URL {
         var c = URLComponents(); c.scheme = scheme; c.host = "open"; c.queryItems = [URLQueryItem(name: "p", value: path)]
         return c.url!
@@ -52,6 +83,11 @@ enum PathLink {
         if !FileManager.default.fileExists(atPath: file.path) {
             // A bare name: look for it in the folder.
             if let found = find((p as NSString).lastPathComponent, in: folder) { file = found } else { NSSound.beep(); return }
+        }
+        if PictureViewer.shows(file) { PictureViewer.shared.open(file); return }
+        // Films and PDFs aren't for a code editor.
+        if let type = UTType(filenameExtension: file.pathExtension), type.conforms(to: .image) || type.conforms(to: .audiovisualContent) || type.conforms(to: .pdf) {
+            NSWorkspace.shared.open(file); return
         }
         // An editor that takes file:line from the command line, else the file's default app.
         for (cli, args) in editors {

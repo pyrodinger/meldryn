@@ -125,7 +125,7 @@ extension AppModel {
     }
 
     func loadSchedules() {
-        if let data = try? Data(contentsOf: schedulesFile), let list = try? JSONDecoder().decode([ScheduledTask].self, from: data) {
+        if let list = Store.shared.read([ScheduledTask].self, from: schedulesFile) {
             schedules = list
         }
         let timer = Timer(timeInterval: 20, repeats: true) { [weak self] _ in self?.runDueSchedules() }
@@ -135,7 +135,7 @@ extension AppModel {
     }
 
     func saveSchedules() {
-        if let data = try? JSONEncoder().encode(schedules) { try? data.write(to: schedulesFile, options: .atomic) }
+        Store.shared.save(schedules, to: schedulesFile)
         updateWake()
     }
 
@@ -203,9 +203,12 @@ extension AppModel {
     }
 
     /// A chat needs you (an approval, an answer, a plan) while you're elsewhere: one notification per wait.
-    func waiting(_ s: Session, _ what: String) {
-        guard s.approvals.count + s.questions.count + s.plans.count == 1, selectedId != s.id || !NSApp.isActive else { return }
-        notify(title: "\(s.title) is waiting for you", body: what, session: s.id)
+    func waiting(_ s: Session, _ title: String, _ what: String) {
+        // One at a time: the rest are there when you answer. Also with the chat in front, where it's easy
+        // to miss while you read further up.
+        let side = s.sideRuns.reduce(0) { $0 + $1.approvals.count + $1.questions.count }
+        guard s.approvals.count + s.questions.count + s.plans.count + side == 1 else { return }
+        notify(title: title, body: [what, s.title].filter { !$0.isEmpty }.joined(separator: " · "), session: s.id)
     }
 
     // MARK: Running when closed

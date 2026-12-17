@@ -167,6 +167,18 @@ private struct PlanUsage: View {
                             .font(Fonts.smallStrong).foregroundStyle(Palette.text)
                         if let f = u.fiveHour { line("5-hour", 1 - f, u.fiveHourResets, p) }
                         if let w = u.weekly { line("Week", 1 - w, u.weeklyResets, p) }
+                        // Old numbers say so, and why there are no newer ones.
+                        if u.stale() {
+                            Text([m.limitReads[p].map(\.words)?.nilIfEmpty, u.at.map { "from " + $0.formatted(date: Calendar.current.isDateInToday($0) ? .omitted : .abbreviated, time: .shortened) }]
+                                .compactMap { $0 }.joined(separator: " · ").nilIfEmpty ?? "From an earlier session")
+                                .font(Fonts.small).foregroundStyle(Palette.text3)
+                        }
+                    }
+                } else if let r = m.limitReads[p], r != .missing, let why = r.words.nilIfEmpty {
+                    HStack {
+                        Text(p.agent).font(Fonts.smallStrong).foregroundStyle(Palette.text)
+                        Spacer()
+                        Text(why).font(Fonts.small).foregroundStyle(Palette.text2)
                     }
                 }
             }

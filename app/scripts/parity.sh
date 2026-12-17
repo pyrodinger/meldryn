@@ -1,6 +1,6 @@
 #!/bin/bash
 # Parity kit: checks that Claude and GPT behave in Harness the way they do in their own apps.
-# Usage: scripts/parity.sh [--spend] [claude|gpt|grok|collab|memory|loop|review|safety|recover|odd|auto|handoff|hint|panes|reply|limits|plan|team|parallel|checkin|update|all]
+# Usage: scripts/parity.sh [--spend] [claude|gpt|grok|collab|memory|loop|review|safety|recover|odd|auto|handoff|hint|panes|reply|limits|plan|team|parallel|checkin|update|fluid|talk|live|sound|stress|all]
 # Builds the app's code with the kit, then runs it in a throwaway home so your chats stay untouched.
 set -euo pipefail
 # Free by default: only checks that send no message. --spend also runs the kits that message Claude,

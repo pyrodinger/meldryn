@@ -15,6 +15,10 @@ protocol ModelEngine: AnyObject {
     var chatId: UUID? { get set }
     func stop()
     func shutdown()
+    /// A message for the reply in progress, read while it works. `heard`: true once the model has it,
+    /// false when the reply ended first and it has to be sent the usual way.
+    var canSteer: Bool { get }
+    func steer(_ text: String, attachments: [URL], heard: @escaping (Bool) -> Void)
     func answer(_ a: Approval, allow: Bool, note: String?)
     func answer(_ q: Question, answers: [String: String])
     func answer(_ plan: PlanRequest, approve: Bool, then mode: Access?, note: String?)
@@ -26,6 +30,8 @@ protocol ModelEngine: AnyObject {
 }
 
 extension ModelEngine {
+    var canSteer: Bool { false }
+    func steer(_ text: String, attachments: [URL], heard: @escaping (Bool) -> Void) { heard(false) }
     func answer(_ a: Approval, allow: Bool) { answer(a, allow: allow, note: nil) }
 }
 
@@ -34,7 +40,8 @@ extension ClaudeEngine: ModelEngine {}
 /// Drives GPT through `codex app-server`: Codex's own JSON-RPC protocol over stdio, the one its desktop app uses.
 /// One process per open session; a thread per conversation, resumed by id.
 final class CodexEngine: ModelEngine {
-    var sessionId: String?
+    var sessionId: String? { didSet { briefing.named(sessionId, was: oldValue) } }
+    let briefing = Briefing()
     var model: String            // sent with each turn, so a change applies to the next message
     var effort: String
     var access: Access = .ask    // sent with each turn too
@@ -47,6 +54,7 @@ final class CodexEngine: ModelEngine {
 
     func rewind(to mark: String?) {
         shutdown()
+        briefing.rewound(sessionId)
         if mark == nil { sessionId = nil }
         resumeAt = mark
     }
@@ -66,6 +74,7 @@ final class CodexEngine: ModelEngine {
     private var edits: [String: Step] = [:]                     // file-change items, for their approvals
     private var toolAsks: Set<String> = []
     private var turnUse = TokenUse()                            // this turn's model calls, added up
+    private var openReply = ""        // what has streamed of the message being written
     private var lastTotal: Int?                      // approvals that came as MCP elicitations
 
     init(sessionId: String?, model: String, effort: String, folder: URL, onEvents: @escaping ([EngineEvent]) -> Void) {
@@ -102,13 +111,17 @@ final class CodexEngine: ModelEngine {
 
     /// `[plugins."name@market"]` sections in ~/.codex/config.toml that aren't `enabled = false`.
     static func enabledPlugins() -> Int {
-        let file = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".codex/config.toml")
+        let file = URL(fileURLWithPath: GrokEngine.home).appendingPathComponent(".codex/config.toml")
         guard let toml = try? String(contentsOf: file, encoding: .utf8) else { return 0 }
         return toml.components(separatedBy: "\n[").filter { $0.hasPrefix("plugins.") }
             .filter { !$0.replacingOccurrences(of: " ", with: "").contains("enabled=false") }.count
     }
     private func loadHarness() {
-        var info = SetupInfo()
+        loadSkills()
+        loadSetup()
+    }
+
+    private func loadSkills() {
         request("skills/list", ["cwds": [folder.path]]) { [weak self] r in
             guard let self else { return }
             let all = (r["data"] as? [[String: Any]] ?? []).flatMap { $0["skills"] as? [[String: Any]] ?? [] }
@@ -119,9 +132,13 @@ final class CodexEngine: ModelEngine {
                 return SlashCommand(name: name, detail: detail.components(separatedBy: "\n").first ?? detail, path: s["path"] as? String)
             }
             self.skills = Dictionary(list.map { ($0.name, $0) }, uniquingKeysWith: { a, _ in a })
-            info.skills = list.count
-            self.onEvents([.commands(list.sorted { $0.name < $1.name }), .setup(info)])
+            self.info.skills = list.count
+            self.onEvents([.commands(list.sorted { $0.name < $1.name }), .setup(self.info)])
         }
+    }
+    private var info = SetupInfo()
+
+    private func loadSetup() {
         // Plugins come from Codex's settings file: asking the app server (plugin/list) fetches the remote
         // catalogue and holds up the first reply for minutes.
         info.plugins = Self.enabledPlugins()
@@ -129,7 +146,8 @@ final class CodexEngine: ModelEngine {
         // Connections are asked for once the first reply is in, so they never hold it up either.
         afterFirstTurn = { [weak self] in
             self?.request("mcpServerStatus/list", [:]) { [weak self] r in
-                info.connections = (r["data"] as? [[String: Any]] ?? []).compactMap { m in
+                guard let self else { return }
+                self.info.connections = (r["data"] as? [[String: Any]] ?? []).compactMap { m in
                     guard let name = m["name"] as? String else { return nil }
                     let runtime = m["runtimeStatus"]
                     let state = (runtime as? String) ?? ((runtime as? [String: Any])?["status"] as? String) ?? ((runtime as? [String: Any])?.keys.first) ?? "connected"
@@ -137,10 +155,11 @@ final class CodexEngine: ModelEngine {
                     return SetupInfo.Connection(name: name, status: auth.contains("notlogged") || auth.contains("unauth") ? "needs-auth" : state.lowercased())
                 }
                 // The apps linked to your ChatGPT account (Gmail, GitHub, Drive…) are GPT's connections too.
-                let withApps = { (names: [String]) in
-                    var all = info
+                let withApps = { [weak self] (names: [String]) in
+                    guard let self else { return }
+                    var all = self.info
                     all.connections += names.filter { n in !all.connections.contains { $0.name == n } }.map { .init(name: $0, status: "connected") }
-                    self?.onEvents([.setup(all)])
+                    self.onEvents([.setup(all)])
                 }
                 withApps(Self.linkedApps)
                 Self.refreshLinkedApps { withApps($0) }
@@ -157,7 +176,11 @@ final class CodexEngine: ModelEngine {
     /// Your plan's limits, from Codex: "account/rateLimits/updated" and "account/rateLimits/read" carry the same shape.
     static func limitEvents(_ p: [String: Any]) -> [EngineEvent] {
         guard let r = p["rateLimits"] as? [String: Any] else { return [] }
-        let five = r["primary"] as? [String: Any], week = r["secondary"] as? [String: Any]
+        // Which limit it is comes from its length, not its place: some plans only have the weekly one, and it comes first.
+        let all = ["primary", "secondary"].compactMap { r[$0] as? [String: Any] }
+        func long(_ w: [String: Any]) -> Bool? { (w["windowDurationMins"] as? Double).map { $0 > 1440 } }
+        let five = all.first { long($0) == false } ?? (r["primary"] as? [String: Any]).flatMap { long($0) == nil ? $0 : nil }
+        let week = all.first { long($0) == true } ?? (r["secondary"] as? [String: Any]).flatMap { long($0) == nil ? $0 : nil }
         func pct(_ w: [String: Any]?) -> Double? { (w?["usedPercent"] as? Double).map { $0 / 100 } }
         func at(_ w: [String: Any]?) -> Date? { (w?["resetsAt"] as? Double).map(Date.init(timeIntervalSince1970:)) }
         var out: [EngineEvent] = [.usage(Usage(fiveHour: pct(five), weekly: pct(week), fiveHourResets: at(five), weeklyResets: at(week)))]
@@ -220,6 +243,26 @@ final class CodexEngine: ModelEngine {
         scheduleIdleClose()
     }
 
+    private static func items(_ text: String, _ attachments: [URL]) -> [[String: Any]] {
+        var items: [[String: Any]] = [], files: [String] = []
+        for url in attachments {
+            if ["png", "jpg", "jpeg", "gif", "webp", "heic"].contains(url.pathExtension.lowercased()) {
+                items.append(["type": "localImage", "path": url.path])
+            } else { files.append(url.path) }
+        }
+        let body = files.isEmpty ? text : text + "\n\nAttached files:\n" + files.map { "- \($0)" }.joined(separator: "\n")
+        return [["type": "text", "text": body, "text_elements": [Any]()]] + items
+    }
+
+
+    var canSteer: Bool { turnId != nil && sessionId != nil && !interrupting }
+    /// Codex takes typing mid-turn as guidance for that turn (turn/steer).
+    func steer(_ text: String, attachments: [URL], heard: @escaping (Bool) -> Void) {
+        guard canSteer, let thread = sessionId, let turn = turnId else { return heard(false) }
+        request("turn/steer", ["threadId": thread, "expectedTurnId": turn, "input": Self.items(text, attachments)],
+                failed: { _ in heard(false) }) { _ in heard(true) }
+    }
+
     func send(_ text: String, attachments: [URL] = []) throws {
         idleClose?.cancel()
         if process?.isRunning != true { try start() }
@@ -232,14 +275,7 @@ final class CodexEngine: ModelEngine {
             text = String(text.dropFirst(name.count + 1)).trimmingCharacters(in: .whitespaces)
             if text.isEmpty { text = "Use the \(name) skill." }
         }
-        var files: [String] = []
-        for url in attachments {
-            if ["png", "jpg", "jpeg", "gif", "webp", "heic"].contains(url.pathExtension.lowercased()) {
-                items.append(["type": "localImage", "path": url.path])
-            } else { files.append(url.path) }
-        }
-        let body = files.isEmpty ? text : text + "\n\nAttached files:\n" + files.map { "- \($0)" }.joined(separator: "\n")
-        items.insert(["type": "text", "text": body, "text_elements": []], at: 0)
+        items = Self.items(text, attachments) + items
         whenReady { [self] in
             guard let thread = sessionId else { return }
             // Codex compacts by request, not by a message.
@@ -253,6 +289,10 @@ final class CodexEngine: ModelEngine {
             if lost, let recap = recap?(), !recap.isEmpty {
                 lost = false
                 items.insert(["type": "text", "text": recap, "text_elements": []], at: 0)
+            }
+            for note in [briefing.news(for: thread), ClaudeEngine.wantsPicture(text) ? ClaudeEngine.pictureReminder : nil,
+                         ClaudeEngine.wantsTime(text) ? ClaudeEngine.timeNote : nil].compactMap({ $0 }) {
+                items.append(["type": "text", "text": note, "text_elements": []])
             }
             var params: [String: Any] = ["threadId": thread, "input": items, "model": model, "effort": effort,
                                          "summary": "auto", "cwd": folder.path]
@@ -326,9 +366,11 @@ final class CodexEngine: ModelEngine {
         let write: [String: Any] = ["type": "workspaceWrite", "writableRoots": [folder.path], "networkAccess": true,
                                     "excludeTmpdirEnvVar": false, "excludeSlashTmp": false]
         switch access {
-        case .ask: return ["approvalPolicy": "untrusted", "sandboxPolicy": write]
-        case .acceptEdits, .auto: return ["approvalPolicy": "on-request", "sandboxPolicy": write]
-        case .plan: return ["approvalPolicy": "on-request", "sandboxPolicy": ["type": "readOnly", "networkAccess": true]]
+        case .ask: return ["approvalPolicy": "untrusted", "approvalsReviewer": "user", "sandboxPolicy": write]
+        case .acceptEdits: return ["approvalPolicy": "on-request", "approvalsReviewer": "user", "sandboxPolicy": write]
+        // Auto: Codex's own reviewer looks at what needs more access and lets routine work through.
+        case .auto: return ["approvalPolicy": "on-request", "approvalsReviewer": "auto_review", "sandboxPolicy": write]
+        case .plan: return ["approvalPolicy": "on-request", "approvalsReviewer": "user", "sandboxPolicy": ["type": "readOnly", "networkAccess": true]]
         case .full: return ["approvalPolicy": "never", "sandboxPolicy": ["type": "dangerFullAccess"]]
         }
     }
@@ -348,11 +390,7 @@ final class CodexEngine: ModelEngine {
         p.standardInput = inPipe
         p.standardOutput = outPipe
         p.standardError = FileHandle.nullDevice
-        outPipe.fileHandleForReading.readabilityHandler = { [weak self] h in
-            let data = h.availableData
-            guard let self, !data.isEmpty else { return }
-            self.queue.async { self.consume(data) }
-        }
+        outPipe.fileHandleForReading.follow { [weak self] data in self?.queue.async { self?.consume(data) } }
         p.terminationHandler = { [weak self] proc in
             DispatchQueue.main.async {
                 guard let self, self.process === proc else { return }
@@ -364,7 +402,7 @@ final class CodexEngine: ModelEngine {
         try p.run()
         process = p
         input = inPipe.fileHandleForWriting
-        ready = false
+        ready = false; pluginsIn = false; pluginsWait = nil
 
         request("initialize", ["clientInfo": ["name": "harness", "title": "Harness", "version": "0.1"],
                                "capabilities": ["experimentalApi": true]]) { [weak self] _ in
@@ -378,6 +416,7 @@ final class CodexEngine: ModelEngine {
             let opened: ([String: Any]) -> Void = { [weak self] r in
                 guard let self else { return }
                 let thread = r["thread"] as? [String: Any]
+                self.briefing.opening(new: self.sessionId == nil || self.lost)
                 if let id = thread?["id"] as? String { self.sessionId = id }
                 self.onEvents([.started(sessionId: self.sessionId ?? "", model: r["model"] as? String ?? self.model)])
                 self.ready = true
@@ -385,6 +424,10 @@ final class CodexEngine: ModelEngine {
                 self.waiting = []
                 held.forEach { $0() }
             }
+            // Plugins load in the first second, and a chat opened before they have keeps a short list of skills for
+            // its whole first reply. Codex's own command waits for them, so this does too.
+            self.whenPluginsLoad { [weak self, weak p] in
+            guard let self, let p, self.process === p else { return }
             if let id = self.sessionId, let at = self.resumeAt {
                 // Codex's own fork: a copy of the thread up to that turn.
                 self.resumeAt = nil
@@ -410,8 +453,22 @@ final class CodexEngine: ModelEngine {
             } else {
                 self.request("thread/start", params, opened)
             }
+            }
         }
     }
+
+    private var pluginsWait: (() -> Void)?
+    static let pluginsAtMost: TimeInterval = 2.5
+    private func whenPluginsLoad(_ go: @escaping () -> Void) {
+        guard Self.enabledPlugins() > 0, !pluginsIn else { return go() }
+        pluginsWait = go
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.pluginsAtMost) { [weak self, weak p = process] in
+            guard let self, let p, self.process === p else { return }
+            self.pluginsLoaded()
+        }
+    }
+    private var pluginsIn = false
+    private func pluginsLoaded() { pluginsIn = true; let go = pluginsWait; pluginsWait = nil; go?() }
 
     private func whenReady(_ f: @escaping () -> Void) { if ready { f() } else { waiting.append(f) } }
 
@@ -487,8 +544,7 @@ final class CodexEngine: ModelEngine {
         switch method {
         case "item/commandExecution/requestApproval":
             let cmd = Self.plain(p["command"] as? String ?? "a command")
-            let summary = (p["reason"] as? String).map { "\(cmd)\n\($0)" } ?? cmd
-            return [.approval(Approval(id: id, tool: "Bash", summary: summary, input: Data()))]
+            return [.approval(Approval(id: id, tool: "Bash", summary: cmd, input: Data(), why: p["reason"] as? String))]
         case "item/fileChange/requestApproval":
             let step = edits[p["itemId"] as? String ?? ""]
             let summary = step?.detail.map { URL(fileURLWithPath: $0).lastPathComponent } ?? (p["reason"] as? String ?? "Files in this folder")
@@ -521,13 +577,23 @@ final class CodexEngine: ModelEngine {
         }
     }
 
-    private func notification(_ method: String, _ p: [String: Any]) -> [EngineEvent] {
+    func notification(_ method: String, _ p: [String: Any]) -> [EngineEvent] {
         switch method {
         case "turn/started":
+            openReply = ""
             turnId = (p["turn"] as? [String: Any])?["id"] as? String ?? turnId
             return [.activity("Working it out")]
+        case "item/autoApprovalReview/completed":
+            // Auto: what Codex's own reviewer held back, so it's never blocked without you knowing.
+            let review = p["review"] as? [String: Any] ?? [:], action = p["action"] as? [String: Any] ?? [:]
+            guard review["status"] as? String == "denied" else { return [] }
+            let command = action["command"] as? String ?? (action["argv"] as? [String])?.joined(separator: " ")
+            let what = command.map { Approval.plain(Self.plain($0)) } ?? "do something outside the project"
+            let why = (review["rationale"] as? String).map { " · " + $0 } ?? ""
+            return [.notice("Held back as risky: it wanted to \(what)\(why) · say “go ahead” if you want it", warn: true, key: "held-\(p["reviewId"] as? String ?? UUID().uuidString)")]
         case "item/agentMessage/delta":
             let t = p["delta"] as? String ?? ""
+            openReply += t
             return [.text(t), .tokens(max(1, t.count / 4))]
         case "item/reasoning/summaryTextDelta", "item/reasoning/textDelta":
             return [.thinking(p["delta"] as? String ?? "")]
@@ -555,9 +621,15 @@ final class CodexEngine: ModelEngine {
             if let last, total != lastTotal {
                 lastTotal = total
                 turnUse = turnUse + TokenUse(read: last["inputTokens"] as? Int ?? 0, cached: last["cachedInputTokens"] as? Int ?? 0,
-                                             written: last["outputTokens"] as? Int ?? 0)
+                                             written: last["outputTokens"] as? Int ?? 0, thought: last["reasoningOutputTokens"] as? Int)
             }
             return [.context(used: last?["totalTokens"] as? Int, window: u?["modelContextWindow"] as? Int)]
+        case "skills/changed":
+            DispatchQueue.main.async { [weak self] in
+                self?.loadSkills()      // the / menu shows the full list too
+                self?.pluginsLoaded()
+            }
+            return []
         case "account/rateLimits/updated":
             return Self.limitEvents(p)
         case "error":
@@ -577,6 +649,7 @@ final class CodexEngine: ModelEngine {
             let err = (turn?["error"] as? [String: Any])?["message"] as? String
             let spent = turnUse
             turnUse = TokenUse()
+            openReply = ""
             let mark: [EngineEvent] = (turn?["id"] as? String).map { [.mark($0)] } ?? []
             return (spent.total > 0 ? [.turnTokens(spent)] : []) + mark + [.turnDone(error: status == "failed" ? (err ?? "Something went wrong.") : nil)]
         default: break
@@ -596,7 +669,10 @@ final class CodexEngine: ModelEngine {
                 }
                 return [.question(Question(id: "async:" + id, items: items, input: Data())), .activity("Waiting for your answer")]
             }
-            return [.blockStarted(thinking: false), .textBlock, .activity("Writing the reply")]
+            // A message that never finished: the connection dropped, and this is the same one from the top.
+            let half = openReply
+            openReply = ""
+            return (half.isEmpty ? [] : [.dropText(half)]) + [.blockStarted(thinking: false), .textBlock, .activity("Writing the reply")]
         case "sleep": return [.activity("Waiting for your answer")]
         case "reasoning": return [.blockStarted(thinking: true), .activity("Working it out")]
         case "commandExecution": return [.step(command(id, item)), .activity("Running a command")]
@@ -606,7 +682,7 @@ final class CodexEngine: ModelEngine {
             return [.step(s), .activity("Editing")]
         case "mcpToolCall":
             let name = "mcp__\(item["server"] as? String ?? "tool")__\(item["tool"] as? String ?? "")"
-            return [.step(ClaudeEngine.step(id: id, name: name, input: item["arguments"] as? [String: Any] ?? [:])), .activity("Using \(item["server"] as? String ?? "a tool")")]
+            return [.step(ClaudeEngine.step(id: id, name: name, input: item["arguments"] as? [String: Any] ?? [:])), .activity("Using \(WorkSummary.app(name) ?? "a tool")")]
         case "webSearch":
             var s = Step(id: id, kind: .web, tool: "WebSearch", title: "Searched the web")
             if let q = item["query"] as? String, !q.isEmpty { s.title = "Searched the web for “\(q)”" }
@@ -647,6 +723,9 @@ final class CodexEngine: ModelEngine {
             return out + [.stepResult(id: id, output: "", failed: false, image: nil)]
         case "collabAgentToolCall", "imageView":
             return [.stepResult(id: id, output: "", failed: false, image: nil)]
+        case "agentMessage":
+            openReply = ""
+            return []
         case "contextCompaction":
             return [.notice("Conversation compacted · earlier messages summarised to free up space", warn: false, key: "compact")]
         default: return []

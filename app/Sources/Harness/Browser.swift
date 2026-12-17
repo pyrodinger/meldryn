@@ -12,6 +12,8 @@ final class BrowserTab: NSObject, WKNavigationDelegate {
     var canBack = false
     var canForward = false
     var driver: String?                    // the model using it right now
+    var doing = ""                         // "is typing", for the bar over the page
+    var pointer: CGPoint?                  // where it last clicked or typed, in the page's points
     @ObservationIgnored private var loaded: [() -> Void] = []
     @ObservationIgnored private var idle: DispatchWorkItem?
 
@@ -44,10 +46,11 @@ final class BrowserTab: NSObject, WKNavigationDelegate {
         DispatchQueue.main.asyncAfter(deadline: .now() + timeout) { once() }
     }
 
-    func using(_ agent: String) {
-        driver = agent
+    func using(_ agent: String, _ what: String = "is using this page") {
+        if driver != agent { pointer = nil }
+        driver = agent; doing = what
         idle?.cancel()
-        let w = DispatchWorkItem { [weak self] in self?.driver = nil }
+        let w = DispatchWorkItem { [weak self] in self?.driver = nil; self?.pointer = nil }
         idle = w
         DispatchQueue.main.asyncAfter(deadline: .now() + 4, execute: w)
     }
@@ -159,10 +162,19 @@ enum Browser {
         }
     }
 
+    /// What was clicked or typed into, and where: the model's pointer moves there.
+    private static func point(_ v: Any?, on tab: BrowserTab) -> String? {
+        guard let a = v as? [Any], a.count == 3, let what = a[0] as? String else { return nil }
+        if let x = (a[1] as? NSNumber)?.doubleValue, let y = (a[2] as? NSNumber)?.doubleValue { tab.pointer = CGPoint(x: x, y: y) }
+        return what
+    }
+
     /// One tool call from a model in chat `s`.
     static func call(_ name: String, _ input: [String: Any], in s: Session, done: @escaping (ToolResult) -> Void) {
         let tab = tab(for: s)
-        tab.using(s.provider.agent)
+        tab.using(s.who, ["navigate": "is opening a page", "read_page": "is reading the page", "find": "is looking for something", "click": "is clicking",
+                          "type": "is typing", "press_key": "is pressing a key", "scroll": "is scrolling", "screenshot": "is taking a picture"][name] ?? "is using this page")
+        if ["navigate", "scroll"].contains(name) { tab.pointer = nil }
         // The panel stays as you left it: the chat shows a card, and you open the page when you want it.
         let finish = done
         let done: (ToolResult) -> Void = { r in snapshot(tab, for: s.id) { finish(r) } }
@@ -183,9 +195,9 @@ enum Browser {
                 done(err != nil ? .fail(err!) : ToolResult(text: t.isEmpty ? "Nothing on the page matches “\(str("query"))”." : t))
             }
         case "click":
-            js(tab, "const e = H.get(ref, text); if (!e) return null; e.scrollIntoView({block: 'center'}); e.focus && e.focus(); e.click(); return H.role(e) + ' \"' + H.label(e) + '\"';",
+            js(tab, "const e = H.get(ref, text); if (!e) return null; e.scrollIntoView({block: 'center'}); e.focus && e.focus(); const b = e.getBoundingClientRect(), what = H.role(e) + ' \"' + H.label(e) + '\"'; e.click(); return [what, b.x + b.width / 2, b.y + b.height / 2];",
                ["ref": str("ref"), "text": str("text")]) { v, err in
-                guard let what = v as? String else { return done(.fail(err ?? "Nothing on the page matches that. Use read_page or find for refs.")) }
+                guard let what = point(v, on: tab) else { return done(.fail(err ?? "Nothing on the page matches that. Use read_page or find for refs.")) }
                 settle { summary(tab, chars: 1200) { done(ToolResult(text: "Clicked \(what).\n\n" + $0)) } }
             }
         case "type":
@@ -196,9 +208,10 @@ enum Browser {
                   Object.getOwnPropertyDescriptor(proto, 'value').set.call(e, text); }
                 e.dispatchEvent(new Event('input', {bubbles: true})); e.dispatchEvent(new Event('change', {bubbles: true}));
                 if (submit) { e.dispatchEvent(new KeyboardEvent('keydown', {key: 'Enter', bubbles: true})); if (e.form) e.form.requestSubmit ? e.form.requestSubmit() : e.form.submit(); }
-                return H.role(e) + ' "' + H.label(e) + '"';
+                const b = e.getBoundingClientRect();
+                return [H.role(e) + ' "' + H.label(e) + '"', b.x + Math.min(b.width / 2, 120), b.y + b.height / 2];
                 """, ["ref": str("ref"), "label": str("label"), "text": str("text"), "submit": input["submit"] as? Bool ?? false]) { v, err in
-                guard let what = v as? String else { return done(.fail(err ?? "No field to type into. Use read_page or find for refs.")) }
+                guard let what = point(v, on: tab) else { return done(.fail(err ?? "No field to type into. Use read_page or find for refs.")) }
                 settle { summary(tab, chars: 800) { done(ToolResult(text: "Typed into \(what).\n\n" + $0)) } }
             }
         case "press_key":
@@ -244,7 +257,8 @@ struct BrowserPane: View {
                 TextField("Address or search", text: $address.value)
                     .textFieldStyle(.plain).font(Fonts.small).foregroundStyle(Palette.text)
                     .padding(.horizontal, 8).frame(height: 28)
-                    .background(Palette.surface2, in: RoundedRectangle(cornerRadius: 6))
+                    .background(Palette.surface, in: RoundedRectangle(cornerRadius: 6))
+                    .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Palette.border))
                     .onSubmit { tab.open(address.value) }
                 icon("arrow.up.right.square", on: !tab.url.isEmpty, help: "Open in your browser") { if let u = URL(string: tab.url) { NSWorkspace.shared.open(u) } }
             }
@@ -252,6 +266,20 @@ struct BrowserPane: View {
             .onAppear { address.value = tab.url }
             .onChange(of: tab.url) { address.value = tab.url }
             Rectangle().fill(Palette.border).frame(height: 1)
+            // While a model uses the page: who, what it's doing, and a way to take it back.
+            if let who = tab.driver {
+                HStack(spacing: 8) {
+                    Spinner(tint: session.provider.tint)
+                    ModelName(name: who, provider: session.provider)
+                    Text(tab.doing).font(Fonts.panel).foregroundStyle(Palette.reading).lineLimit(1)
+                    Spacer(minLength: 8)
+                    SecondaryButton(label: "Take over", icon: "hand.raised") { model.stop(session) }
+                        .help("Stops \(who) so you can use the page")
+                }
+                .padding(.leading, 14).padding(.trailing, 8).frame(height: 44)
+                .background(session.provider.soft)
+                .transition(.opacity)
+            }
             ZStack(alignment: .bottom) {
                 if tab.url.isEmpty && !tab.loading {
                     VStack(spacing: 8) {
@@ -262,19 +290,23 @@ struct BrowserPane: View {
                     .padding(24).frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
                 WebHost(web: tab.web).opacity(tab.url.isEmpty && !tab.loading ? 0 : 1)
-                if let who = tab.driver {
-                    HStack(spacing: 8) {
-                        Avatar(provider: session.provider, size: 16)
-                        Text("\(who) is using this page").font(Fonts.smallStrong).foregroundStyle(Palette.text)
-                        Button("Stop") { model.stop(session) }.buttonStyle(.plain).font(Fonts.smallStrong).foregroundStyle(Palette.accent)
+            }
+            .overlay(alignment: .topLeading) {
+                if let who = tab.driver, let p = tab.pointer {
+                    VStack(alignment: .leading, spacing: 0) {
+                        Image(systemName: "cursorarrow").font(.system(size: 16)).foregroundStyle(session.provider.tint)
+                        Text(who).font(Fonts.smallStrong).foregroundStyle(session.provider.tint)
+                            .padding(.horizontal, 8).frame(height: 20)
+                            .background(session.provider.soft, in: RoundedRectangle(cornerRadius: 6)).padding(.leading, 10)
                     }
-                    .padding(.horizontal, 12).padding(.vertical, 6)
-                    .background(Palette.surface2, in: Capsule())
-                    .overlay(Capsule().strokeBorder(Palette.borderStrong))
-                    .padding(.bottom, 16)
+                    .offset(x: p.x, y: p.y).allowsHitTesting(false)
+                    .animation(Motion.settle, value: p)
                 }
             }
+            .clipped()
+            .overlay { if tab.driver != nil { Rectangle().strokeBorder(session.provider.tint, lineWidth: 2).allowsHitTesting(false) } }
         }
+        .animation(Motion.settle, value: tab.driver)
     }
 
     private func icon(_ name: String, on: Bool, help: String, _ action: @escaping () -> Void) -> some View {

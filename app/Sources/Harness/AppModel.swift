@@ -26,8 +26,9 @@ final class AppModel {
         didSet { UserDefaults.standard.set(showDetails, forKey: "showDetails") }
     }
 
-    @ObservationIgnored private let dir: URL
+    @ObservationIgnored let dir: URL
     @ObservationIgnored let scratch: URL
+    @ObservationIgnored var closing = false                            // quitting: nothing new starts
     @ObservationIgnored var reviewers: [UUID: any ModelEngine] = [:]   // running reviews, by review id
 
     var selected: Session? { sessions.first { $0.id == selectedId } }
@@ -53,20 +54,28 @@ final class AppModel {
     /// Opens a page of the side panel: Browser, Terminal or Changes.
     func openPanel(_ tab: PanelTab) { showDetails = true; panelTab = tab }
     var changesFile: String?                  // the file open in Changes
-    var staleReload: [UUID: Date] = [:]       // when each chat last restarted Claude to pick up sign-ins
     var grokCommands: [SlashCommand] = []     // Grok's commands and skills, as Grok Build lists them
     /// A company's plan limits, when its tool reports them (Grok Build doesn't, outside its own app).
-    func usage(for p: Provider) -> Usage? { p == .openai ? gptUsage : p == .claude ? claudeUsage : grokUsage }
+    func usage(for p: Provider) -> Usage? { (p == .openai ? gptUsage : p == .claude ? claudeUsage : grokUsage)?.holding() }
+    /// How the last look at each plan went, so a limit that can't be read says why instead of showing old numbers as new.
+    var limitReads: [Provider: LimitRead] = [:]
+
+    /// Keeps numbers that were really read; anything else only changes what we say about them.
+    func took(_ r: LimitRead, for p: Provider) {
+        limitReads[p] = r
+        guard let u = r.usage else { return }
+        switch p { case .claude: claudeUsage = u; case .openai: gptUsage = u; case .grok: grokUsage = u }
+        if let d = try? JSONEncoder().encode(u) { UserDefaults.standard.set(d, forKey: p == .openai ? "gptUsage" : p == .grok ? "grokUsage" : "claudeUsage") }
+    }
 
     /// Reads each plan's limits from its own tool. At launch, when you come back to the app, and every
     /// 5 minutes while it's open; never more than once a minute.
     func refreshLimits(force: Bool = false) {
         guard force || Date().timeIntervalSince(limitsRead) > 60 else { return }
         limitsRead = Date()
-        func keep(_ u: Usage, _ key: String) { if let d = try? JSONEncoder().encode(u) { UserDefaults.standard.set(d, forKey: key) } }
-        Limits.claude { [weak self] u in guard u.fiveHour != nil || u.weekly != nil else { return }; self?.claudeUsage = u; keep(u, "claudeUsage") }
-        Limits.gpt { [weak self] u in guard u.fiveHour != nil || u.weekly != nil else { return }; self?.gptUsage = u; keep(u, "gptUsage") }
-        Limits.grok { [weak self] u in guard u.weekly != nil else { return }; self?.grokUsage = u; keep(u, "grokUsage") }
+        Limits.claude { [weak self] in self?.took($0, for: .claude) }
+        Limits.gpt { [weak self] in self?.took($0, for: .openai) }
+        Limits.grok { [weak self] in self?.took($0, for: .grok) }
     }
     func commands(for p: Provider) -> [SlashCommand] { p == .openai ? gptCommands : p == .grok ? grokCommands : commands }
 
@@ -90,15 +99,15 @@ final class AppModel {
         }
         load()
         loadSchedules()
+        Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in MainActor.assumeIsolated { self?.keepDrafts() } }
         if ProcessInfo.processInfo.environment["HARNESS_NO_LIMITS"] == nil {
             refreshLimits(force: true)
             Timer.scheduledTimer(withTimeInterval: 300, repeats: true) { [weak self] _ in
                 MainActor.assumeIsolated { if NSApp.isActive { self?.refreshLimits() } }
             }
         }
-        // Back from the browser: a connection signed in elsewhere reaches Claude when it next starts.
         NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.reloadStaleConnections(); self?.refreshLimits() }
+            MainActor.assumeIsolated { self?.refreshLimits() }
         }
     }
 
@@ -107,19 +116,17 @@ final class AppModel {
     private func load() {
         let files = (try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? []
         sessions = files.filter { $0.pathExtension == "json" }
-            .compactMap { try? JSONDecoder().decode(SessionRecord.self, from: Data(contentsOf: $0)) }
+            .compactMap { Store.shared.read(SessionRecord.self, from: $0) }
             .map(Session.init(record:))
             .sorted { $0.updated > $1.updated }
         selectedId = sessions.first?.id
+        pickUpUnfinished()
     }
 
     /// Writes the chat off the main thread, in order, so a long chat never stalls the window.
     func save(_ s: Session) {
         let url = dir.appendingPathComponent("\(s.id.uuidString).json")
-        let record = s.record
-        Self.saveQueue.async {
-            if let data = try? JSONEncoder().encode(record) { try? data.write(to: url, options: .atomic) }
-        }
+        Store.shared.save(s.record, to: url)
     }
     static let saveQueue = DispatchQueue(label: "harness.save", qos: .utility)
 
@@ -158,7 +165,8 @@ final class AppModel {
         s.engine?.shutdown()
         s.engines.values.forEach { $0.shutdown() }
         let url = dir.appendingPathComponent("\(s.id.uuidString).json")
-        Self.saveQueue.async { try? FileManager.default.removeItem(at: url) }   // after any save still queued
+        Store.shared.remove(url)   // after any save still queued
+        Store.shared.remove(draftFile(s))
         sessions.removeAll { $0.id == s.id }
         if selectedId == s.id { selectedId = sessions.first?.id }
     }
@@ -189,24 +197,19 @@ final class AppModel {
             count(reads, "file read", "files read"), count(edits, "file edit", "file edits"),
             count(webs, "web search", "web searches"),
         ].compactMap { $0 }
-        var left: [String?] = [
-            commands > 0 ? "full command output" : nil,
-            reads > 0 ? "file contents \(whose) read" : nil,
-            webs > 0 ? "web page contents" : nil,
-            count(steps.filter { $0.image != nil }.count, "screenshot", "screenshots"),
+        // Only what could matter. A model's private thinking never goes to another, and files, pictures and
+        // pages go along as paths and links it can open, so none of those count as left behind.
+        let cut = others.filter(\.cutShort)
+        let left: [String?] = [
+            cut.isEmpty ? nil : "the full output of some commands \(whose) ran",
         ]
-        for agent in from {
-            let secs = others.filter { $0.agent == agent }.compactMap(\.thoughtSeconds).reduce(0, +)
-            if secs > 0 { left.append("\(agent)’s thinking (\(secs < 60 ? "\(secs)s" : "\(secs / 60) min"))") }
-        }
-        left.append(count(carried.filter { $0.author == .you }.flatMap { $0.files ?? [] }.count, "file you attached", "files you attached"))
-        return Handoff(from: from, messages: carried.count, tokens: sent.utf8.count / 4, left: left.compactMap { $0 }, work: work.isEmpty ? nil : work, sent: sent)
+        return Handoff(from: from, messages: carried.count, tokens: sent.utf8.count / 4, left: left.compactMap { $0 }, work: work.isEmpty ? nil : work, sent: sent, about: cut.isEmpty ? nil : cut.map(\.id))
     }
 
     static func transcript(_ s: Session, lost: Bool = false) -> String {
         let lines = s.messages.dropLast().compactMap { m -> String? in
             switch m.author {
-            case .you: return "User: \(m.forModel)"
+            case .you: return "User: \(m.forModel)" + m.attachedLine
             case .claude: return "\(m.modelName ?? "Assistant"): \(m.text)" + (m.toolWork.map { "\n" + $0 } ?? "")
             case .notice: return nil
             }
@@ -234,7 +237,7 @@ final class AppModel {
         for m in s.messages {
             switch m.author {
             case .you: out += "\n**You**\n\n\(m.text)\n"
-            case .claude: out += "\n**\(m.modelName ?? s.provider.agent)**\n\n\(m.text)\n"
+            case .claude: out += "\n**\(m.modelName ?? s.who)**\n\n\(m.text)\n"
             case .notice: out += "\n_\(m.text)_\n"
             }
         }
@@ -275,8 +278,18 @@ final class AppModel {
     /// Quitting mid-reply keeps what came in so far, marked Stopped, instead of losing it.
     func shutdownAll() {
         // Messages still waiting are saved with the chat and wait for you next time.
-        for s in sessions where s.isWorking { finish(s, error: nil, stopped: true) }
-        sessions.forEach { $0.engine?.shutdown(); $0.engines.values.forEach { $0.shutdown() } }
+        closing = true
+        for s in sessions {
+            for i in s.queued.indices { s.queued[i].held = true }
+            if s.isWorking { finish(s, error: Trouble.closedWords) }
+        }
+        // Every tool this app started goes with it, so none is left running on its own.
+        for s in sessions {
+            s.engine?.shutdown()
+            (Array(s.engines.values) + Array(s.guestEngines.values) + s.sideRuns.compactMap(\.engine)).forEach { $0.shutdown() }
+        }
+        reviewers.values.forEach { $0.shutdown() }
+        MainActor.assumeIsolated { Terminals.closeAll() }
     }
 
     // MARK: Turns
@@ -373,10 +386,84 @@ final class AppModel {
         send(text, in: s)
     }
 
+    /// Your message as it goes in the chat, and who it replies to: a reply carries what it quotes, and in a
+    /// collaboration it goes to whoever said it.
+    private func compose(_ text: String, _ files: [URL], in s: Session) -> (ChatMessage, UUID?) {
+        var mine = ChatMessage(author: .you, text: text, files: files.isEmpty ? nil : files.map(\.path))
+        var to: UUID?
+        if let id = s.replying, let quoted = s.messages.first(where: { $0.id == id }) {
+            mine.replyTo = id
+            mine.quote = quoted.text
+            mine.quoteWho = quoted.author == .you ? "your own" : quoted.agent
+            if s.isCollab, let sp = quoted.speaker { to = s.members.first { $0.model == sp && !$0.once }?.id }
+        }
+        return (mine, to)
+    }
+
+    /// Something you send while a model works goes to it right away, as talking to someone mid-task does:
+    /// it reads it between steps and takes it from there. False when it has to wait: it's for another
+    /// member, it's a command, it changes roles, or the tool can't take messages mid-reply.
+    func steer(_ text: String, _ files: [URL], in s: Session, keep: Bool = false) -> Bool {
+        guard !s.stopping, !text.hasPrefix("/"), let e = s.engine, e.canSteer else { return false }
+        let (composed, replyTo) = compose(text, files, in: s)
+        if s.isCollab {
+            if let replyTo, replyTo != s.speaker { return false }
+            if replyTo == nil, let t = s.target, t != s.speaker { return false }
+            if text.range(of: #"@everyone\b"#, options: [.regularExpression, .caseInsensitive]) != nil || !Self.roles(in: text, for: s).isEmpty { return false }
+        }
+        if !Self.openingTags(text).isEmpty {
+            let me = s.current?.tags ?? [s.who, ModelChoice.family(s.model), s.provider.agent, s.provider.name]
+            guard Member.tagged(me, in: Self.openingTags(text)) else { return false }
+        }
+        splitLive(s)
+        var mine = composed
+        mine.heard = false
+        s.messages.append(mine)
+        s.replying = nil
+        if !keep { s.attachments = [] }
+        s.hops = 0
+        s.updated = Date()
+        save(s)
+        e.steer(mine.forModel, attachments: files) { [weak self, weak s] heard in
+            guard let self, let s, let i = s.messages.firstIndex(where: { $0.id == mine.id }) else { return }
+            if heard { s.messages[i].heard = true; self.save(s); return }
+            // The reply ended just before this reached it: send it the usual way.
+            s.messages.remove(at: i)
+            if s.isWorking { s.queued.insert(QueuedMessage(text: text, files: files.isEmpty ? nil : files.map(\.path)), at: 0); self.save(s) }
+            else { self.send(text, in: s, files: files) }
+        }
+        return true
+    }
+
+    /// What the model has said and done so far becomes its own message, so yours shows where you sent it.
+    private func splitLive(_ s: Session) {
+        flushLive(s)
+        endThinking(s)
+        let done = s.liveSteps.filter(\.done), still = s.liveSteps.filter { !$0.done }
+        let (text, saved, forgot) = SharedMemory.take(s.live.trimmingCharacters(in: .whitespacesAndNewlines))
+        guard !text.isEmpty || !done.isEmpty else { return }
+        for f in forgot { SharedMemory.shared.forget(f) }
+        for f in saved { SharedMemory.shared.add(f, by: s.who) }
+        let thinking = s.liveThinking.trimmingCharacters(in: .whitespacesAndNewlines)
+        var m = ChatMessage(author: .claude, text: text, modelName: s.liveModelName ?? ModelChoice.displayName(nil, fallback: s.model),
+                            steps: done.isEmpty ? nil : done, thoughtSeconds: s.thoughtSeconds > 0 ? s.thoughtSeconds : nil,
+                            thinking: thinking.isEmpty ? nil : thinking, speaker: s.members.isEmpty ? nil : s.model,
+                            role: s.current.map { $0.once ? "Asked once" : $0.role.name })
+        m.part = true
+        if !saved.isEmpty { m.memories = saved }
+        m.handoff = s.pendingHandoff
+        s.pendingHandoff = nil
+        if s.plan?.phase == .running { m.step = s.plan?.steps.first { $0.state == .working && $0.owner == s.speaker }?.id }
+        s.messages.append(m)
+        s.live = ""; s.liveThinking = ""; s.thoughtSeconds = 0; s.stepSinceText = false
+        s.liveSteps = still.map { var st = $0; st.at = 0; return st }
+    }
+
     func send(_ text: String, in s: Session, files waited: [URL]? = nil) {
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let files = waited ?? s.attachments
         guard !text.isEmpty || !files.isEmpty else { return }
+        if s.isWorking, steer(text, files, in: s, keep: waited != nil) { return }
         if s.isWorking {
             // It waits with its own files, so they go with it and not with whatever you type next.
             s.queued.append(QueuedMessage(text: text, files: files.isEmpty ? nil : files.map(\.path)))
@@ -385,21 +472,15 @@ final class AppModel {
             return
         }
         if s.messages.isEmpty && !s.titled { s.title = Self.title(from: text) }   // a scheduled task keeps its own name
-        var mine = ChatMessage(author: .you, text: text, files: files.isEmpty ? nil : files.map(\.path))
-        // A reply carries what it quotes; in a collaboration it goes to whoever said it.
-        var replyTarget: UUID?
-        if let id = s.replying, let quoted = s.messages.first(where: { $0.id == id }) {
-            mine.replyTo = id
-            mine.quote = quoted.text
-            mine.quoteWho = quoted.author == .you ? "your own" : quoted.speaker.map { Provider.of($0).agent } ?? s.provider.agent
-            if s.isCollab, let sp = quoted.speaker { replyTarget = s.members.first { $0.model == sp && !$0.once }?.id }
-        }
+        let (mine, replyTarget) = compose(text, files, in: s)
         s.replying = nil
         s.messages.append(mine)
         if waited == nil { s.attachments = [] }
         s.updated = Date()
+        s.owed = []; s.waiting = []; s.covered = []; s.covering = nil
         moveToTop(s)
         s.state = .working(since: Date(), activity: "Working it out")
+        s.meter = Meter(ready: s.engine?.sessionId != nil)
         s.live = ""; s.pendingText = ""; s.pendingTokens = 0
         s.liveSteps = []
         s.liveThinking = ""
@@ -416,6 +497,7 @@ final class AppModel {
         }
         // A collaboration: whoever is up answers, one at a time, each with what it hasn't seen.
         askOnceIfNamed(text, in: s)
+        takeRoles(from: text, in: s)
         if !s.members.isEmpty {
             let guests = s.members.filter(\.once).map(\.id)
             let named = order(for: text, in: s)
@@ -437,11 +519,13 @@ final class AppModel {
             outgoing = missed + "\n\n" + mine.forModel
             s.pendingHandoff = Self.handoff(s.messages[min(seen, s.messages.count - 1)..<(s.messages.count - 1)], sent: missed)
         }
+        if let rest = rest(for: s.model, in: s) { outgoing = rest + "\n\n" + outgoing }
         // Your files are saved first, so an agent's edits can always be undone.
-        checkpointThen(s, who: "Before \(s.provider.agent)", what: text) { [weak self] in
+        checkpointThen(s, who: "Before \(s.who)", what: text) { [weak self] in
             guard let self, s.isWorking else { return }
             do {
                 try self.engine(for: s).send(outgoing, attachments: files)
+                s.meter?.handed = Date()
             } catch {
                 self.finish(s, error: error.localizedDescription)
             }
@@ -494,7 +578,7 @@ final class AppModel {
         guard s.isWorking else { return }
         s.stopping = true
         s.queued.removeAll()
-        s.turns.removeAll()
+        s.turns.removeAll(); s.owed = []; s.waiting = []
         s.engine?.stop()
     }
 
@@ -551,7 +635,8 @@ final class AppModel {
     static let timeline = ProcessInfo.processInfo.environment["HARNESS_TIMELINE"] != nil
     @ObservationIgnored private var marked: Set<String> = []
 
-    private func handle(_ events: [EngineEvent], in s: Session) {
+    func handle(_ events: [EngineEvent], in s: Session) {
+        s.meter?.saw(events)
         if Self.timeline, case let .working(since, _) = s.state {
             for e in events {
                 let k: String? = switch e {
@@ -600,23 +685,31 @@ final class AppModel {
                 s.claudeSessionId = id
                 s.engine?.sessionId = id
                 s.liveModelName = ModelChoice.displayName(model, fallback: s.model)
+                ModelChoice.learn(s.model, is: model)
             case let .activity(label):
                 if case let .working(since, _) = s.state { s.state = .working(since: since, activity: label) }
             case .textBlock:
                 if !s.live.isEmpty && !s.live.hasSuffix("\n\n") { s.live += "\n\n" }
             case let .text(t):
                 s.live += Self.afterSteps(t, in: s)
+            case let .dropText(t):
+                if s.live.hasSuffix(t) {
+                    s.live.removeLast(t.count)
+                    while s.live.hasSuffix("\n") { s.live.removeLast() }
+                }
             case let .tokens(n):
                 s.liveTokens += n
             case let .usage(u):
-                let key = s.provider == .openai ? "gptUsage" : s.provider == .grok ? "grokUsage" : "claudeUsage"
-                if s.provider == .openai { gptUsage = u } else if s.provider == .grok { grokUsage = u } else { claudeUsage = u }
-                if let data = try? JSONEncoder().encode(u) { UserDefaults.standard.set(data, forKey: key) }
+                // A reply may mention only one of the two windows; the other one still holds.
+                let had = usage(for: s.provider); var u = u; u.at = Date()
+                if u.weekly == nil { u.weekly = had?.weekly; u.weeklyResets = had?.weeklyResets }
+                if u.fiveHour == nil { u.fiveHour = had?.fiveHour; u.fiveHourResets = had?.fiveHourResets }
+                took(.known(u), for: s.provider)
             case let .approval(a):
                 if s.allowedThisSession.contains(s.allowKey(a.tool)) { s.engine?.answer(a, allow: true) }
                 else {
                     s.approvals.append(a)
-                    waiting(s, "\(s.provider.agent) wants to " + (a.tool == "Bash" ? "run: " : ["Edit", "Write", "MultiEdit"].contains(a.tool) ? "edit " : "use \(a.tool): ") + a.summary)
+                    waiting(s, "\(s.who) needs your OK", "It wants to \(a.plain)")
                     if case let .working(since, _) = s.state { s.state = .working(since: since, activity: "Waiting for you") }
                     if selectedId != s.id { s.unread = true }
                 }
@@ -626,7 +719,18 @@ final class AppModel {
                 s.plans.removeAll { $0.id == id }
             case let .notice(text, warn, key):
                 // One line per kind: a newer retry replaces the last one instead of piling up.
-                if let i = s.notices[key], let m = s.messages.firstIndex(where: { $0.id == i }) {
+                // Only while nothing has been said since: an old line further up is history.
+                if key == "compact" {
+                    switch s.engine {
+                    case let e as ClaudeEngine: e.briefing.compacted(e.sessionId, rewrites: true)
+                    case let e as CodexEngine: e.briefing.compacted(e.sessionId, rewrites: false)
+                    case let e as GrokEngine: e.briefing.compacted(e.sessionId, rewrites: false)
+                    default: break
+                    }
+                }
+                let text = key == "compact" && s.isCollab ? "\(s.who) · " + text : text
+                if let i = s.notices[key], let m = s.messages.firstIndex(where: { $0.id == i }),
+                   s.messages[(m + 1)...].allSatisfy({ $0.author == .notice }) {
                     s.messages[m].text = text
                 } else {
                     let n = ChatMessage(author: .notice, text: text, warn: warn)
@@ -638,7 +742,7 @@ final class AppModel {
             case .lostThread:
                 // Said plainly, not hidden: the new thread has the chat so far, but not the tool work behind it.
                 s.claudeSessionId = nil
-                s.messages.append(ChatMessage(author: .notice, text: "\(s.provider.agent) couldn’t pick up its earlier thread · it started a new one with the chat so far", warn: true))
+                s.messages.append(ChatMessage(author: .notice, text: "\(s.who) couldn’t pick up its earlier thread · it started a new one with the chat so far", warn: true))
             case let .commands(list) where s.provider == .openai:
                 gptCommands = list
             case let .commands(list) where s.provider == .grok:
@@ -652,12 +756,12 @@ final class AppModel {
             case let .question(q):
                 s.questions.append(q)
                 reportForQuestion(q, in: s)
-                waiting(s, "\(s.provider.agent) has a question for you")
+                waiting(s, "\(s.who) has a question for you", q.items.first?.question ?? "")
                 if case let .working(since, _) = s.state { s.state = .working(since: since, activity: "Waiting for your answer") }
                 if selectedId != s.id { s.unread = true }
             case let .plan(p):
                 s.plans.append(p)
-                waiting(s, "\(s.provider.agent) has a plan for you to check")
+                waiting(s, "\(s.who) has a plan for you to check", "")
                 if case let .working(since, _) = s.state { s.state = .working(since: since, activity: "Plan ready") }
                 if selectedId != s.id { s.unread = true }
             case let .setup(info):
@@ -701,8 +805,8 @@ final class AppModel {
             case let .turnDone(error):
                 finish(s, error: s.stopping ? nil : error, stopped: s.stopping)
             case .exited:
-                // The process ended mid-turn: a stop, or a crash.
-                if s.isWorking { finish(s, error: nil, stopped: true) }
+                // The process ended mid-turn: your stop, or it closed on its own, which isn't the same thing.
+                if s.isWorking { finish(s, error: s.stopping ? nil : "\(s.provider.name) closed unexpectedly.", stopped: s.stopping) }
             }
         }
     }
@@ -736,9 +840,12 @@ final class AppModel {
             s.liveSteps[i].at = min(text.count, SharedMemory.take(trimmed).0.count)
         }
         s.stepSinceText = false
+        // It knows what it just saved or dropped, so that isn't news to it.
+        let knew = !(saved.isEmpty && forgot.isEmpty) && Told.isCurrent(s.claudeSessionId)
         for f in forgot { SharedMemory.shared.forget(f) }
         let project = s.folder.standardizedFileURL == scratch.standardizedFileURL ? "" : " · " + s.folder.lastPathComponent
-        for f in saved { SharedMemory.shared.add(f, by: Provider.of(s.model).agent + project) }
+        for f in saved { SharedMemory.shared.add(f, by: s.who + project) }
+        if knew, let id = s.claudeSessionId { Told.store(id, Told.now()) }
         endThinking(s)
         if !text.isEmpty || error != nil || stopped || !s.liveSteps.isEmpty {
             let thinking = s.liveThinking.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -753,8 +860,13 @@ final class AppModel {
             s.messages[s.messages.count - 1].tokens = s.turnTokens
             s.messages[s.messages.count - 1].handoff = s.pendingHandoff
             s.messages[s.messages.count - 1].mark = s.pendingMark
+            noteLimit(s.messages[s.messages.count - 1].id, in: s)
+            if let m = s.meter { Readings.add(m.reading(s, s.messages.last, outcome: stopped ? "stopped" : error.map { "\(Trouble.of($0))" } ?? "done")) }
+            if error != nil { coverIfAllowed(s.messages[s.messages.count - 1].id, in: s) }
         }
+        for i in s.messages.indices where s.messages[i].heard == false { s.messages[i].heard = nil }
         s.turnTokens = nil
+        s.meter = nil
         s.pendingHandoff = nil
         s.live = ""
         s.liveSteps = []
@@ -766,17 +878,20 @@ final class AppModel {
         s.questions = []
         s.plans = []
         s.updated = Date()
-        if !s.titled, error == nil, !text.isEmpty, let ask = s.messages.last(where: { $0.author == .you })?.text {
+        Store.shared.remove(draftFile(s))
+        if !s.titled, !closing, error == nil, !text.isEmpty, let ask = s.messages.last(where: { $0.author == .you })?.text {
             s.titled = true
-            Titler.make(question: ask, answer: text, folder: scratch) { [weak self, weak s] title in
-                guard let self, let s, let title else { return }
-                s.title = title
+            Titler.make(question: ask, answer: text, folder: scratch) { [weak self, weak s] title, use in
+                guard let self, let s else { return }
+                s.background = (s.background ?? TokenUse()) + use
+                if let title { s.title = title }
                 self.save(s)
             }
         }
         if selectedId != s.id || !NSApp.isActive { s.unread = selectedId != s.id }
         checkInEnded(s, error: error, stopped: stopped)
         if !s.members.isEmpty { turnEnded(s, stopped: stopped, failed: error != nil) }
+        if closing { save(s); return }
         if !s.isWorking { summarize(s) }
         save(s)
         if s.isWorking { return }   // the next member has started
@@ -823,18 +938,6 @@ final class AppModel {
 // MARK: Signing in to connections
 
 extension AppModel {
-    /// Chats that still list a connection as needing sign-in restart Claude before their next message,
-    /// so a sign-in finished anywhere (browser, Terminal, Claude's own app) shows up.
-    func reloadStaleConnections() {
-        for s in sessions where s.setup?.connections.contains(where: { $0.status == "needs-auth" }) == true
-            && Date().timeIntervalSince(staleReload[s.id] ?? .distantPast) > 300 {
-            staleReload[s.id] = Date()
-            for e in ([s.engine].compactMap { $0 } + Array(s.engines.values)) {
-                (e as? ClaudeEngine)?.restartBeforeNextMessage = true
-            }
-        }
-    }
-
     /// Runs Claude Code's own `claude mcp login`, which opens the sign-in page in the browser and
     /// waits for it. Once done, Claude's processes in this session restart idle so the next reply has it.
     func signIn(_ server: String, in s: Session) {
@@ -885,24 +988,32 @@ extension AppModel {
     /// Rewrites the chat's summary once a reply (or a round of replies) is done.
     func summarize(_ s: Session) {
         let count = s.messages.count
-        guard !s.summarizing, s.messages.contains(where: { $0.author == .claude }), count > (s.summary?.messages ?? 0) else { return }
-        s.summarizing = true
+        guard s.messages.contains(where: { $0.author == .claude }), count != (s.summary?.messages ?? 0) else { return }
+        // One at a time; what happened meanwhile gets its own go when this one is back.
+        guard !s.summarizing else { s.summarizeAgain = true; return }
+        s.summarizing = true; s.summarizeAgain = false
         let lines = s.messages.suffix(30).compactMap { m -> String? in
             switch m.author {
             case .you: return "User: \(m.text.prefix(600))"
             case .claude:
-                let who = m.speaker.map { Provider.of($0).agent } ?? s.provider.agent
+                let who = m.agent
                 let did = (m.steps ?? []).filter { [.edit, .command, .web, .search].contains($0.kind) }.prefix(8).map(\.title)
-                return "\(who)\(m.role.map { " (\($0))" } ?? ""): \(m.text.prefix(900))" + (did.isEmpty ? "" : "\n  [did: \(did.joined(separator: "; "))]")
+                // The end of a reply says how it turned out, so both ends are kept.
+                let said = m.text.count <= 1400 ? m.text : "\(m.text.prefix(400)) […] \(m.text.suffix(1000))"
+                let end = m.stopped ? " [stopped before it finished]" : m.error.map { " [didn’t finish: \($0.prefix(160))]" } ?? ""
+                return "\(who)\(m.role.map { " (\($0))" } ?? ""):" + end + (did.isEmpty ? "" : " [did: \(did.map { String($0.prefix(120)) }.joined(separator: "; "))]") + " \(said)"
             case .notice: return nil
             }
         }
-        Titler.summary(of: String(lines.joined(separator: "\n").suffix(9000)), folder: scratch) { [weak self, weak s] out in
+        Titler.summary(of: String(lines.joined(separator: "\n").suffix(9000)), folder: scratch) { [weak self, weak s] out, use in
             guard let self, let s else { return }
             s.summarizing = false
-            guard let out else { return }
-            s.summary = Summary(text: out.0, done: out.1, at: Date(), messages: count)
-            self.save(s)
+            s.background = (s.background ?? TokenUse()) + use
+            if let out {
+                s.summary = Summary(text: out.0, done: out.1, at: Date(), messages: count)
+                self.save(s)
+            }
+            if s.summarizeAgain, !s.isWorking { self.summarize(s) }
         }
     }
 }

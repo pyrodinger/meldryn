@@ -5,7 +5,7 @@ struct ChatView: View {
     /// What happens to a waiting message next.
     static func queuedLabel(_ i: Int, _ q: QueuedMessage, in s: Session) -> String {
         if i > 0 { return "Sends after the one above" }
-        return q.held == true ? "Not sent · Meldryn closed first" : "Sends when \(s.provider.agent) finishes"
+        return q.held == true ? "Not sent · Meldryn closed first" : "\(s.who) gets this when it finishes"
     }
 
     @Environment(AppModel.self) private var model
@@ -14,13 +14,16 @@ struct ChatView: View {
     var body: some View {
         VStack(spacing: 0) {
             Header(session: session)
-            if session.messages.isEmpty && !session.isWorking {
-                EmptyChat(provider: session.provider).frame(maxWidth: .infinity, maxHeight: .infinity)
+            let empty = session.messages.isEmpty && !session.isWorking
+            if empty {
+                Text("What are we making?").font(Font.custom("Geist", size: 24).weight(.semibold)).foregroundStyle(Palette.text)
+                    .padding(.bottom, 20).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
             } else {
                 Conversation(session: session)
             }
             ToolHintSlot(session: session)
             Composer(session: session)
+            if empty { Color.clear.frame(maxWidth: .infinity, maxHeight: .infinity) }
         }
         .frame(maxWidth: .infinity)
         // File paths in replies open in your editor, at the line when there is one.
@@ -37,46 +40,32 @@ private struct Header: View {
     let session: Session
 
     var body: some View {
-        HStack(spacing: 12) {
-            VStack(alignment: .leading, spacing: 0) {
-                Text(session.title).font(Fonts.title).foregroundStyle(Palette.text).lineLimit(1)
-                Text(folderLabel).font(Fonts.small).foregroundStyle(Palette.text2).lineLimit(1)
+        HStack(spacing: 8) {
+            HStack(spacing: 8) {
+                if session.folder != model.scratch {
+                    Text(session.folder.lastPathComponent).foregroundStyle(Palette.text3).layoutPriority(-1)
+                        .help(session.folder.path)
+                    Image(systemName: "chevron.right").font(.system(size: 9, weight: .semibold)).foregroundStyle(Palette.text3)
+                }
+                Text(session.title).fontWeight(.medium).foregroundStyle(Palette.text)
             }
-            .frame(minWidth: 240, alignment: .leading)   // the title keeps room; member chips shrink to logos first
+            .font(Fonts.panel).lineLimit(1)
+            .frame(minWidth: 160, alignment: .leading)   // the title keeps room; member chips shrink to logos first
             Spacer(minLength: 16)
             MemberChips(session: session).layoutPriority(1)
             Button { model.showDetails.toggle() } label: {
-                Image(systemName: "sidebar.right").font(.system(size: 14))
+                Image(systemName: "sidebar.right").font(.system(size: 13, weight: .medium))
                     .foregroundStyle(model.showDetails ? Palette.text : Palette.text2)
-                    .frame(width: 32, height: 32)
-                    .background(model.showDetails ? Palette.surface2 : .clear, in: RoundedRectangle(cornerRadius: 8))
+                    .frame(width: 28, height: 28)
+                    .background(model.showDetails ? Palette.surface2 : .clear, in: RoundedRectangle(cornerRadius: 6))
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .help(model.showDetails ? "Hide details (⌘I)" : "Show details (⌘I)")
         }
-        .padding(.horizontal, 24)
-        .frame(height: 64)
+        .padding(.leading, 16).padding(.trailing, 12)
+        .frame(height: 48)
         .overlay(alignment: .bottom) { Rectangle().fill(Palette.border).frame(height: 1) }
-    }
-
-    private var folderLabel: String {
-        if session.isCollab {
-            let who = "Collaboration · " + session.members.filter { !$0.once }.map { MemberChips.label($0, in: session) }.joined(separator: ", ")
-            return session.folder == model.scratch ? who + " · no project folder" : who + " · " + session.folder.path
-        }
-        return session.folder == model.scratch ? "One-on-one with \(session.provider.agent) · no project folder" : "One-on-one with \(session.provider.agent) · \(session.folder.path)"
-    }
-}
-
-private struct EmptyChat: View {
-    let provider: Provider
-    var body: some View {
-        VStack(spacing: 12) {
-            Avatar(provider: provider)
-            Text("New session with \(provider.agent)").font(Fonts.bodyStrong).foregroundStyle(Palette.text)
-            Text("Type to start.").font(Fonts.small).foregroundStyle(Palette.text2)
-        }
     }
 }
 
@@ -97,6 +86,19 @@ private struct Conversation: View {
         let q = query.value.trimmingCharacters(in: .whitespaces)
         guard finding.value, !q.isEmpty else { return [] }
         return session.messages.filter { $0.author != .notice && $0.text.localizedCaseInsensitiveContains(q) }.map(\.id)
+    }
+
+    /// More than one model has spoken (or could): replies carry names.
+    private var named: Bool {
+        if session.isCollab { return true }
+        var first: Substring?
+        for m in session.messages where m.author == .claude {
+            if m.role != nil { return true }
+            let who = m.agent.split(separator: " ").first   // "Opus", whichever version
+            if let first, first != who { return true }
+            first = who
+        }
+        return session.isWorking && first != nil && first.map(String.init) != ModelChoice.family(session.model)
     }
 
     private func show(_ i: Int, _ proxy: ScrollViewProxy) {
@@ -143,10 +145,11 @@ private struct Conversation: View {
     var body: some View {
         ScrollViewReader { proxy in
                 ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 24) {
+                    LazyVStack(alignment: .leading, spacing: session.isCollab ? 16 : 24) {
+                        let named = named
                         ForEach(session.messages) { m in
                             teamRow(m, proxy) {
-                            MessageRow(message: m, isLast: m.id == session.messages.last?.id && !session.isWorking,
+                            MessageRow(message: m, named: named, isLast: m.id == session.messages.last?.id && !session.isWorking,
                                        found: finding.value && matches.indices.contains(pick.value) && matches[pick.value] == m.id,
                                        retry: { model.retry(session) },
                                        reply: { session.replying = m.id; NotificationCenter.default.post(name: .focusComposer, object: nil) },
@@ -163,7 +166,8 @@ private struct Conversation: View {
                             .transition(.opacity)
                         }
                         ForEach(session.sideRuns) { r in SideRunCard(session: session, run: r).transition(.opacity) }
-                        if session.isWorking { LiveReply(session: session).transition(.opacity) }
+                        // In a team the message bar says who's working, so the chat waits for the first words.
+                        if session.isWorking, !session.isCollab || LiveReply.started(session) { LiveReply(session: session, named: named).transition(.opacity) }
                         ForEach(session.approvals) { a in ApprovalCard(session: session, approval: a).transition(.opacity) }
                         ForEach(session.questions) { q in QuestionCard(session: session, question: q).transition(.opacity) }
                         ForEach(session.plans) { p in PlanCard(session: session, plan: p).transition(.opacity) }
@@ -177,7 +181,7 @@ private struct Conversation: View {
                             .onReceive(NotificationCenter.default.publisher(for: .scrollChatToEnd)) { _ in toEnd(proxy) }
                     }
                     .animation(Motion.settle, value: shape)
-                    .frame(maxWidth: 720)
+                    .frame(maxWidth: 680)
                     .padding(.horizontal, 24).padding(.top, 24).padding(.bottom, 40)
                     .frame(maxWidth: .infinity)
                     // A short chat fills the window from the top, so there's nothing to scroll.
@@ -188,9 +192,9 @@ private struct Conversation: View {
                     .onChange(of: g.size.height) { _, h in room.value = h } })
                 .scrollIndicators(.hidden)
                 .defaultScrollAnchor(.bottom)
-                // The team's plan stays in sight over the chat while it runs.
+                // The team's plan stays in sight over the chat while it runs. Each plan starts folded, whatever the last one was.
                 .safeAreaInset(edge: .top, spacing: 0) {
-                    VStack(spacing: 0) { CheckInBar(session: session); PlanPin(session: session) }.background(Palette.bg)
+                    VStack(spacing: 0) { CheckInBar(session: session); PlanPin(session: session).id(session.plan?.proposedIn) }.background(Palette.bg)
                         .animation(Motion.settle, value: session.plan?.live)
                 }
                 // Text fades out above the message bar instead of running into it.
@@ -224,7 +228,7 @@ private struct Conversation: View {
         if m.checkIn != nil, m.author == .you {
             CheckInLabel(message: m)
         } else if let p = m.pass {
-            PassLine(message: m, pass: p)
+            PassLine(session: session, message: m, pass: p)
         } else if let r = m.report {
             ReportCard(session: session, message: m, report: r)
         } else if let id = m.step {
@@ -240,10 +244,11 @@ private struct Conversation: View {
     }
 }
 
-/// One-on-one: no name or logo on replies — you know who you're talking to.
+/// One-on-one: the model's name and version sit quietly under its reply.
 /// The time sits quietly under every message; Copy and Retry show on hover.
 struct MessageRow: View, Equatable {
     let message: ChatMessage
+    var named = false         // say who it is above each reply
     let isLast: Bool
     var found = false                  // the message Find in chat is on
     let retry: () -> Void
@@ -253,9 +258,10 @@ struct MessageRow: View, Equatable {
     var branch: (() -> Void)? = nil
     @StateObject private var hover = Box(false)
     @StateObject private var copied = Box(false)
+    @StateObject private var showEdits = Box(false)
 
     static func == (a: MessageRow, b: MessageRow) -> Bool {
-        a.message == b.message && a.isLast == b.isLast && a.found == b.found && (a.edit == nil) == (b.edit == nil) && (a.branch == nil) == (b.branch == nil)
+        a.message == b.message && a.named == b.named && a.isLast == b.isLast && a.found == b.found && (a.edit == nil) == (b.edit == nil) && (a.branch == nil) == (b.branch == nil)
     }
 
     /// "/pstack:bro make it short" → ("pstack:bro", "make it short")
@@ -293,7 +299,8 @@ struct MessageRow: View, Equatable {
                 if let files = message.files, !files.isEmpty { Attached(files: files) }
                 if !message.text.isEmpty {
                     HStack {
-                        Spacer(minLength: 80)
+                        Spacer(minLength: hover.value ? 8 : 80)
+                        if hover.value { mine }
                         let (command, rest) = Self.command(message.text)
                         VStack(alignment: .leading, spacing: 8) {
                             // A skill or command shows as itself, not as plain text.
@@ -306,46 +313,66 @@ struct MessageRow: View, Equatable {
                                 .background(Palette.accentSoft, in: RoundedRectangle(cornerRadius: 6))
                             }
                             if !rest.isEmpty {
-                                Text(rest).font(Fonts.reading).foregroundStyle(Palette.text).lineHeight(14, 22)
+                                let rest = Mention.versioned(rest)
+                                Text(rest).font(Fonts.reading).foregroundStyle(Palette.reading).lineHeight(14, 22)
                                     .textSelection(.enabled)
                                     .overlay(alignment: .topLeading) { TagOverlay(text: rest, spacing: 22 - 14 * 1.2, ground: Palette.surface2) }
                             }
                         }
-                        .padding(.horizontal, 16).padding(.vertical, 8)
-                        .background(Palette.surface2, in: RoundedRectangle(cornerRadius: 12))
+                        .padding(.horizontal, 14).padding(.vertical, 8)
+                        .background(Palette.surface2, in: RoundedRectangle(cornerRadius: 10))
                     }
                 }
-                HStack(spacing: 8) {
-                    if hover.value {
-                        Action(icon: copied.value ? "checkmark" : "doc.on.doc", label: copied.value ? "Copied" : "Copy") {
-                            NSPasteboard.general.clearContents()
-                            NSPasteboard.general.setString(message.text, forType: .string)
-                            copied.value = true
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { copied.value = false }
-                        }
-                        if let edit { Action(icon: "pencil", label: "Edit", action: edit) }
-                    }
-                    time
-                }
-                .frame(height: 24)
+                if message.heard == false { Text("Not read yet").font(Fonts.small).foregroundStyle(Palette.text3) }
             }
             .contentShape(Rectangle())
             .onHover { hover.value = $0 }
         case .claude:
-            VStack(alignment: .leading, spacing: 12) {
-                // In a collaboration each reply says who said it.
-                if let role = message.role {
-                    HStack(spacing: 8) {
-                        Avatar(provider: Provider.of(message.speaker ?? ""), size: 20)
-                        Text(Provider.of(message.speaker ?? "").agent).font(Fonts.smallStrong).foregroundStyle(Palette.text)
-                        Text(role).font(Fonts.small).foregroundStyle(Palette.text2)
+            // When more than one model has spoken here, each reply says who it is.
+            if named {
+                Spoken(provider: message.provider, name: message.agent, role: message.role ?? "", date: message.date) { said }
+                    .overlay(alignment: .topTrailing) {
+                        if hover.value, message.part != true { actions.padding(.leading, 8).background(Palette.bg) }
                     }
-                }
+                    .contentShape(Rectangle()).onHover { hover.value = $0 }
+            } else { said.contentShape(Rectangle()).onHover { hover.value = $0 } }
+        }
+    }
+
+    private func copy() {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(message.text, forType: .string)
+        copied.value = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { copied.value = false }
+    }
+
+    /// Beside your own message while the mouse is on it.
+    private var mine: some View {
+        HStack(spacing: 0) {
+            time.padding(.trailing, 4)
+            Action(icon: copied.value ? "checkmark" : "doc.on.doc", label: copied.value ? "Copied" : "Copy", action: copy)
+            if let edit { Action(icon: "pencil", label: "Edit", action: edit) }
+        }
+    }
+
+    /// What you can do with a reply, while the mouse is on it.
+    private var actions: some View {
+        HStack(spacing: 0) {
+            if let t = message.tokens { TokenMeta(use: t).padding(.trailing, 4) }
+            Action(icon: copied.value ? "checkmark" : "doc.on.doc", label: copied.value ? "Copied" : "Copy", action: copy)
+            Action(icon: "arrowshape.turn.up.left", label: "Reply", action: reply)
+            if let branch { Action(icon: "arrow.triangle.branch", label: "Branch", action: branch) }
+            if isLast { Action(icon: "arrow.counterclockwise", label: "Retry", action: retry) }
+        }
+    }
+
+    private var said: some View {
+            VStack(alignment: .leading, spacing: 8) {
                 if let h = message.handoff { HandoffLine(handoff: h, agent: message.agent) }
                 let steps = message.steps ?? []
-                ReplyBody(text: message.text, steps: steps, thoughtSeconds: message.thoughtSeconds, thinking: message.thinking)
+                ReplyBody(text: Mention.versioned(message.text), steps: steps, thoughtSeconds: message.thoughtSeconds, thinking: message.thinking)
                 if let mems = message.memories, !mems.isEmpty { SavedMemoryCard(texts: mems) }
-                if steps.contains(where: { $0.kind == .edit }) { EditCards(steps: steps) }
+                if steps.contains(where: { $0.kind == .edit }), showEdits.value { EditCards(steps: steps) }
                 let pages = steps.filter { $0.kind == .web }.flatMap { $0.urls ?? [] }
                 if !pages.isEmpty {
                     VStack(alignment: .leading, spacing: 8) {
@@ -356,31 +383,44 @@ struct MessageRow: View, Equatable {
                 if message.stopped {
                     Text("Stopped").font(Fonts.small).foregroundStyle(Palette.text2)
                 }
-                if let error = message.error {
-                    Text(error).font(Fonts.small).foregroundStyle(Palette.text)
-                        .padding(12).frame(maxWidth: .infinity, alignment: .leading)
-                        .background(Palette.redSoft, in: RoundedRectangle(cornerRadius: 8))
+                if message.limit != nil {
+                    LimitCard(message: message, latest: isLast, retry: retry)
+                } else if message.error != nil {
+                    TroubleCard(message: message, latest: isLast, retry: retry)
                 }
-                HStack(spacing: 8) {
-                    time
-                    if let t = message.tokens { TokenMeta(use: t) }
-                    if hover.value || isLast {
-                        Action(icon: copied.value ? "checkmark" : "doc.on.doc", label: copied.value ? "Copied" : "Copy") {
-                            NSPasteboard.general.clearContents()
-                            NSPasteboard.general.setString(message.text, forType: .string)
-                            copied.value = true
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { copied.value = false }
-                        }
-                        Action(icon: "arrowshape.turn.up.left", label: "Reply", action: reply)
-                        if let branch { Action(icon: "arrow.triangle.branch", label: "Branch", action: branch) }
-                        if isLast { Action(icon: "arrow.counterclockwise", label: "Retry", action: retry) }
+                // Cut off by your message: the rest, with its buttons, is in the next part.
+                if message.part != true {
+                let edits = EditCards.total(steps)
+                SeeIt(text: message.text, steps: steps, latest: isLast)
+                if !named || edits.files > 0 {
+                HStack(spacing: 6) {
+                    // One-on-one, the model signs its reply quietly, so you always know which one this was.
+                    if !named {
+                        Avatar(provider: message.provider, size: 16)
+                        Text(message.agent).font(Fonts.small).foregroundStyle(Palette.text2)
+                        time
                     }
+                    if edits.files > 0 {
+                        Button { showEdits.value.toggle() } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "doc").font(.system(size: 10))
+                                Text(edits.files == 1 ? "1 file" : "\(edits.files) files")
+                                Text("+\(edits.added) −\(edits.removed)").foregroundStyle(Palette.text3).monospacedDigit()
+                                Image(systemName: "chevron.right").font(.system(size: 8, weight: .semibold)).foregroundStyle(Palette.text3)
+                                    .rotationEffect(.degrees(showEdits.value ? 90 : 0))
+                            }
+                            .font(Fonts.small).foregroundStyle(Palette.text2)
+                            .padding(.leading, named ? 0 : 6).contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain).help("See what changed")
+                    }
+                    if !named, hover.value { actions }
                 }
-                .frame(height: 24)
+                .frame(height: 20)
+                }
+                }
             }
-            .contentShape(Rectangle())
-            .onHover { hover.value = $0 }
-        }
+            .padding(.bottom, named ? 12 : 0)
     }
 
     private var time: some View {
@@ -395,16 +435,13 @@ struct MessageRow: View, Equatable {
         @StateObject private var hover = Box(false)
         var body: some View {
             Button(action: action) {
-                HStack(spacing: 8) {
-                    Image(systemName: icon).font(.system(size: 10, weight: .semibold))
-                    Text(label).font(Fonts.small)
-                }
+                Image(systemName: icon).font(.system(size: 11, weight: .medium))
                 .foregroundStyle(Palette.text2)
-                .padding(.horizontal, 8).frame(height: 24)
+                .frame(width: 24, height: 24)
                 .background(hover.value ? Palette.surface2 : .clear, in: RoundedRectangle(cornerRadius: 6))
                 .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.plain).help(label).accessibilityLabel(label)
             .onHover { hover.value = $0 }
         }
     }
@@ -414,17 +451,25 @@ struct MessageRow: View, Equatable {
 private struct LiveReply: View {
     @Environment(AppModel.self) private var model
     let session: Session
+    var named = false
+
+    static func started(_ s: Session) -> Bool { !s.live.isEmpty || !s.liveSteps.isEmpty || !s.liveThinking.isEmpty }
 
     var body: some View {
+        if named {
+            Spoken(provider: session.provider, name: session.who, role: session.current.map { $0.once ? "Asked once" : $0.role.name } ?? "") { reply }
+        } else { reply }
+    }
+
+    private var reply: some View {
         VStack(alignment: .leading, spacing: 8) {
-            ReplyBody(text: session.isCollab ? TeamPlan.hide(SharedMemory.hide(session.live), inStep: session.plan?.phase == .running) : SharedMemory.hide(session.live), steps: session.liveSteps,
+            ReplyBody(text: Mention.versioned(session.isCollab ? TeamPlan.hide(SharedMemory.hide(session.live), inStep: session.plan?.phase == .running) : SharedMemory.hide(session.live)), steps: session.liveSteps,
                       thoughtSeconds: session.thoughtSeconds > 0 ? session.thoughtSeconds : nil,
                       thinking: session.liveThinking.isEmpty ? nil : session.liveThinking, live: true, stop: { model.stop(session) })
-            if case let .working(since, activity) = session.state {
-                ActivityLine(since: since, tokens: session.liveTokens, activity: activity,
-                             who: session.isCollab ? session.current.map { "\($0.name) · \($0.once ? "Asked once" : $0.role.name)" } : nil)
+            // One status line: here for one model, in the message bar for a team (with Stop and who's next).
+            if !session.isCollab, case let .working(since, activity) = session.state {
+                ActivityLine(since: since, tokens: session.liveTokens, activity: activity, tint: session.provider.tint)
             }
-            if session.isCollab { NextUp(session: session) }
         }
     }
 }
@@ -436,33 +481,42 @@ private struct ApprovalCard: View {
     let session: Session
     let approval: Approval
     @StateObject private var instead = Box("")
+    @StateObject private var details = Box(false)
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 12) {
-                Avatar(provider: session.provider, size: 20)
-                Text("\(session.provider.agent) \(approval.title)").font(Fonts.smallStrong).foregroundStyle(Palette.text)
-                Spacer()
-                Text(session.access.name).font(Fonts.small).foregroundStyle(Palette.text3)
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Avatar(provider: session.provider, size: 16).alignmentGuide(.firstTextBaseline) { $0[VerticalAlignment.center] + 4 }
+                    ModelName(name: session.who, provider: session.provider)
+                    Text("wants to \(approval.plain)").font(Fonts.panel).foregroundStyle(Palette.text).fixedSize(horizontal: false, vertical: true)
+                }
+                if let why = approval.why, !why.isEmpty {
+                    Text(why).font(Fonts.panel).foregroundStyle(Palette.text2).fixedSize(horizontal: false, vertical: true)
+                }
             }
-            HStack(alignment: .top, spacing: 8) {
-                Image(systemName: approval.tool == "Bash" ? "terminal" : "doc.text").font(.system(size: 12)).foregroundStyle(Palette.text2)
-                    .frame(height: 16)
-                Text(approval.summary).font(Fonts.mono).foregroundStyle(Palette.text)
-                    .lineLimit(6).textSelection(.enabled)
-                Spacer(minLength: 0)
+            if !approval.summary.isEmpty {
+                // What it would run, in view; a long one opens on click.
+                Text(approval.summary).font(Fonts.mono).foregroundStyle(Palette.text2).textSelection(.enabled)
+                    .lineLimit(details.value ? nil : 3)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 10).padding(.vertical, 8)
+                    .background(Palette.bg, in: RoundedRectangle(cornerRadius: 6))
+                    .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Palette.border))
+                if approval.summary.count > 240 || approval.summary.filter({ $0 == "\n" }).count > 2 {
+                    Button(details.value ? "Show less" : "Show all of it") { details.value.toggle() }
+                        .buttonStyle(.plain).font(Fonts.smallStrong).foregroundStyle(Palette.accent)
+                }
             }
-            .padding(.horizontal, 12).padding(.vertical, 8)
-            .background(Palette.bg, in: RoundedRectangle(cornerRadius: 8))
             HStack(spacing: 8) {
                 PrimaryButton(label: "Allow once") { model.answer(approval, in: session, allow: true) }
                     .keyboardShortcut(.return, modifiers: .command)
-                SecondaryButton(label: session.isCollab ? "Allow \(session.provider.agent) for this session" : "Allow for this session") {
+                SecondaryButton(label: session.isCollab ? "Allow \(session.who) for this session" : "Allow for this session") {
                     model.answer(approval, in: session, allow: true, forSession: true)
                 }
-                .help("Only \(session.provider.agent) gets this. Other models in the chat still ask.")
+                .help("Only \(session.who) gets this. Other models in the chat still ask.")
                 Spacer()
-                GhostButton(label: "Deny") { model.answer(approval, in: session, allow: false) }
+                GhostButton(label: "No") { model.answer(approval, in: session, allow: false) }
             }
             TextField("Or type what it should do instead, and press Return", text: $instead.value)
                 .textFieldStyle(.plain).font(Fonts.small).foregroundStyle(Palette.text)
@@ -472,9 +526,9 @@ private struct ApprovalCard: View {
                     model.answer(approval, in: session, allow: false, note: note)
                 }
         }
-        .padding(.horizontal, 16).padding(.vertical, 12)
-        .background(Palette.surface, in: RoundedRectangle(cornerRadius: 12))
-        .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Palette.amber))
+        .padding(12)
+        .background(Palette.surface, in: RoundedRectangle(cornerRadius: 8))
+        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Palette.borderStrong))
     }
 }
 
@@ -483,13 +537,14 @@ struct ActivityLine: View {
     let tokens: Int
     let activity: String
     var who: String? = nil
+    var tint: Color = Palette.accent
 
     var body: some View {
-        // Harness's own: blue level bars, what it's doing (with a slow glow), then time and tokens.
+        // A ring in the model's colour, what it's doing, then time and tokens.
         HStack(spacing: 8) {
-            LevelBars(color: Palette.accent)
+            Spinner(tint: tint)
             if let who { Text(who).font(Fonts.smallStrong).foregroundStyle(Palette.text).lineLimit(1) }
-            Glow(text: activity)
+            Text(activity).font(Fonts.small).foregroundStyle(Palette.text2).lineLimit(1)
             TimelineView(.periodic(from: since, by: 1)) { ctx in
                 Text(meta(ctx.date)).font(Fonts.small).foregroundStyle(Palette.text3).monospacedDigit().lineLimit(1)
             }
@@ -534,7 +589,7 @@ private struct PictureTile: View {
             }
         }
         .onHover { hover.value = $0 }
-        .onTapGesture { NSWorkspace.shared.open(url) }
+        .onTapGesture { PictureViewer.show(url) }
         .help(url.lastPathComponent)
     }
 }
@@ -563,6 +618,8 @@ private struct Composer: View {
             if !mentionItems.isEmpty {
                 MentionMenu(items: mentionItems, selected: min(mentionPick.value, mentionItems.count - 1)) { pickMention($0, stay: $1) }
             }
+            VStack(spacing: 0) {
+            TeamStatus(session: session)
             VStack(alignment: .leading, spacing: 8) {
                 // Pictures show as themselves, a tile above the text, as in ChatGPT and Claude.
                 let pictures = session.attachments.filter { Self.isImage($0) }
@@ -664,14 +721,15 @@ private struct Composer: View {
                 .padding(.top, 4)
                 controls
             }
-            .padding(.leading, 16).padding(.trailing, 8).padding(.top, 12).padding(.bottom, 8)
+            .padding(.leading, 14).padding(.trailing, 8).padding(.top, 10).padding(.bottom, 8)
+            }
             .background(Palette.surface, in: RoundedRectangle(cornerRadius: 12))
-            .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(focused || dictation.listening || dropping.value ? Palette.accent : Palette.borderStrong))
+            .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(dictation.listening || dropping.value ? Palette.accent : Palette.borderStrong))
             // Drop files or pictures on the message bar to attach them.
             .onDrop(of: [.fileURL, .image], isTargeted: $dropping.value) { providers in take(providers); return true }
             if let e = dictation.error { Text(e).font(Fonts.small).foregroundStyle(Palette.red) }
         }
-        .frame(maxWidth: 720)
+        .frame(maxWidth: 680)
         .padding(.horizontal, 24).padding(.bottom, 16)
         .frame(maxWidth: .infinity)
         .onAppear {
@@ -684,7 +742,7 @@ private struct Composer: View {
                 return nil
             }
         }
-        .onDisappear { if let m = pasteWatch.value { NSEvent.removeMonitor(m) }; pasteWatch.value = nil }
+        .onDisappear { dictation.stop(); if let m = pasteWatch.value { NSEvent.removeMonitor(m) }; pasteWatch.value = nil }
         .background {
             // Keyboard shortcuts from Claude: ⌘⇧M permissions, ⌘⇧I model, ⌘U attach.
             Group {
@@ -716,22 +774,23 @@ private struct Composer: View {
                 Spacer(minLength: 8)
                 SecondaryButton(label: "Done talking", icon: "checkmark") { dictation.stop(); focused = true }
             } else {
-                BarButton(icon: "plus", help: "Attach files, plan first, commands") { open.value = "add" }
+                BarButton(icon: "plus", nudge: true, help: "Attach files, plan first, commands") { open.value = "add" }
                     .popover(isPresented: menu("add"), arrowEdge: .top) { addMenu }
                     .background(Color.clear.popover(isPresented: menu("tools"), arrowEdge: .top) { ToolsMenu(session: session) })
                 BarButton(icon: "shield", label: session.isCollab ? (CollabAccessMenu.summary(session.synced.filter { !$0.once })?.name ?? "Mixed access") : session.access.name, chevron: true,
-                          help: session.isCollab ? "What each model can do without asking (⌘⇧M)" : "What \(session.provider.agent) can do without asking (⌘⇧M)") { open.value = "access" }
+                          help: session.isCollab ? "What each model can do without asking (⌘⇧M)" : "What \(session.who) can do without asking (⌘⇧M)") { open.value = "access" }
                     .popover(isPresented: menu("access"), arrowEdge: .top) { accessMenu }
                 Spacer(minLength: 8)
                 if session.isCollab {
-                    BarButton(label: targetName, chevron: true, help: "Who your message goes to") { open.value = "target" }
+                    BarButton(label: targetName, provider: targetProvider, chevron: true, help: "Who your message goes to") { open.value = "target" }
                         .popover(isPresented: menu("target"), arrowEdge: .top) { TargetMenu(session: session) { open.value = nil } }
                 } else {
-                    BarButton(label: modelName, detail: effortName, chevron: true, help: "Model and thinking (⌘⇧I)") { open.value = "model" }
+                    BarButton(label: session.who, detail: effortName, provider: session.provider, chevron: true, help: "Model and thinking (⌘⇧I)") { open.value = "model" }
                         .popover(isPresented: menu("model"), arrowEdge: .top) { ModelPicker(session: session) }
                 }
                 BarButton(icon: "mic", help: "Dictate") {
-                    dictation.start(base: text.value) { text.value = $0 }
+                    let text = text   // the box itself, so late words land in the right chat
+                    dictation.start(read: { text.value }, write: { text.value = $0 })
                 }
             }
             sendButton
@@ -739,20 +798,24 @@ private struct Composer: View {
     }
 
     @ViewBuilder private var sendButton: some View {
-        if session.isWorking && empty && !dictation.listening {
+        // Stop stays put while you type: sending adds to what it's doing, stopping ends it.
+        // In a team the row above says who's working and holds Stop.
+        if session.isWorking && !TeamStatus.hasStop(session) {
             Button { model.stop(session) } label: {
                 Image(systemName: "stop.fill").font(.system(size: 10, weight: .bold)).foregroundStyle(Palette.onColor)
-                    .frame(width: 32, height: 32).background(Palette.accentFill, in: Circle())
+                    .frame(width: 28, height: 28).background(Palette.accentFill, in: RoundedRectangle(cornerRadius: 7))
             }
             .buttonStyle(.plain).keyboardShortcut(.cancelAction).help("Stop (esc)")
-        } else {
+            .disabled(PictureViewer.shared.isOpen)   // Esc closes the picture, not the reply
+        }
+        if !session.isWorking || !empty || !session.attachments.isEmpty || dictation.listening {
             Button(action: submit) {
                 Image(systemName: "arrow.up").font(.system(size: 12, weight: .bold)).foregroundStyle(Palette.onColor)
-                    .frame(width: 32, height: 32).background(Palette.accentFill, in: Circle())
+                    .frame(width: 28, height: 28).background(Palette.accentFill, in: RoundedRectangle(cornerRadius: 7))
             }
             .buttonStyle(.plain)
             .disabled(empty && session.attachments.isEmpty)
-            .help(session.isWorking ? "Queue for when \(session.provider.agent) finishes" : "Send")
+            .help(session.isWorking ? sendHint : "Send")
         }
     }
 
@@ -789,7 +852,7 @@ private struct Composer: View {
     private var soloAccessMenu: some View {
         let fullAllowed = UserDefaults.standard.bool(forKey: "allowFullAccess")
         return MenuList(width: 320) {
-            Text("What \(session.provider.agent) can do without asking").font(Fonts.small).foregroundStyle(Palette.text2)
+            Text("What \(session.who) can do without asking").font(Fonts.small).foregroundStyle(Palette.text2)
                 .padding(.horizontal, 8).padding(.top, 4).padding(.bottom, 8)
             ForEach([Access.ask, .acceptEdits, .plan, .auto], id: \.self) { a in
                 MenuItem(title: a.name, subtitle: a.hint, checked: session.access == a) { close(); model.setAccess(session, a) }
@@ -880,7 +943,8 @@ private struct Composer: View {
     private var mentionItems: [Mention] {
         guard let q = mentionQuery else { return [] }
         return Mention.matches(Mention.options(for: session) { p in
-            UsagePanel.tightest(model.usage(for: p)).map { "\($0.0)% left" }
+            PlanLimit.full(model.usage(for: p)).map { "used up until \(PlanLimit.when($0.until))" }
+                ?? UsagePanel.tightest(model.usage(for: p)).map { "\($0.0)% left" }
         }, query: q)
     }
     private func pickMention(_ m: Mention, stay: Bool) {
@@ -901,7 +965,7 @@ private struct Composer: View {
 
     /// Who a message is from, as the reply bar names them.
     static func who(_ m: ChatMessage, in s: Session) -> String {
-        m.author == .you ? "yourself" : m.speaker.map { Provider.of($0).agent } ?? s.provider.agent
+        m.author == .you ? "yourself" : m.agent
     }
 
     private var placeholder: String {
@@ -911,20 +975,27 @@ private struct Composer: View {
         if session.isCollab {
             let to = session.target.flatMap { t in session.members.first { $0.id == t } } ?? session.members.first { $0.role == .lead }
             let name = to.map { MemberChips.label($0, in: session) } ?? "the Lead"
-            if session.target == nil { return session.isWorking ? "Queue a message for the team…" : "Message the team… (@ to ask one model)" }
-            return session.isWorking ? "Queue a message for when they finish…" : "Message \(name)… (@ to tag someone, @Everyone for all)"
+            if session.target == nil { return session.isWorking ? "Add something while \(ModelChoice.family(session.model)) works…" : "Message the team…" }
+            return session.isWorking ? "Message \(name)…" : "Message \(name)…"
         }
-        return session.isWorking ? "Queue a message for when \(session.provider.agent) finishes…" : "Message \(session.provider.agent)… (@\(session.provider == .openai ? "Claude" : "GPT") to ask another model)"
+        if session.messages.isEmpty { return "Ask anything, or type @ to bring in another model" }
+        guard session.isWorking else { return "Reply to \(session.who)…" }
+        return session.provider == .grok ? "Queue a message for when Grok finishes…" : "Add something while \(ModelChoice.family(session.model)) works…"
     }
+    private var sendHint: String { session.engine?.canSteer == true ? "Send now: \(session.who) reads it while it works" : "Sends when \(session.who) finishes" }
     private var targetName: String {
-        session.target.flatMap { t in session.members.first { $0.id == t } }.map { "To \(MemberChips.label($0, in: session))" } ?? "To Lead"
+        session.target.flatMap { t in session.members.first { $0.id == t } }.map { "To \(MemberChips.label($0, in: session))" } ?? (session.members.first { $0.role == .lead } ?? session.members.first { $0.role == .builder }).map { "To \($0.name)" } ?? "To the team"
     }
-    private var modelName: String { ModelChoice.displayName(nil, fallback: session.model) }
+    private var targetProvider: Provider? {
+        (session.target.flatMap { t in session.members.first { $0.id == t } } ?? session.members.first { $0.role == .lead } ?? session.members.first { $0.role == .builder })?.provider
+    }
     private var effortName: String { ModelChoice.efforts(for: session.model).first { $0.0 == session.effort }?.1 ?? session.effort }
     private var empty: Bool { text.value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
 
     private func submit() {
-        if dictation.listening { dictation.stop() }
+        // The last words settle first, then it goes.
+        if dictation.listening { dictation.stop { submit() }; return }
+        dictation.drop()
         let t = text.value
         guard !empty || !session.attachments.isEmpty else { return }
         text.value = ""
@@ -981,6 +1052,8 @@ private struct BarButton: View {
     var icon: String?
     var label: String?
     var detail: String?
+    var provider: Provider?
+    var nudge = false          // lines its icon up with the text above
     var chevron = false
     let help: String
     let action: () -> Void
@@ -988,17 +1061,18 @@ private struct BarButton: View {
 
     var body: some View {
         Button(action: action) {
-            HStack(spacing: 8) {
-                if let icon { Image(systemName: icon).font(.system(size: 13)).foregroundStyle(Palette.text2) }
-                if let label { Text(label).font(Fonts.smallStrong).foregroundStyle(icon == nil ? Palette.text : Palette.text2) }
-                if let detail { Text(detail).font(Fonts.small).foregroundStyle(Palette.text2) }
+            HStack(spacing: 6) {
+                if let provider { Avatar(provider: provider, size: 16) }
+                if let icon { Image(systemName: icon).font(.system(size: 13, weight: .medium)).foregroundStyle(Palette.text2) }
+                if let label { Text(detail.map { "\(label) · \($0)" } ?? label).font(Fonts.small).foregroundStyle(Palette.text2) }
                 if chevron { Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold)).foregroundStyle(Palette.text2) }
             }
-            .padding(.horizontal, 8).frame(minWidth: 32, minHeight: 32)
-            .background(hover.value ? Palette.surface2 : .clear, in: RoundedRectangle(cornerRadius: 8))
+            .padding(.horizontal, 8).frame(minWidth: 28, minHeight: 28)
+            .background(hover.value ? Palette.surface2 : .clear, in: RoundedRectangle(cornerRadius: 6))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .padding(.leading, nudge ? -8 : 0)
         .onHover { hover.value = $0 }
         .help(help)
     }
@@ -1242,7 +1316,7 @@ private struct Attached: View {
                     }
                     .padding(.horizontal, 12).frame(height: 28)
                     .background(Palette.surface2, in: RoundedRectangle(cornerRadius: 8))
-                    .onTapGesture { NSWorkspace.shared.open(URL(fileURLWithPath: f)) }
+                    .onTapGesture { PictureViewer.show(URL(fileURLWithPath: f)) }
                 }
             }
         }

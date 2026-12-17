@@ -1,0 +1,206 @@
+import SwiftUI
+
+/// Why a reply didn't come, told apart so you know what to do about it. The tool's own words are always kept.
+enum Trouble: Equatable {
+    case limit, signIn, network, busy, model, long, declined, missing, crashed, closed, other
+
+    static let closedWords = "Meldryn closed before this was finished."
+
+    /// In order: the first that fits wins. A used-up plan often arrives as a web error too, so it goes first.
+    private static let signs: [(Trouble, String)] = [
+        (.closed, "^meldryn closed before"),
+        (.crashed, "closed unexpectedly"),
+        (.missing, #"isn.t installed|not installed|command not found|no such file or directory.*(claude|codex|grok)"#),
+        (.signIn, #"not logged in|please run /login|log ?in again|sign(ed)? ?(in|out)|unauthori[sz]ed|\b401\b|authentication|(invalid|expired|revoked)[\w ]*(token|api key|credentials)|token[\w ]* (expired|revoked|invalid)|refresh token|oauth"#),
+        (.long, #"prompt is too long|context[ _](length|window)[\w ]*(exceed|full|limit)|maximum context|ran out of room|input is too long|too many tokens"#),
+        (.model, #"model[\w .\-"'`:]*(not found|not available|unavailable|not supported|does not exist|doesn.t exist|no longer)|(unknown|invalid|unsupported) model|model_not_found|no access to[\w .\-]*model|not have access to[\w .\-"'`:]*model"#),
+        (.declined, #"declined to answer|content policy|usage policy|refus(ed|al)"#),
+        (.network, #"network|internet|offline|connection (refused|reset|closed|error|lost|timed out)|could ?n.t connect|unable to connect|failed to connect|error sending request|stream disconnected|dns|enotfound|econn|etimedout|timed out|fetch failed|socket"#),
+        (.busy, #"overloaded|\b(500|502|503|504|529)\b|internal (server )?error|server error|service unavailable|bad gateway|temporarily unavailable|at capacity|high demand|rate.?limit|\b429\b|too many requests|had a problem and didn.t say what"#),
+    ]
+
+    static func of(_ error: String) -> Trouble {
+        if PlanLimit.hit(error) { return .limit }
+        return signs.first { error.range(of: $0.1, options: [.regularExpression, .caseInsensitive]) != nil }?.0 ?? .other
+    }
+
+    func title(_ who: String) -> String {
+        switch self {
+        case .limit: "\(who)’s limit is used up"
+        case .signIn: "\(who) needs you to sign in again"
+        case .network: "Couldn’t reach \(who)"
+        case .busy: "\(who)’s service is having trouble"
+        case .model: "This model isn’t available to you"
+        case .long: "This chat is too long for \(who)"
+        case .declined: "\(who) declined to answer"
+        case .missing: "\(who)’s tool isn’t installed"
+        case .crashed: "\(who) closed unexpectedly"
+        case .closed: "Meldryn closed before this was finished"
+        case .other: "\(who) couldn’t finish"
+        }
+    }
+
+    var advice: String {
+        switch self {
+        case .limit: "It will answer again once your plan resets."
+        case .signIn: "Sign in from Settings, then try again."
+        case .network: "Check your internet connection, then try again."
+        case .busy: "The problem is on its side, not yours. Try again in a minute, or ask another model."
+        case .model: "Pick another model for this chat, or ask another one now."
+        case .long: "Send /compact to shorten it, or ask another model."
+        case .declined: "Try wording it differently, or ask another model."
+        case .missing: "Install it and sign in once, then try again."
+        case .crashed, .closed: "What it did so far is kept."
+        case .other: "Try again, or ask another model."
+        }
+    }
+
+    /// Whether another model could do better. Your own connection being down stops them all.
+    var othersCan: Bool { self != .network && self != .closed }
+    /// Whether another model may take over by itself, if you allow that. Not for a refusal: that's yours to read.
+    var coverable: Bool { [.limit, .signIn, .busy, .model, .missing, .crashed].contains(self) }
+}
+
+// MARK: Picking up after a failure
+
+extension AppModel {
+    /// Off unless you turn it on in Settings: models never swap behind your back.
+    static var coverByItself: Bool { UserDefaults.standard.bool(forKey: "coverByItself") }
+
+    /// Runs the turn that failed again, with the same model or another, and keeps everything done before it:
+    /// your message, what others finished, who's waiting for the result and who was next.
+    func recover(_ failed: UUID, with id: String, in s: Session) {
+        guard !s.isWorking, let at = s.messages.firstIndex(where: { $0.id == failed }),
+              let mine = s.messages[..<at].lastIndex(where: { $0.author == .you && $0.heard != true }) ?? s.messages[..<at].lastIndex(where: { $0.author == .you }) else { return }
+        let lost = s.messages[at], same = lost.speaker == id || lost.speaker == nil && s.model == id
+        let kept = !lost.text.isEmpty || !(lost.steps ?? []).isEmpty
+        let files = kept ? [] : (s.messages[mine].files ?? []).map { URL(fileURLWithPath: $0) }.filter { FileManager.default.fileExists(atPath: $0.path) }
+        let was = s.synced.first { $0.model == lost.speaker }
+        if !kept { s.messages.remove(at: at) }
+
+        let solo = s.members.isEmpty
+        let stand: Member
+        if let here = s.members.first(where: { $0.model == id }) { stand = here }
+        else { stand = invite(id, to: s, once: solo || was == nil || was?.once == true, leadSeen: solo ? mine : nil) }
+        guard let i = s.members.firstIndex(where: { $0.id == stand.id }) else { return }
+        // It does the same job, so it may do what the one it stands in for was allowed to.
+        let builds = solo || was.map { $0.role != .reviewer } ?? false
+        if !same, builds, stand.access == .plan {
+            s.members[i].role = .builder
+            s.members[i].access = solo ? s.access : was!.access
+        }
+        for k in s.members.indices { s.members[k].seen = min(s.members[k].seen, s.messages.count) }
+        s.members[i].seen = min(s.members[i].seen, mine)
+        s.covering = same
+            ? "You were cut off before you finished this. Check what's already done, then do the rest without repeating any of it."
+            : "\(lost.agent) was asked to do this and couldn't finish. Take over exactly what \(lost.agent) was asked, with the same instructions and limits. Check what's already done, then do the rest without repeating any of it."
+        if !same { s.messages.append(ChatMessage(author: .notice, text: "\(ModelChoice.short(id)) takes over from \(lost.agent)")) }
+
+        // A step of the team's plan changes hands, and the plan goes on from there.
+        if var p = s.plan, p.phase == .paused, let k = p.steps.firstIndex(where: { $0.state == .todo && $0.owner == was?.id }) {
+            p.steps[k].owner = stand.id
+            s.plan = p
+            s.waiting = []
+            startPlan(s)
+            return
+        }
+        s.turns = [stand.id] + s.waiting.filter { w in w != stand.id && s.members.contains { $0.id == w } }
+        s.waiting = []
+        s.liveSteps = []
+        nextTurn(s, files: files)
+        save(s)
+    }
+
+    /// The last reply failed: another model (or the same one) takes it on.
+    func askInstead(_ id: String, in s: Session) {
+        guard let failed = s.messages.last(where: { $0.author == .claude }), failed.error != nil else { return }
+        recover(failed.id, with: id, in: s)
+    }
+
+    /// You allowed it in Settings: the next model picks up what one couldn't, and the chat says so.
+    func coverIfAllowed(_ id: UUID, in s: Session) {
+        guard let m = s.messages.first(where: { $0.id == id }), let e = m.error else { return }
+        s.covered.insert(m.provider)
+        guard Self.coverByItself, !closing, Trouble.of(e).coverable else { return }
+        DispatchQueue.main.async { [weak self, weak s] in
+            guard let self, let s, !s.isWorking, !self.closing, s.messages.last(where: { $0.author == .claude })?.id == id,
+                  let next = self.standIns(for: m.provider, in: s).first else { return }
+            self.recover(id, with: next, in: s)
+        }
+    }
+
+    // MARK: Closed or crashed mid-reply
+
+    func draftFile(_ s: Session) -> URL { dir.deletingLastPathComponent().appendingPathComponent("Drafts/\(s.id.uuidString).json") }
+
+    /// What's come in so far, set aside every few seconds, so a crash loses seconds of a reply and not all of it.
+    func keepDrafts() {
+        for s in sessions where s.isWorking {
+            flushLive(s)
+            guard !s.live.isEmpty || !s.liveSteps.isEmpty, s.draftSize != s.live.count + s.liveSteps.count * 7 + s.liveSteps.filter(\.done).count else { continue }
+            s.draftSize = s.live.count + s.liveSteps.count * 7 + s.liveSteps.filter(\.done).count
+            var m = ChatMessage(author: .claude, text: SharedMemory.hide(s.live), modelName: s.liveModelName ?? ModelChoice.displayName(nil, fallback: s.model),
+                                error: Trouble.closedWords, steps: s.liveSteps.isEmpty ? nil : s.liveSteps,
+                                speaker: s.members.isEmpty ? nil : s.model, role: s.current.map { $0.once ? "Asked once" : $0.role.name })
+            m.after = s.messages.last?.id
+            Store.shared.save(m, to: draftFile(s), backup: false)
+        }
+    }
+
+    /// On opening: a reply that was under way when Meldryn went away is shown as far as it got, ready to carry on.
+    func pickUpUnfinished() {
+        for s in sessions {
+            let file = draftFile(s)
+            let draft = Store.shared.read(ChatMessage.self, from: file)
+            if let draft { Store.shared.remove(file); if draft.after == s.messages.last?.id { s.messages.append(draft); save(s) }; continue }
+            guard let last = s.messages.last, last.author == .you, last.checkIn == nil, s.members.isEmpty || s.speaker != nil else { continue }
+            s.messages.append(ChatMessage(author: .claude, text: "", modelName: ModelChoice.displayName(nil, fallback: s.model), error: Trouble.closedWords,
+                                          speaker: s.members.isEmpty ? nil : s.model, role: s.current.map { $0.role.name }))
+        }
+    }
+}
+
+/// In place of a reply that didn't come: what happened, in plain words, and what you can do now.
+struct TroubleCard: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.openSettings) private var openSettings
+    @AppStorage("settingsTab") private var settingsTab = "accounts"
+    let message: ChatMessage
+    let latest: Bool
+    let retry: () -> Void
+
+    var body: some View {
+        let words = message.error ?? "", kind = Trouble.of(words)
+        let who = kind == .model || kind == .long ? message.agent : message.provider.name
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .top, spacing: 8) {
+                Image(systemName: kind == .closed ? "pause.circle" : kind == .network ? "wifi.slash" : "exclamationmark.triangle").font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(kind == .closed ? Palette.text2 : Palette.amber).frame(width: 16, height: 18)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(kind.title(who)).font(Fonts.panel.weight(.medium)).foregroundStyle(Palette.text)
+                    Text(kind.advice).font(Fonts.small).foregroundStyle(Palette.text2)
+                    if kind != .closed, kind != .crashed {
+                        Text("It said: \(words)").font(Fonts.small).foregroundStyle(Palette.text2).lineLimit(4).textSelection(.enabled).padding(.top, 2)
+                    }
+                }
+            }
+            if latest, let s = model.selected {
+                HStack(spacing: 8) {
+                    if kind == .signIn || kind == .missing { SecondaryButton(label: "Open Settings") { settingsTab = "accounts"; openSettings() } }
+                    SecondaryButton(label: kind == .closed ? "Carry on" : "Try again") {
+                        if !s.members.isEmpty, let sp = message.speaker { model.recover(message.id, with: sp, in: s) }
+                        else if message.text.isEmpty && (message.steps ?? []).isEmpty { retry() }
+                        else { model.send("Carry on from where you stopped. Check what’s already done first, so nothing is done twice.", in: s) }
+                    }
+                    if kind.othersCan { ForEach(model.standIns(for: message.provider, in: s), id: \.self) { id in
+                        SecondaryButton(label: "Ask \(ModelChoice.short(id)) instead") { model.recover(message.id, with: id, in: s) }
+                    } }
+                }
+                .padding(.leading, 24)
+            }
+        }
+        .padding(12).frame(maxWidth: .infinity, alignment: .leading)
+        .background(Palette.surface, in: RoundedRectangle(cornerRadius: 8))
+        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Palette.border))
+    }
+}

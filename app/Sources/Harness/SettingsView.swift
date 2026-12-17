@@ -287,6 +287,7 @@ private struct FileLink: View {
 private struct PermissionsTab: View {
     @AppStorage("defaultAccess") private var defaultAccess = Access.ask.rawValue
     @AppStorage("allowFullAccess") private var allowFull = false
+    @AppStorage("coverByItself") private var cover = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -306,6 +307,19 @@ private struct PermissionsTab: View {
                     }
                     Spacer()
                     Switch(on: $allowFull)
+                }
+                .padding(.horizontal, 16).padding(.vertical, 12)
+            }
+            SectionLabel(text: "When a model can’t answer")
+            Card {
+                HStack(spacing: 12) {
+                    VStack(alignment: .leading, spacing: 0) {
+                        Text("Let another model take over").font(Fonts.smallStrong).foregroundStyle(Palette.text)
+                        Text("The next model picks up the same work, and the chat says so. Off: you choose each time.")
+                            .font(Fonts.small).foregroundStyle(Palette.text2)
+                    }
+                    Spacer()
+                    Switch(on: $cover)
                 }
                 .padding(.horizontal, 16).padding(.vertical, 12)
             }

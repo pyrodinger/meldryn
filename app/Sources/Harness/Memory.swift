@@ -20,7 +20,7 @@ final class SharedMemory {
         .appendingPathComponent("Harness/memory.json")
 
     init() {
-        if let d = try? Data(contentsOf: Self.file), let f = try? JSONDecoder().decode([Fact].self, from: d) { facts = f }
+        facts = Store.shared.read([Fact].self, from: Self.file) ?? []
     }
 
     @discardableResult
@@ -41,26 +41,39 @@ final class SharedMemory {
     func remove(text: String) { facts.removeAll { $0.text == text }; save() }
 
     private func save() {
-        let data = try? JSONEncoder().encode(facts), url = Self.file
-        AppModel.saveQueue.async { try? data?.write(to: url, options: .atomic) }
+        Store.shared.save(facts, to: Self.file)
     }
 
-    /// What every model reads, after the app's own note.
-    var note: String {
-        var n = """
+    /// How models save and drop facts.
+    static let howTo = """
         Shared memory: facts the user wants every model in this app to know. When the user tells you something lasting \
         worth knowing in other chats (a preference, a decision, how they work, a fact about a project), add it on its own \
         line as <memory>the fact, in one short sentence</memory>. If it changes or cancels a saved fact, also add \
         <forget>that fact, exactly as listed</forget>. The app does this and hides the tags. Don't save one-off details, \
         secrets or things already listed.
         """
-        if !facts.isEmpty { n += "\nWhat's saved:\n" + facts.map { "- " + $0.text }.joined(separator: "\n") }
-        return n
-    }
+    /// What every model reads, after the app's own note.
+    var note: String { Self.howTo + (facts.isEmpty ? "" : "\nWhat's saved:\n" + facts.map { "- " + $0.text }.joined(separator: "\n")) }
 
     private static let tag = try! NSRegularExpression(pattern: #"[ \t]*<(memory|forget)>([\s\S]*?)</\1>[ \t]*\n?"#)
+    /// Models sometimes write a tag a little off: "<memOry>", or with an invisible character in it.
+    private static let invisible = "[\\u200B-\\u200D\\u2060\\uFEFF]*"
+    private static let loose = try! NSRegularExpression(
+        pattern: "<" + invisible + "(/?)" + invisible + "(memory|forget)" + invisible + "\\s*>", options: .caseInsensitive)
+    static func tidy(_ text: String) -> String {
+        guard text.contains("<") else { return text }
+        var out = text
+        for m in loose.matches(in: text, range: NSRange(text.startIndex..., in: text)).reversed() {
+            guard let r = Range(m.range, in: text), let slash = Range(m.range(at: 1), in: text), let name = Range(m.range(at: 2), in: text) else { continue }
+            let plain = "<\(text[slash])\(text[name].lowercased())>"
+            if text[r] != plain { out.replaceSubrange(r, with: plain) }
+        }
+        return out
+    }
+
     /// The reply without its tags, what to save and what to forget.
-    static func take(_ text: String) -> (String, [String], [String]) {
+    static func take(_ raw: String) -> (String, [String], [String]) {
+        let text = tidy(raw)
         guard text.contains("<memory>") || text.contains("<forget>") else { return (text, [], []) }
         let ns = text as NSString
         var save: [String] = [], forget: [String] = []
@@ -86,8 +99,13 @@ final class SharedMemory {
         guard text.contains("<") else { return text }
         var clean = take(text).0
         for t in ["<memory>", "<forget>"] { if let open = clean.range(of: t) { clean = String(clean[..<open.lowerBound]) } }
-        outer: for t in ["<memory>", "<forget>"] {
-            for k in stride(from: 7, through: 2, by: -1) where clean.hasSuffix(String(t.prefix(k))) { clean.removeLast(k); break outer }
+        // The tag still being typed.
+        // Found by scalar: an invisible character after "<" is part of the same Character.
+        if let open = clean.unicodeScalars.lastIndex(of: "<"), clean.unicodeScalars.distance(from: open, to: clean.endIndex) < 14 {
+            let typed = String(clean.unicodeScalars[open...].filter { !(0x200B...0x200D).contains($0.value) && $0.value != 0x2060 && $0.value != 0xFEFF }.map(Character.init)).lowercased()
+            // A "<" by itself only counts at the start of a line, where tags go: "a <" is someone's maths.
+            let opensLine = clean.unicodeScalars[..<open].last.map { $0 == "\n" } ?? true
+            if typed.count > 1 || opensLine, "<memory>".hasPrefix(typed) || "<forget>".hasPrefix(typed) { clean = String(clean.unicodeScalars[..<open]) }
         }
         return clean
     }

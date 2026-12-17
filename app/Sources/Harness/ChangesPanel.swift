@@ -139,9 +139,9 @@ struct ChangesView: View {
         }
         for m in session.messages where m.author == .claude {
             let p = m.speaker.map(Provider.of) ?? session.provider
-            take(m.steps ?? [], who: [p.agent, m.role].compactMap { $0 }.joined(separator: " · "), provider: p, date: m.date)
+            take(m.steps ?? [], who: [m.agent, m.role].compactMap { $0 }.joined(separator: " · "), provider: p, date: m.date)
         }
-        take(session.liveSteps, who: [session.provider.agent, session.current?.role.name].compactMap { $0 }.joined(separator: " · "), provider: session.provider, date: Date())
+        take(session.liveSteps, who: [session.who, session.current?.role.name].compactMap { $0 }.joined(separator: " · "), provider: session.provider, date: Date())
         return order.compactMap { by[$0] }
     }
 

@@ -3,7 +3,8 @@ import Foundation
 /// Drives Grok through `grok agent stdio`: the Agent Client Protocol (JSON-RPC over stdio) that Grok
 /// Build offers to editors and apps. One process per open session; resumed by session id.
 final class GrokEngine: ModelEngine {
-    var sessionId: String?
+    var sessionId: String? { didSet { briefing.named(sessionId, was: oldValue) } }
+    let briefing = Briefing()
     // Model and thinking switch live, the way Grok's own picker does.
     var model: String { didSet { if model != oldValue { setOption("model", model) } } }
     var effort: String { didSet { if effort != oldValue { setOption("reasoning_effort", Self.effortId(effort)) } } }
@@ -89,17 +90,20 @@ final class GrokEngine: ModelEngine {
                 lost = false
                 blocks.insert(["type": "text", "text": recap], at: 0)
             }
+            if let news = briefing.news(for: sid) { blocks.append(["type": "text", "text": news]) }
+            if ClaudeEngine.wantsTime(text) { blocks.append(["type": "text", "text": ClaudeEngine.timeNote]) }
+            if ClaudeEngine.wantsPicture(text) { blocks.append(["type": "text", "text": ClaudeEngine.pictureReminder]) }
             onEvents([.activity("Working it out")])
             steps = [:]
             // The reply to session/prompt is the end of the turn.
             request("session/prompt", ["sessionId": sid, "prompt": blocks], failed: { [weak self] err in
-                self?.onEvents([.turnDone(error: err["message"] as? String ?? "Grok couldn't answer")])
+                self?.onEvents([.turnDone(error: Self.reason(err) ?? "Grok couldn't answer")])
             }) { [weak self] r in
                 guard let self else { return }
                 self.scheduleIdleClose()
                 let reason = r["stopReason"] as? String ?? "end_turn"
                 if let m = r["_meta"] as? [String: Any], let read = m["inputTokens"] as? Int {
-                    self.onEvents([.turnTokens(TokenUse(read: read, cached: m["cachedReadTokens"] as? Int ?? 0, written: m["outputTokens"] as? Int ?? 0))])
+                    self.onEvents([.turnTokens(TokenUse(read: read, cached: m["cachedReadTokens"] as? Int ?? 0, written: m["outputTokens"] as? Int ?? 0, thought: m["reasoningTokens"] as? Int))])
                 }
                 self.onEvents([.turnDone(error: ["refusal": "Grok declined to answer this one.", "max_tokens": "The reply hit Grok's length limit."][reason])])
             }
@@ -181,11 +185,7 @@ final class GrokEngine: ModelEngine {
         p.standardInput = inPipe
         p.standardOutput = outPipe
         p.standardError = FileHandle.nullDevice
-        outPipe.fileHandleForReading.readabilityHandler = { [weak self] h in
-            let data = h.availableData
-            guard let self, !data.isEmpty else { return }
-            self.queue.async { self.consume(data) }
-        }
+        outPipe.fileHandleForReading.follow { [weak self] data in self?.queue.async { self?.consume(data) } }
         p.terminationHandler = { [weak self] proc in
             DispatchQueue.main.async {
                 guard let self, self.process === proc else { return }
@@ -208,6 +208,7 @@ final class GrokEngine: ModelEngine {
         let opened: ([String: Any]) -> Void = { [weak self] r in
             guard let self else { return }
             self.loading = false
+            self.briefing.opening(new: self.sessionId == nil || self.lost)
             if let id = r["sessionId"] as? String { self.sessionId = id }
             self.readModels(r["models"] as? [String: Any])
             self.ready = true
@@ -222,7 +223,7 @@ final class GrokEngine: ModelEngine {
         let fresh = { [weak self] in
             guard let self else { return }
             self.request("session/new", ["cwd": self.folder.path, "mcpServers": self.mcp, "_meta": meta], failed: { [weak self] err in
-                self?.onEvents([.turnDone(error: err["message"] as? String ?? "Grok couldn't start")])
+                self?.onEvents([.turnDone(error: Self.reason(err) ?? "Grok couldn't start")])
             }, opened)
         }
         if let id = sessionId {
@@ -258,6 +259,12 @@ final class GrokEngine: ModelEngine {
         line.append(0x0A)
         if Self.debug { FileHandle.standardError.write("→ ".data(using: .utf8)! + line) }
         try? input?.write(contentsOf: line)
+    }
+
+    /// Grok says "Internal error" on the outside and the real reason inside.
+    static func reason(_ err: [String: Any]) -> String? {
+        let inside = (err["data"] as? [String: Any])?["message"] as? String ?? err["data"] as? String
+        return (inside?.nilIfEmpty ?? err["message"] as? String).map { $0 == "Internal error" ? "Grok had a problem and didn't say what. Try again." : $0 }
     }
 
     private func request(_ method: String, _ params: [String: Any], failed: (([String: Any]) -> Void)? = nil,

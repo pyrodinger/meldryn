@@ -8,6 +8,11 @@ struct HarnessApp: App {
     private let model = AppModel.shared
     private let accounts = Accounts.shared
 
+    init() {
+        // macOS thickens light text on dark by default, which makes Geist look heavy and grey. Draw it as designed.
+        UserDefaults.standard.set(0, forKey: "AppleFontSmoothing")
+    }
+
     var body: some Scene {
         Window("Meldryn", id: "main") {
             RootView()
@@ -23,6 +28,7 @@ struct HarnessApp: App {
         .windowStyle(.hiddenTitleBar)
         .defaultSize(width: 1440, height: 900)
         .commands {
+            CommandGroup(replacing: .appInfo) { Button("About Meldryn") { BuildInfo.about() } }
             CommandGroup(after: .appInfo) { CheckForUpdatesItem() }
             CommandGroup(replacing: .newItem) {
                 Button("New Session") { model.newSession() }.keyboardShortcut("n")
@@ -44,7 +50,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
     func applicationWillTerminate(_ notification: Notification) {
         model?.shutdownAll()
-        AppModel.saveQueue.sync {}   // let queued saves finish before quitting
+        Store.shared.flush()   // queued saves finish, and anything unsaved gets one more go, before quitting
     }
 
     /// A plain kill (an update, a restart from Terminal) gets the same care as Quit.
@@ -55,6 +61,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         let source = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
         source.setEventHandler { [weak self] in
             self?.model?.shutdownAll()
+            Store.shared.flush()
             exit(0)
         }
         source.resume()
@@ -87,8 +94,8 @@ struct RootView: View {
 
     var body: some View {
         HStack(spacing: 0) {
-            Sidebar().frame(width: 240)
-            Rectangle().fill(Palette.border).frame(width: 1)
+            Sidebar().frame(width: 232)
+            HStack(spacing: 0) {
             if model.showSchedules {
                 SchedulesView()
             } else if let s = model.selected {
@@ -101,9 +108,18 @@ struct RootView: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
+            }
+            // The open chat sits in its own panel, a step above the sidebar.
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(Palette.bg)
+            .clipShape(RoundedRectangle(cornerRadius: 10))
+            .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Palette.border).allowsHitTesting(false))
+            .padding(.vertical, 8).padding(.trailing, 8)
         }
-        .background(Palette.bg)
+        .background(Palette.sidebar)
+        .overlay(alignment: .top) { StoreBanner() }
         .overlay { MenuLayer() }
+        .overlay { PictureLayer() }
         .ignoresSafeArea()
         .onAppear { if model.sessions.isEmpty { model.newSession() } }
     }

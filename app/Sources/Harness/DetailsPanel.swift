@@ -25,7 +25,7 @@ struct DetailsPanel: View {
             }
         }
         .frame(width: model.panelWidth)
-        .background(Palette.sidebar)
+        .background(Palette.bg)
         .overlay(alignment: .leading) {
             Rectangle().fill(Palette.border).frame(width: 1)
                 .overlay {
@@ -45,34 +45,43 @@ struct DetailsPanel: View {
 
     private var overview: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                if session.isCollab {
-                    ForEach(session.synced.filter { !$0.once }) { m in ModelCard(session: session, member: m) }
-                } else {
-                    ModelCard(session: session)
+            VStack(alignment: .leading, spacing: 14) {
+                VStack(alignment: .leading, spacing: 4) {
+                    SectionTitle(text: session.isCollab ? "Models" : "Model").padding(.bottom, 4)
+                    if session.isCollab {
+                        ForEach(session.synced.filter { !$0.once }) { m in ModelCard(session: session, member: m) }
+                    } else {
+                        ModelCard(session: session)
+                    }
                 }
+                line
                 WhereBlock(session: session)
-                Divider().overlay(Palette.border)
+                line
                 EnvironmentSection(session: session)
-                Divider().overlay(Palette.border)
+                line
                 ToolsSection(session: session)
                 if let setup = session.setup, !setup.connections.isEmpty {
-                    Divider().overlay(Palette.border)
+                    line
                     ConnectorsSection(session: session, setup: setup)
+                }
+                let notes = PanelLists.notes(session)
+                if !notes.isEmpty {
+                    line
+                    NotesSection(notes: notes)
                 }
                 let edits = PanelLists.edits(session)
                 if !edits.isEmpty {
-                    Divider().overlay(Palette.border)
-                    OutputsSection(files: edits.map(\.path))
-                    Divider().overlay(Palette.border)
+                    line
                     ChangesSection(edits: edits)
                 }
-                Divider().overlay(Palette.border)
+                line
                 TokensBlock(session: session)
             }
-            .padding(.horizontal, 16).padding(.vertical, 16)
+            .padding(.horizontal, 16).padding(.vertical, 14)
         }
     }
+
+    private var line: some View { Rectangle().fill(Palette.border).frame(height: 1).padding(.horizontal, -16) }
 
     /// Reads .git/HEAD directly: no process, no cost.
     static func branch(in folder: URL) -> String? {
@@ -161,37 +170,46 @@ private struct ModelCard: View {
     private var provider: Provider { Provider.of(modelId) }
     private var working: Bool { speaking && session.isWorking }
 
+    @StateObject private var open = Box(false)
+    private var full: Double? {
+        let used = speaking ? session.contextUsed : member?.contextUsed, window = speaking ? session.contextWindow : member?.contextWindow
+        guard let used, let window, window > 0 else { return nil }
+        return min(1, Double(used) / Double(window))
+    }
+
+    /// One row: who, its role, how full it is. Opens to its thinking level, what it's doing, and Compact.
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 10) {
-                Avatar(provider: provider, size: 24)
-                VStack(alignment: .leading, spacing: 0) {
-                    HStack(spacing: 6) {
-                        Text(member.map { MemberChips.label($0, in: session) } ?? provider.agent).font(Fonts.smallStrong).foregroundStyle(Palette.text)
-                        if let member { Text(member.role.name).font(Fonts.small).foregroundStyle(Palette.text2) }
-                    }
-                    Text("\(ModelChoice.displayName(nil, fallback: modelId)) · \(ModelChoice.efforts(for: modelId).first { $0.0 == effort }?.1 ?? effort.capitalized)")
-                        .font(Fonts.small).foregroundStyle(Palette.text2).lineLimit(1)
-                }
-                Spacer(minLength: 8)
-                // What it's doing, on the same line.
-                HStack(spacing: 6) {
-                    if working, case let .working(_, activity) = session.state {
-                        Spinner().frame(width: 10, height: 10)
-                        Text(activity).font(Fonts.small).foregroundStyle(Palette.text).lineLimit(1)
-                    } else if member != nil, session.isWorking, session.turns.contains(member!.id) {
-                        Text("Up next").font(Fonts.small).foregroundStyle(Palette.text2)
-                    } else {
-                        Text(session.messages.isEmpty ? "Ready" : member != nil && !speaking ? "Waiting" : "Waiting for you").font(Fonts.small).foregroundStyle(Palette.text3)
+        VStack(alignment: .leading, spacing: 8) {
+            Button { withAnimation(.easeOut(duration: 0.15)) { open.value.toggle() } } label: {
+                HStack(spacing: 8) {
+                    Avatar(provider: provider, size: 16)
+                    ModelName(name: ModelChoice.short(modelId), provider: provider)
+                    if let member { Text(member.role.name).font(Fonts.small).foregroundStyle(Palette.text3) }
+                    Spacer(minLength: 8)
+                    if let full {
+                        Circle().stroke(Palette.surface2, lineWidth: 2)
+                            .overlay(Circle().trim(from: 0, to: full).stroke(full > 0.8 ? Palette.red : provider.tint, style: .init(lineWidth: 2, lineCap: .round)).rotationEffect(.degrees(-90)))
+                            .frame(width: 11, height: 11)
+                        Text("\(Int((full * 100).rounded()))%").font(Fonts.small).foregroundStyle(full > 0.8 ? Palette.red : Palette.text2).monospacedDigit()
                     }
                 }
+                .frame(height: 28).contentShape(Rectangle())
             }
-            ContextMeter(session: session, used: speaking ? session.contextUsed : member?.contextUsed,
-                         window: speaking ? session.contextWindow : member?.contextWindow, canCompact: speaking)
+            .buttonStyle(.plain).help("How much of its context is used. Click for more.")
+            if open.value {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 4) {
+                        Text("Thinking: \(ModelChoice.efforts(for: modelId).first { $0.0 == effort }?.1 ?? effort.capitalized)")
+                        if working, case let .working(_, activity) = session.state { Text("· \(activity)").lineLimit(1) }
+                        else if let member, session.isWorking, session.turns.contains(member.id) { Text("· Up next") }
+                    }
+                    .font(Fonts.small).foregroundStyle(Palette.text2)
+                    ContextMeter(session: session, used: speaking ? session.contextUsed : member?.contextUsed,
+                                 window: speaking ? session.contextWindow : member?.contextWindow, canCompact: speaking)
+                }
+                .padding(.leading, 24).padding(.bottom, 4)
+            }
         }
-        .padding(10)
-        .background(Palette.surface, in: RoundedRectangle(cornerRadius: 10))
-        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(working ? Palette.accent : Palette.border))
     }
 }
 
@@ -471,7 +489,7 @@ struct ConnectionLogo: View {
 /// A section title, as in Claude's panel.
 private struct SectionTitle: View {
     let text: String
-    var body: some View { Text(text).font(Fonts.smallStrong).foregroundStyle(Palette.text2) }
+    var body: some View { Text(text).font(Fonts.smallStrong).foregroundStyle(Palette.text3) }
 }
 
 /// One row: icon, name, a quiet detail, and something on the right.
@@ -503,8 +521,8 @@ struct PanelRow<Trailing: View>: View {
         HStack(spacing: 10) {
             icon
             Text(title).font(Fonts.panel).foregroundStyle(Palette.text).lineLimit(1).truncationMode(.middle)
-            if let detail { Text(detail).font(Fonts.panel).foregroundStyle(Palette.text3).lineLimit(1).truncationMode(.head) }
             Spacer(minLength: 8)
+            if let detail { Text(detail).font(Fonts.small).foregroundStyle(Palette.text3).lineLimit(1).truncationMode(.head) }
             trailing
         }
         .frame(height: 28)
@@ -531,18 +549,17 @@ private struct EnvironmentSection: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
-            SectionTitle(text: "Environment")
+            SectionTitle(text: "Project")
             PanelRow(systemImage: "folder", title: noFolder ? "No project folder" : session.folder.lastPathComponent,
-                     detail: noFolder ? nil : (session.folder.deletingLastPathComponent().path as NSString).abbreviatingWithTildeInPath,
                      action: { model.chooseFolder(for: session) }) {
-                Text(noFolder ? "Choose" : "Change").font(Fonts.body).foregroundStyle(Palette.link)
+                Text(noFolder ? "Choose" : "Change").font(Fonts.small).foregroundStyle(Palette.text3)
             }
             if !noFolder, let b = DetailsPanel.branch(in: session.folder) {
                 PanelRow(systemImage: "arrow.triangle.branch", title: b)
             }
             let docs = ["CLAUDE.md", "AGENTS.md"].filter { FileManager.default.fileExists(atPath: session.folder.appendingPathComponent($0).path) }
-            PanelRow(systemImage: "doc.text", title: "Instructions", detail: docs.isEmpty ? nil : docs.joined(separator: ", "),
-                     action: docs.first.map { d in { NSWorkspace.shared.open(session.folder.appendingPathComponent(d)) } })
+            if !docs.isEmpty { PanelRow(systemImage: "doc.text", title: "Instructions", detail: docs.isEmpty ? nil : docs.joined(separator: ", "),
+                     action: docs.first.map { d in { NSWorkspace.shared.open(session.folder.appendingPathComponent(d)) } }) }
             let memories = session.setup?.memoryFolder.map { f in (try? FileManager.default.contentsOfDirectory(atPath: f.path))?.filter { $0.hasSuffix(".md") && $0 != "MEMORY.md" }.count ?? 0 } ?? 0
             let shared = SharedMemory.shared.facts.count
             PanelRow(systemImage: "brain", title: "Memory", detail: [memories > 0 ? "\(memories) here" : nil, shared > 0 ? "\(shared) shared" : nil].compactMap { $0 }.joined(separator: " · "))
@@ -559,13 +576,12 @@ private struct ToolsSection: View {
         VStack(alignment: .leading, spacing: 4) {
             SectionTitle(text: "Tools")
             PanelRow(systemImage: "globe", title: "Browser",
-                     detail: tab.flatMap { URL(string: $0.url)?.host()?.replacingOccurrences(of: "www.", with: "") } ?? "Nothing open",
-                     action: { model.openPanel(.browser) }) { chevron }
-            PanelRow(systemImage: "terminal", title: "Terminal", detail: terms == 0 ? "Opens in this chat's folder" : "\(terms) \(terms == 1 ? "tab" : "tabs")",
-                     action: { model.openPanel(.terminal) }) { chevron }
+                     detail: tab.flatMap { URL(string: $0.url)?.host()?.replacingOccurrences(of: "www.", with: "") } ?? nil,
+                     action: { model.openPanel(.browser) })
+            PanelRow(systemImage: "terminal", title: "Terminal", detail: terms == 0 ? nil : "\(terms) \(terms == 1 ? "tab" : "tabs")",
+                     action: { model.openPanel(.terminal) })
         }
     }
-    private var chevron: some View { Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold)).foregroundStyle(Palette.text3) }
 }
 
 private struct ConnectorsSection: View {
@@ -611,19 +627,39 @@ enum PanelLists {
     }
 }
 
-private struct OutputsSection: View {
-    let files: [String]
+extension PanelLists {
+    struct Note { var path: String; var title: String; var who: String }
+    /// Markdown files a model made: notes for you or the others. "EVIDENCE.md" reads as "Evidence", with who wrote it.
+    static func notes(_ s: Session) -> [Note] {
+        var out: [Note] = []
+        for m in s.messages {
+            for st in m.steps ?? [] where st.kind == .edit && !st.failed && st.title.hasPrefix("Created") {
+                guard let p = st.detail, (p as NSString).pathExtension.lowercased() == "md", !out.contains(where: { $0.path == p }) else { continue }
+                out.append(Note(path: p, title: title(p), who: m.agent))
+            }
+        }
+        return out.reversed()
+    }
+    static func title(_ path: String) -> String {
+        let words = ((path as NSString).lastPathComponent as NSString).deletingPathExtension.replacingOccurrences(of: #"[-_]+"#, with: " ", options: .regularExpression)
+        let plain = words == words.uppercased() ? words.lowercased() : words
+        return plain.prefix(1).uppercased() + plain.dropFirst()
+    }
+}
+
+private struct NotesSection: View {
+    let notes: [PanelLists.Note]
     @StateObject private var all = Box(false)
     var body: some View {
-        let shown = all.value ? files : Array(files.prefix(5))
         VStack(alignment: .leading, spacing: 4) {
-            SectionTitle(text: "Outputs")
-            ForEach(shown, id: \.self) { f in
-                let image = ["png", "jpg", "jpeg", "gif", "webp", "svg"].contains((f as NSString).pathExtension.lowercased())
-                PanelRow(systemImage: image ? "photo" : "chevron.left.forwardslash.chevron.right", title: (f as NSString).lastPathComponent,
-                         action: { NSWorkspace.shared.open(URL(fileURLWithPath: f)) })
+            SectionTitle(text: "Notes from the models")
+            ForEach(all.value ? notes : Array(notes.prefix(5)), id: \.path) { n in
+                PanelRow(systemImage: "doc.text", title: n.title, action: { NSWorkspace.shared.open(URL(fileURLWithPath: n.path)) }) {
+                    Text(n.who).font(Fonts.small).foregroundStyle(Palette.text3)
+                }
+                .help(n.path)
             }
-            if files.count > 5 { ShowMore(count: files.count - 5, all: $all.value) }
+            if notes.count > 5 { ShowMore(count: notes.count - 5, all: $all.value) }
         }
     }
 }
@@ -631,26 +667,17 @@ private struct OutputsSection: View {
 private struct ChangesSection: View {
     @Environment(AppModel.self) private var model
     let edits: [PanelLists.Edit]
-    @StateObject private var all = Box(false)
     var body: some View {
-        let shown = all.value ? edits : Array(edits.prefix(5))
         VStack(alignment: .leading, spacing: 4) {
             SectionTitle(text: "Changes")
-            ForEach(shown, id: \.path) { e in
-                PanelRow(systemImage: "plusminus.circle", title: (e.path as NSString).lastPathComponent,
-                         action: { model.changesFile = e.path; model.openPanel(.changes) }) {
-                    HStack(spacing: 6) {
-                        Text("+\(e.added)").font(Fonts.body).foregroundStyle(Palette.green)
-                        Text("−\(e.removed)").font(Fonts.body).foregroundStyle(Palette.red)
-                    }
-                }
+            PanelRow(systemImage: "folder", title: edits.count == 1 ? (edits[0].path as NSString).lastPathComponent : "\(edits.count) files",
+                     action: { model.changesFile = edits[0].path; model.openPanel(.changes) }) {
+                Text("+\(edits.map(\.added).reduce(0, +)) −\(edits.map(\.removed).reduce(0, +))").font(Fonts.small).foregroundStyle(Palette.text3).monospacedDigit()
             }
-            if edits.count > 5 { ShowMore(count: edits.count - 5, all: $all.value) }
         }
     }
 }
 
-/// The top of an open page: back to the panel, its name, Browser / Terminal, close.
 private struct PaneHeader: View {
     @Environment(AppModel.self) private var model
     let session: Session

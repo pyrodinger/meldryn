@@ -79,7 +79,7 @@ extension TeamPlan {
             if let colon = line.firstIndex(of: ":") {
                 let who = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased().replacingOccurrences(of: "@", with: "")
                 if let m = members.first(where: { m in
-                    [m.name, MemberChips.label(m, in: s), m.provider.agent, m.provider.name, m.role.name, ModelChoice.displayName(nil, fallback: m.model)]
+                    m.tags
                         .contains { $0.lowercased() == who }
                 }) {
                     owner = m.id
@@ -172,11 +172,12 @@ extension AppModel {
 
     /// What the Lead is told about plans, on a turn where it could propose one.
     func planInstructions(for m: Member, in s: Session) -> String? {
-        guard m.role == .lead, !m.once, s.members.filter({ !$0.once }).count > 1, !(s.plan?.live ?? false) else { return nil }
+        // A paused plan doesn't stand in the way: you've moved on, and a new plan takes its place.
+        guard m.role == .lead, !m.once, s.members.filter({ !$0.once }).count > 1, s.plan?.phase != .running else { return nil }
         let names = s.members.filter { !$0.once }.map { MemberChips.label($0, in: s) }.joined(separator: ", ")
         return """
 
-        If the user asks for real work that needs several steps or the others' help, don't start it yet: propose a plan. \
+        If the user asks for real work that needs several steps or the others' help, don't start it yet, unless they told you to go ahead without stopping: propose a plan. \
         Say in a sentence or two how you'd split it, then end your reply with a block like this:
         ```plan
         - \(MemberChips.label(m, in: s)): a step
@@ -211,11 +212,15 @@ extension AppModel {
 
     /// After the Lead's reply: a plan in it becomes the proposed plan, and the block leaves the text.
     func takePlan(from i: Int, in s: Session, lead: Member) {
-        guard s.messages.indices.contains(i), !(s.plan?.live ?? false) else { return }
+        guard s.messages.indices.contains(i) else { return }
         let (text, block) = TeamPlan.take("plan", from: s.messages[i].text)
         guard let block else { return }
         let steps = TeamPlan.parse(block, members: s.members.filter { !$0.once }, in: s, lead: lead.id)
-        guard steps.count >= 2 else { return }
+        // Not one to start (another is running, or it's a single step): shown as a plain list, never as code.
+        guard steps.count >= 2, s.plan?.phase != .running else {
+            s.messages[i].text = [text, block.trimmingCharacters(in: .whitespacesAndNewlines)].filter { !$0.isEmpty }.joined(separator: "\n\n")
+            return
+        }
         let goal = s.messages[..<i].last { $0.author == .you }?.text ?? "the user's request"
         s.messages[i].text = text
         s.messages[i].planned = true
@@ -308,16 +313,21 @@ extension AppModel {
 struct PlanPin: View {
     @Environment(AppModel.self) private var model
     let session: Session
-    @StateObject private var open = Box(true)
+    /// One line while the team works; click to see the steps.
+    @StateObject private var open = Box(false)
 
     var body: some View {
         if let p = session.plan, p.live {
             VStack(alignment: .leading, spacing: 4) {
                 Button { withAnimation(.easeOut(duration: 0.15)) { open.value.toggle() } } label: {
                     HStack(spacing: 8) {
-                        Image(systemName: "checklist").font(.system(size: 12)).foregroundStyle(Palette.text)
+                        Circle().stroke(Palette.surface2, lineWidth: 2)
+                            .overlay(Circle().trim(from: 0, to: p.steps.isEmpty ? 0 : CGFloat(p.doneCount) / CGFloat(p.steps.count))
+                                .stroke(Palette.accent, style: .init(lineWidth: 2, lineCap: .round)).rotationEffect(.degrees(-90)))
+                            .frame(width: 11, height: 11)
                         Text("Plan").font(Fonts.smallStrong).foregroundStyle(Palette.text)
-                        Text(p.goal).font(Fonts.small).foregroundStyle(Palette.text2).lineLimit(1)
+                        Text("\(p.doneCount) of \(p.steps.count)").font(Fonts.small).foregroundStyle(Palette.text3).monospacedDigit()
+                        Text(p.steps.first { $0.state == .working }.map { "Now: " + $0.text } ?? p.goal).font(Fonts.small).foregroundStyle(Palette.text2).lineLimit(1)
                         Spacer(minLength: 8)
                         status(p)
                         Image(systemName: "chevron.down").font(.system(size: 10, weight: .semibold)).foregroundStyle(Palette.text3)
@@ -326,7 +336,6 @@ struct PlanPin: View {
                     .frame(height: 24).contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                PlanBar(done: p.doneCount, total: p.steps.count).padding(.vertical, 4)
                 if open.value {
                     ForEach(p.steps) { st in PlanStepRow(session: session, step: st, live: true) }
                         .animation(Motion.settle, value: p.steps.map(\.state))
@@ -344,13 +353,10 @@ struct PlanPin: View {
                     .padding(.top, 4)
                 }
             }
-            .padding(.horizontal, 16).padding(.vertical, 10)
-            .background(Palette.surface, in: RoundedRectangle(cornerRadius: 12))
-            .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Palette.border))
-            .frame(maxWidth: 720)
-            .padding(.horizontal, 24).padding(.top, 12).padding(.bottom, 4)
+            .padding(.horizontal, 16).padding(.vertical, 6)
             .frame(maxWidth: .infinity)
             .background(Palette.bg)
+            .overlay(alignment: .bottom) { Rectangle().fill(Palette.border).frame(height: 1) }
             .transition(.opacity)
         }
     }
@@ -358,7 +364,7 @@ struct PlanPin: View {
     @ViewBuilder private func status(_ p: TeamPlan) -> some View {
         let working = p.steps.first { $0.state == .working }
         if p.phase == .paused {
-            Text("Paused · \(p.doneCount) of \(p.steps.count)").font(Fonts.small).foregroundStyle(Palette.amber)
+            Text("Paused").font(Fonts.small).foregroundStyle(Palette.amber)
         } else if !session.questions.isEmpty || !session.approvals.isEmpty, let w = working, !session.sideRuns.contains(where: { $0.step == w.id }),
                   let m = model.member(w.owner, in: session) {
             HStack(spacing: 6) {
@@ -369,10 +375,10 @@ struct PlanPin: View {
                   let r = session.sideRuns.first(where: { !$0.questions.isEmpty || !$0.approvals.isEmpty }) {
             HStack(spacing: 6) {
                 Circle().fill(Palette.amber).frame(width: 6, height: 6)
-                Text("\(Provider.of(r.model).agent) needs you").font(Fonts.smallStrong).foregroundStyle(Palette.amber)
+                Text("\(ModelChoice.short(r.model)) needs you").font(Fonts.smallStrong).foregroundStyle(Palette.amber)
             }
         } else {
-            Text((p.working > 1 ? "\(p.working) working · " : "") + "\(p.doneCount) of \(p.steps.count) done").font(Fonts.small).foregroundStyle(Palette.text3).monospacedDigit()
+            if p.working > 1 { Text("\(p.working) working").font(Fonts.small).foregroundStyle(Palette.text3).monospacedDigit() }
         }
     }
 }
@@ -412,7 +418,7 @@ struct PlanStepRow: View {
                 switch step.state {
                 case .done: Image(systemName: "checkmark").font(.system(size: 11, weight: .semibold)).foregroundStyle(Palette.green)
                 case .working:
-                    if waiting { Circle().fill(Palette.amber).frame(width: 7, height: 7) } else { Spinner().frame(width: 12, height: 12) }
+                    if waiting { Circle().fill(Palette.amber).frame(width: 7, height: 7) } else { Spinner(tint: owner?.provider.tint ?? Palette.accent).frame(width: 12, height: 12) }
                 case .todo: Circle().strokeBorder(Palette.text3, lineWidth: 1.5).frame(width: 12, height: 12)
                 }
             }
@@ -426,7 +432,7 @@ struct PlanStepRow: View {
             if live {
                 if let owner {
                     HStack(spacing: 6) {
-                        Avatar(provider: owner.provider, size: 18)
+                        Avatar(provider: owner.provider, size: 16)
                         Text(MemberChips.label(owner, in: session)).font(Fonts.small).foregroundStyle(Palette.text2)
                     }
                 }
@@ -441,7 +447,7 @@ struct PlanStepRow: View {
                     }
                 } label: {
                     HStack(spacing: 6) {
-                        if let owner { Avatar(provider: owner.provider, size: 18) }
+                        if let owner { Avatar(provider: owner.provider, size: 16) }
                         Text(owner.map { MemberChips.label($0, in: session) } ?? "Lead").font(Fonts.small).foregroundStyle(Palette.text2)
                         Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold)).foregroundStyle(Palette.text3)
                     }
@@ -518,34 +524,118 @@ struct PlanProposal: View {
                         .padding(.horizontal, 12).frame(height: 28)
                     Button { model.startPlan(session) } label: {
                         Text("Start").font(Fonts.smallStrong).foregroundStyle(.white).padding(.horizontal, 14).frame(height: 28)
-                            .background(Palette.accent, in: RoundedRectangle(cornerRadius: 8))
+                            .background(Palette.accentFill, in: RoundedRectangle(cornerRadius: 6))
                     }
                     .buttonStyle(.plain).disabled(session.isWorking || p.steps.isEmpty)
                     .help("Start the team on this plan")
                 }
                 .padding(.top, 4)
             }
-            .padding(.horizontal, 16).padding(.vertical, 12)
-            .background(Palette.surface, in: RoundedRectangle(cornerRadius: 12))
-            .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Palette.border))
+            .padding(12)
+            .background(Palette.surface, in: RoundedRectangle(cornerRadius: 8))
+            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Palette.border))
         }
     }
 }
 
 // MARK: In the chat
 
-/// A step starting: who handed what to whom, on one line.
+/// Work passed from one model to another: who to whom, what for, and how it's going. Opens to what went
+/// over and what came back. Finished ones fold to a line once something newer is going on.
 struct PassLine: View {
+    @Environment(AppModel.self) private var model
+    let session: Session
     let message: ChatMessage
     let pass: PlanPass
+    @StateObject private var open = Box(false)
+
+    private var step: TeamPlan.Step? {
+        session.plan?.steps.first { $0.text == pass.step && model.member($0.owner, in: session)?.model == pass.to }
+    }
+    private var latest: Bool { session.messages.last { $0.pass != nil }?.id == message.id }
+    private var got: Handoff? { step.flatMap { st in session.messages.first { $0.step == st.id }?.handoff } }
+    private var took: String? {
+        guard let a = step?.started, let b = step?.ended else { return nil }
+        return PlanStepRow.took(b.timeIntervalSince(a))
+    }
+
     var body: some View {
-        HStack(spacing: 8) {
-            Avatar(provider: Provider.of(pass.from), size: 18)
-            Image(systemName: "chevron.right").font(.system(size: 9, weight: .semibold)).foregroundStyle(Palette.text3)
-            Avatar(provider: Provider.of(pass.to), size: 18)
-            Text(message.text).font(Fonts.small).foregroundStyle(Palette.text2).lineLimit(1)
-            Spacer(minLength: 8)
+        let own = pass.from == pass.to
+        let small = !open.value && (own || step == nil || step?.state == .done && !latest)
+        VStack(alignment: .leading, spacing: 6) {
+            Button { withAnimation(.easeOut(duration: 0.15)) { open.value.toggle() } } label: {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 8) {
+                        if own { face(pass.to, named: true); Text("started").font(Fonts.small).foregroundStyle(Palette.text3) }
+                        else {
+                            face(pass.from, named: !small)
+                            Image(systemName: "arrow.right").font(.system(size: 10, weight: .medium)).foregroundStyle(Palette.text3)
+                            face(pass.to, named: !small)
+                        }
+                        if small { Text(pass.step).font(Fonts.panel).foregroundStyle(Palette.text2).lineLimit(1) }
+                        Spacer(minLength: 8)
+                        state
+                        if step?.state == .done || got != nil {
+                            Image(systemName: "chevron.right").font(.system(size: 9, weight: .semibold)).foregroundStyle(Palette.text3)
+                                .rotationEffect(.degrees(open.value ? 90 : 0))
+                        }
+                    }
+                    if !small {
+                        Text(pass.step).font(Fonts.panel.weight(.medium)).foregroundStyle(Palette.text).multilineTextAlignment(.leading)
+                            .lineLimit(open.value ? nil : 2)
+                    }
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            if open.value, step?.state == .done || got != nil {
+                Rectangle().fill(Palette.border).frame(height: 1).padding(.vertical, 4)
+                if let got {
+                    label("Passed over")
+                    line("text.bubble", "\(got.messages) \(got.messages == 1 ? "message" : "messages")" + (got.from.isEmpty ? "" : " from " + ListFormatter.localizedString(byJoining: got.from)))
+                    ForEach(got.work ?? [], id: \.self) { line("wrench.and.screwdriver", $0) }
+                }
+                if let done = step?.done {
+                    label("Sent back").padding(.top, got == nil ? 0 : 6)
+                    Text(done).font(Fonts.panel).foregroundStyle(Palette.reading).fixedSize(horizontal: false, vertical: true)
+                    ForEach(step?.decided ?? [], id: \.self) { line("checkmark", $0) }
+                }
+            }
+        }
+        .padding(.horizontal, small ? 0 : 12).padding(.vertical, small ? 2 : 10)
+        .background(small ? .clear : Palette.surface, in: RoundedRectangle(cornerRadius: 8))
+        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(small ? .clear : waiting ? Palette.amber : Palette.border))
+    }
+
+    private var waiting: Bool { step?.state == .working && session.needsYou }
+
+    @ViewBuilder private var state: some View {
+        switch step?.state {
+        case .working where waiting:
+            Circle().fill(Palette.amber).frame(width: 8, height: 8)
+            Text("Needs you").font(Fonts.smallStrong).foregroundStyle(Palette.amber)
+        case .working:
+            Spinner(tint: Provider.of(pass.to).tint)
+            if let a = step?.started { Text(a, style: .timer).font(Fonts.small).foregroundStyle(Palette.text2).monospacedDigit().fixedSize() }
+        case .done:
+            Image(systemName: "checkmark").font(.system(size: 10, weight: .semibold)).foregroundStyle(Palette.green)
+            Text(took.map { "Done in " + $0 } ?? "Done").font(Fonts.small).foregroundStyle(Palette.text2)
+        default:
             Text(message.date, format: .dateTime.hour().minute()).font(Fonts.small).foregroundStyle(Palette.text3)
+        }
+    }
+
+    private func face(_ id: String, named: Bool) -> some View {
+        HStack(spacing: 6) {
+            Avatar(provider: Provider.of(id), size: 16)
+            if named { ModelName(name: ModelChoice.short(id), provider: Provider.of(id)) }
+        }
+    }
+    private func label(_ s: String) -> some View { Text(s).font(Fonts.small).foregroundStyle(Palette.text3) }
+    private func line(_ icon: String, _ s: String) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+            Image(systemName: icon).font(.system(size: 10)).foregroundStyle(Palette.text3).frame(width: 14)
+            Text(s).font(Fonts.small).foregroundStyle(Palette.text2).fixedSize(horizontal: false, vertical: true)
         }
     }
 }
@@ -564,7 +654,7 @@ struct FoldedStep<Full: View>: View {
                     Avatar(provider: Provider.of(message.speaker ?? ""), size: 20)
                     VStack(alignment: .leading, spacing: 2) {
                         HStack(spacing: 6) {
-                            Text(Provider.of(message.speaker ?? "").agent).font(Fonts.smallStrong).foregroundStyle(Palette.text)
+                            ModelName(name: message.agent, provider: message.provider, size: 12)
                             Text(step?.text ?? "Step").font(Fonts.small).foregroundStyle(Palette.text2).lineLimit(1)
                         }
                         if let d = step?.done { Text(d).font(Fonts.panel).foregroundStyle(Palette.reading).fixedSize(horizontal: false, vertical: true) }
@@ -604,7 +694,15 @@ struct ReportCard: View {
             if !report.done.isEmpty { section(report.final ? "What you have now" : "Done", report.done) }
             if !report.decided.isEmpty { section("Decided", report.decided) }
             if !report.asks.isEmpty { needs }
-            if report.final { totals }
+            if report.final {
+                // The whole team's work, so the page is here whoever started it.
+                let end = session.messages.firstIndex { $0.id == message.id } ?? session.messages.endIndex
+                let since = session.messages[..<end].lastIndex { $0.report?.final == true }.map { $0 + 1 } ?? 0
+                let part = session.messages[since..<end].filter { $0.author == .claude }
+                SeeIt(text: part.reversed().map(\.text).first { SeeIt.page($0, []) != nil } ?? "", steps: part.flatMap { $0.steps ?? [] },
+                      latest: session.messages.last { $0.report != nil }?.id == message.id)
+                totals
+            }
         }
         .padding(16)
         .background(Palette.surface, in: RoundedRectangle(cornerRadius: 12))

@@ -19,7 +19,7 @@ struct QuestionCard: View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 12) {
                 Avatar(provider: session.provider, size: 20)
-                Text("\(session.provider.agent) has a question").font(Fonts.smallStrong).foregroundStyle(Palette.text)
+                Text("\(session.who) has a question").font(Fonts.smallStrong).foregroundStyle(Palette.text)
                 Spacer()
                 if question.items.count > 1 {
                     Text("\(step.value + 1) of \(question.items.count)").font(Fonts.small).foregroundStyle(Palette.text3)
@@ -125,7 +125,7 @@ struct PlanCard: View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 12) {
                 Avatar(provider: session.provider, size: 20)
-                Text("\(session.provider.agent)’s plan").font(Fonts.smallStrong).foregroundStyle(Palette.text)
+                Text("\(session.who)’s plan").font(Fonts.smallStrong).foregroundStyle(Palette.text)
                 Spacer()
                 Text("Plan only").font(Fonts.small).foregroundStyle(Palette.text3)
             }
