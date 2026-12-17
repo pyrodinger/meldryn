@@ -61,13 +61,20 @@ final class Accounts {
         byProvider[p] = byProvider[p]?.signedOut
     }
 
+    // The normal usage timer skips hidden accounts. Recheck the local sign-in first
+    // so we never request billing for someone who has actually logged out.
+    var needsGrokRecheck: Bool { rejected.contains(.grok) && !loading }
+
     func apply(_ result: [Provider: Account], readLimits: (Provider, @escaping (LimitRead) -> Void) -> Void) {
         let model = AppModel.shared
         for (p, current) in result {
             if rejected.contains(p) {
                 model.resetUsage(for: p)
                 byProvider[p] = current.signedOut
-                guard current.signedIn else { continue }
+                guard current.signedIn else {
+                    if p == .grok { rejected.remove(p) }
+                    continue
+                }
                 readLimits(p) { read in
                     guard case .known = read else { return }
                     self.rejected.remove(p)

@@ -38,11 +38,15 @@ func settingsParity() {
               "A sign-out clears identity and usage, including late updates")
         var checks = 0
         accounts.apply([.grok: account]) { _, finish in checks += 1; finish(.signedOut) }
-        check("Settings · stale credentials", checks == 1 && accounts.connected.isEmpty && app.grokUsage == nil,
+        check("Settings · stale credentials", checks == 1 && accounts.connected.isEmpty && app.grokUsage == nil && accounts.needsGrokRecheck,
               "A stale sign-in cannot reappear or start a refresh loop")
         accounts.apply([.grok: account]) { _, finish in checks += 1; finish(.known(usage)) }
-        check("Settings · verified reauthentication", checks == 2 && accounts.byProvider[.grok] == account && app.grokUsage == usage,
+        check("Settings · verified reauthentication", checks == 2 && accounts.byProvider[.grok] == account && app.grokUsage == usage && !accounts.needsGrokRecheck,
               "A successful check restores the signed-in account and current usage")
+        app.took(.signedOut, for: .grok, accounts: accounts)
+        accounts.apply([.grok: account.signedOut]) { _, _ in checks += 1 }
+        check("Settings · confirmed Grok logout", checks == 2 && accounts.connected.isEmpty && !accounts.needsGrokRecheck,
+              "No billing request or further automatic recheck after local logout")
     }
     let suite = "Meldryn.SettingsParity.\(UUID().uuidString)"
     if let prefs = UserDefaults(suiteName: suite) {

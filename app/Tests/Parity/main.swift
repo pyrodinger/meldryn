@@ -541,6 +541,7 @@ MainActor.assumeIsolated {
     // Screen control and automations.
     // Plan limits, read straight from each tool with no message sent.
     if kit("limits", paid: false) {
+        grokUsageParity(work)
         // Each state is told apart, with stand-in tools: nothing here needs a sign-in or the internet.
         let soon = ISO8601DateFormatter().string(from: Date().addingTimeInterval(3600)), past = ISO8601DateFormatter().string(from: Date().addingTimeInterval(-3600))
         func claude(_ body: String) -> String { #"{"type":"control_response","response":{"subtype":"success","request_id":"u","response":"# + body + "}}" }
@@ -568,7 +569,7 @@ MainActor.assumeIsolated {
         check("limits: signed out, as each tool really says it",
               read(C1, say("c-out", claude(#"{"subscription_type":null,"rate_limits_available":false,"rate_limits":null}"#))) == .signedOut
                 && read(G1, say("g-out", #"{"error":{"code":-32600,"message":"codex account authentication required to read rate limits"},"id":2}"#)) == .signedOut
-                && read(K1, say("k-out", #"{"jsonrpc":"2.0","id":2,"error":{"code":-32000,"message":"Authentication required"}}"#)) == .signedOut, "claude, codex, grok")
+                && read(K1, say("k-out", #"{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"Authentication required"}}"#)) == .signedOut, "claude, codex, grok")
         check("limits: no connection isn't signed out, and isn't zero",
               read(G1, say("g-net", #"{"error":{"code":-32603,"message":"error sending request: dns lookup failed"},"id":2}"#)) == .unavailable("no connection to the service"), "offline")
         check("limits: a tool that says nothing is given up on, once", read(K1, script("k-quiet", "exec sleep 30"), 1) == .unavailable("no answer within 1 seconds"), "timeout")

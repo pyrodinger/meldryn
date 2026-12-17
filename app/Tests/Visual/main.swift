@@ -24,7 +24,7 @@ where file.pathExtension == "ttf" {
 }
 var fixture = ""
 #if SIDEBAR_ACCOUNT_MENU
-let accountMenus = ["user-menu", "menu-one", "menu-out", "menu-narrow", "menu-wide", "menu-logout", "menu-stale"]
+let accountMenus = ["user-menu", "menu-one", "menu-out", "menu-narrow", "menu-wide", "menu-logout", "menu-stale", "menu-grok"]
 #endif
 UserDefaults.standard.set(["opus": "Opus 5.5"], forKey: "claudeVersions")
 let accounts = Accounts.shared
@@ -228,7 +228,7 @@ var states =
     states += ["continued"]
 #endif
 #if SIDEBAR_ACCOUNT_MENU
-    states += ["menu-narrow", "menu-wide", "menu-logout", "menu-stale"]
+    states += ["menu-narrow", "menu-wide", "menu-logout", "menu-stale", "menu-grok"]
 #endif
 let requested = Array(CommandLine.arguments.dropFirst())
 let names = requested.isEmpty ? states : requested
@@ -268,6 +268,10 @@ for state in names {
         for p in Array(providers.keys) { providers[p]?.signedIn = false }
     }
     accounts.byProvider = providers
+    if state == "menu-grok" {
+        model.took(.known(Usage(weekly: 0.37, weeklyResets: sampleTime.addingTimeInterval(172800), at: sampleTime)), for: .grok)
+    }
+    defer { if state == "menu-grok" { model.resetUsage(for: .grok) } }
     let tab =
         state.hasPrefix("memory-")
         ? "memory" : (["one-account": "accounts", "signed-out": "accounts", "rules": "permissions", "model-options": "models"][state] ?? state)

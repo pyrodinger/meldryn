@@ -48,6 +48,7 @@ final class AppModel {
     var gptUsage: Usage?
     var grokUsage: Usage?
     @ObservationIgnored private var limitsRead = Date.distantPast
+    @ObservationIgnored private var readingGrokUsage = false
     var search = ""
     var showDetails = UserDefaults.standard.object(forKey: "showDetails") as? Bool ?? false {
         didSet { UserDefaults.standard.set(showDetails, forKey: "showDetails") }
@@ -94,7 +95,7 @@ final class AppModel {
     }
     var changesFile: String?                  // the file open in Changes
     var grokCommands: [SlashCommand] = []     // Grok's commands and skills, as Grok Build lists them
-    /// A company's plan limits, when its tool reports them (Grok Build doesn't, outside its own app).
+    /// Discard windows that have reset since the last reading.
     func usage(for p: Provider) -> Usage? { (p == .openai ? gptUsage : p == .claude ? claudeUsage : grokUsage)?.holding() }
     /// How the last look at each plan went, so a limit that can't be read says why instead of showing old numbers as new.
     var limitReads: [Provider: LimitRead] = [:]
@@ -120,21 +121,32 @@ final class AppModel {
         guard ProcessInfo.processInfo.environment["HARNESS_NO_LIMITS"] == nil else { return }
         limitsRead = Date()
         for p in ModelPreferences.providers where Accounts.shared.byProvider[p]?.signedIn == true {
+            if p == .grok && readingGrokUsage { continue }
             readLimits(for: p) { [weak self] in self?.took($0, for: p) }
         }
     }
+
     func readLimits(for p: Provider, done: @escaping (LimitRead) -> Void) {
         guard ProcessInfo.processInfo.environment["HARNESS_NO_LIMITS"] == nil else { return }
         let epoch = usageEpoch[p, default: 0]
+        let isCurrent = { [weak self] in self?.usageEpoch[p, default: 0] == epoch }
         let receive: (LimitRead) -> Void = { [weak self] r in
-            guard let self, self.usageEpoch[p, default: 0] == epoch else { return }
+            guard let self, isCurrent() else { return }
+            if p == .grok { self.readingGrokUsage = false }
             done(r)
         }
-        switch p { case .claude: Limits.claude { receive($0) }; case .openai: Limits.gpt { receive($0) }; case .grok: Limits.grok { receive($0) } }
+        switch p {
+        case .claude: Limits.claude { receive($0) }
+        case .openai: Limits.gpt { receive($0) }
+        case .grok:
+            readingGrokUsage = true
+            Limits.grok(isCurrent: isCurrent, receive)
+        }
     }
     private var usageEpoch: [Provider: Int] = [:]
     func resetUsage(for p: Provider) {
         usageEpoch[p, default: 0] += 1
+        if p == .grok { readingGrokUsage = false }
         limitReads[p] = nil
         switch p { case .openai: gptUsage = nil; case .claude: claudeUsage = nil; case .grok: grokUsage = nil }
         UserDefaults.standard.removeObject(forKey: p == .openai ? "gptUsage" : p == .grok ? "grokUsage" : "claudeUsage")
@@ -166,7 +178,11 @@ final class AppModel {
         if ProcessInfo.processInfo.environment["HARNESS_NO_LIMITS"] == nil {
             refreshLimits(force: true)
             Timer.scheduledTimer(withTimeInterval: 300, repeats: true) { [weak self] _ in
-                MainActor.assumeIsolated { if NSApp.isActive { self?.refreshLimits() } }
+                MainActor.assumeIsolated {
+                    guard NSApp.isActive else { return }
+                    if Accounts.shared.needsGrokRecheck { Accounts.shared.refresh() }
+                    self?.refreshLimits()
+                }
             }
         }
         NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in

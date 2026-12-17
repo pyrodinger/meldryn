@@ -51,7 +51,8 @@ enum Limits {
     }
 
     /// Starts the tool, writes the lines, and reads its answers until `pick` settles it. Always answers once.
-    private static func ask(_ exe: URL?, _ args: [String], _ lines: [String], patience: TimeInterval, pick: @escaping ([String: Any]) -> LimitRead?,
+    private static func ask(_ exe: URL?, _ args: [String], _ lines: [String], afterInitialize: String? = nil,
+                            patience: TimeInterval, pick: @escaping ([String: Any]) -> LimitRead?,
                             _ done: @escaping (LimitRead) -> Void) {
         let tell: (LimitRead) -> Void = { r in DispatchQueue.main.async { done(r) } }
         guard let exe else { return tell(.missing) }
@@ -67,7 +68,9 @@ enum Limits {
             guard (try? p.run()) != nil else { return tell(.unavailable("the tool didn’t start")) }
             defer { if p.isRunning { p.terminate() } }
             let w = inPipe.fileHandleForWriting
-            lines.forEach { _ = try? w.write(contentsOf: Data(($0 + "\n").utf8)) }
+            func send(_ line: String) { try? w.write(contentsOf: Data((line + "\n").utf8)) }
+            lines.forEach(send)
+            var pending = afterInitialize
             let started = Date()
             let kill = DispatchWorkItem { if p.isRunning { p.terminate() } }
             DispatchQueue.global().asyncAfter(deadline: .now() + patience, execute: kill)
@@ -84,6 +87,14 @@ enum Limits {
                     let line = buf[buf.startIndex..<nl]
                     buf.removeSubrange(buf.startIndex...nl)
                     guard let d = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any] else { continue }
+                    if let request = pending {
+                        guard d["id"] as? Int == 1, d["method"] == nil else { continue }
+                        if let error = d["error"] { return tell(refusal(words(error))) }
+                        guard d["result"] is [String: Any] else { return tell(.unreadable) }
+                        pending = nil
+                        send(request)
+                        continue
+                    }
                     if let got = pick(d) { return tell(got) }
                 }
             }
@@ -156,9 +167,24 @@ enum Limits {
     }
 
     /// Grok Build: its billing call, the share of this period's credits used. Grok has one weekly allowance.
-    static func grok(_ exe: URL? = GrokEngine.executable, patience: TimeInterval = patience, _ done: @escaping (LimitRead) -> Void) {
-        ask(exe, ["agent", "stdio"],
-            [#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{}}}"#,
-             #"{"jsonrpc":"2.0","id":2,"method":"_x.ai/billing","params":{}}"#], patience: patience, pick: readGrok, done)
+    static func grok(_ exe: URL? = GrokEngine.executable, patience: TimeInterval = patience,
+                     isCurrent: @escaping () -> Bool = { true }, _ done: @escaping (LimitRead) -> Void) {
+        func read(_ finish: @escaping (LimitRead) -> Void) {
+            ask(exe, ["agent", "stdio"],
+                [#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{}}}"#],
+                afterInitialize: #"{"jsonrpc":"2.0","id":2,"method":"_x.ai/billing","params":{}}"#,
+                patience: patience, pick: readGrok, finish)
+        }
+        // A fresh Grok process can resolve a transient billing authentication failure.
+        // Only the final answer should reach the account and usage caches.
+        read { result in
+            switch result {
+            case .signedOut, .unavailable:
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
+                    if isCurrent() { read(done) }
+                }
+            default: done(result)
+            }
+        }
     }
 }
