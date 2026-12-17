@@ -7,7 +7,6 @@ MainActor.assumeIsolated {
     _ = NSApplication.shared
     let job = (try! JSONSerialization.jsonObject(with: FileHandle.standardInput.readDataToEndOfFile())) as! [String: Any]
     let app = AppModel.shared
-    Titler.standIn = { _ in "" }   // counted apart, so a run measures the model and not the title
     let s = app.newSession()
     s.titled = true
     s.model = job["model"] as! String; s.effort = job["effort"] as! String

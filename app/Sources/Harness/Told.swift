@@ -12,7 +12,13 @@ enum Told {
     private static var app: String { ClaudeEngine.displayNote + "\n\n" + ClaudeEngine.scheduleNote }
     private static var mine: String { UserProfile.instructions() }
 
-    static func now() -> Marks { [mark(app), mark(mine), mark(SharedMemory.shared.facts.map(\.text).joined(separator: "\n"))] }
+    // Count lets us check a prefix after an import. Lengths keep multiline facts distinct.
+    private static func memoryMark(_ facts: ArraySlice<Fact>) -> String {
+        let digest = mark(facts.map { "\($0.text.utf8.count):\($0.text)" }.joined())
+        return "\(facts.count):\(digest)"
+    }
+
+    static func now() -> Marks { [mark(app), mark(mine), memoryMark(SharedMemory.shared.facts[...])] }
 
     private static var all: [String: Marks] {
         get { UserDefaults.standard.dictionary(forKey: "told") as? [String: Marks] ?? [:] }
@@ -21,6 +27,23 @@ enum Told {
     static func stored(_ thread: String) -> Marks? { all[thread] }
     static func store(_ thread: String, _ m: Marks?) { if all[thread] != m { all[thread] = m } }
     static func isCurrent(_ thread: String?) -> Bool { thread.flatMap(stored) == now() }
+
+    private static func memoryUpdate(since old: String?) -> String? {
+        let facts = SharedMemory.shared.facts
+        if let old {
+            // Older versions stored just a digest. Skip the update if that list is unchanged.
+            if !old.contains(":"), old == mark(facts.map(\.text).joined(separator: "\n")) { return nil }
+            if let count = Int(old.prefix { $0 != ":" }), facts.indices.contains(count),
+               memoryMark(facts.prefix(count)) == old {
+                return "Added to shared memory. Earlier facts still apply:\n" +
+                    facts.dropFirst(count).map { "- " + $0.text }.joined(separator: "\n")
+            }
+        }
+        let instructions = old == nil ? SharedMemory.howTo + "\n" : ""
+        if facts.isEmpty { return instructions + "Shared memory is now empty: don't rely on facts listed earlier in this chat." }
+        return instructions + "Shared memory as it is now. It replaces any earlier list; what's missing from it was deleted or corrected, so don't rely on that:\n" +
+            facts.map { "- " + $0.text }.joined(separator: "\n")
+    }
 
     /// What changed since `was`, in words for the model; nil when nothing did. Not known: all of it.
     static func news(since was: Marks?) -> String? {
@@ -33,12 +56,7 @@ enum Told {
             parts.append(mine.isEmpty ? "The user removed their own instructions for every chat, so the earlier ones no longer hold."
                          : "The user's own instructions, for every chat. These replace any earlier ones:\n" + mine)
         }
-        if was?[2] != now[2] {
-            let facts = SharedMemory.shared.facts
-            parts.append((was == nil ? SharedMemory.howTo + "\n" : "")
-                + (facts.isEmpty ? "Shared memory is now empty: don't rely on facts listed earlier in this chat."
-                   : "Shared memory as it is now. It replaces any earlier list; what's missing from it was deleted or corrected, so don't rely on that:\n" + facts.map { "- " + $0.text }.joined(separator: "\n")))
-        }
+        if was?[2] != now[2], let update = memoryUpdate(since: was?[2]) { parts.append(update) }
         return parts.isEmpty ? nil : "<system-reminder>Changed since this chat began. No need to mention it.\n\n" + parts.joined(separator: "\n\n") + "</system-reminder>"
     }
 }

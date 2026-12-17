@@ -372,8 +372,9 @@ struct ClaudeSessions: SessionSource {
             return any as? [String: Any] ?? (any as? [[String: Any]])?.last { $0["type"] as? String == "result" }
         }
         let d = result(data) ?? data.split(separator: 0x0A).reversed().lazy.compactMap { result(Data($0)) }.first
-        if ok, let d, let one = try? JSONSerialization.data(withJSONObject: d), let r = Titler.read(one) {
-            return r.text.isEmpty ? .failure(LinkProblem("Claude Code finished without saying anything.")) : .success(r.text)
+        if ok, let d, d["is_error"] as? Bool != true, let result = d["result"] as? String {
+            let text = result.trimmingCharacters(in: .whitespacesAndNewlines)
+            return text.isEmpty ? .failure(LinkProblem("Claude Code finished without saying anything.")) : .success(text)
         }
         func line(_ s: String?) -> String? {
             s?.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }.last { !$0.isEmpty }.map { String($0.prefix(400)) }

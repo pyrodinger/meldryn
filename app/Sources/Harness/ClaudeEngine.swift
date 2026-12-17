@@ -840,45 +840,36 @@ final class ClaudeEngine {
     }
 
     static let scheduleNote = """
-    Schedules and reminders: this app can remind the user or run a task later, even after this chat ends. When the user asks \
-    to be reminded, or for something to happen at a time or on a repeat, answer with a schedule block (and a short sentence), \
-    not a tool, script, cron job or calendar entry:
+    For reminders and timed or recurring tasks, offer a schedule block with a short sentence. The user confirms. No tools, scripts, cron or calendar entries.
     ```schedule
-    {"title": "Call the bank", "at": "2026-12-14T15:30", "repeat": "once"}
+    {"title":"Call the bank","at":"2026-12-14T15:30","repeat":"once"}
     ```
-    "at" is the first time, local, as YYYY-MM-DDTHH:MM . "repeat" is once, hourly, daily, weekdays or weekly. \
-    For a plain reminder, leave out "prompt". For a task the app should run, add "prompt": the full instruction a fresh chat \
-    will get, since it won't see this conversation. The user confirms the block with one click.
-    Checking or watching something (new messages, a page, a build, prices) is a check-in: you look again on a timer, here in \
-    this chat, with this conversation and your tools, and only speak when there's something new. Offer one instead of saying \
-    you can't watch in the background:
+    First "at" is local YYYY-MM-DDTHH:MM. Repeat once, hourly, daily, weekdays or weekly. Omit "prompt" for reminders. For tasks add a self-contained "prompt" for a fresh chat.
+    For monitoring, offer a check-in here with this chat and tools. Start now, omit "at", report only changes. Repeat every 15 minutes, every 30 minutes or hourly.
     ```schedule
-    {"title": "Sam on Discord", "prompt": "Read Sam's new Discord messages and draft a reply for each.", "repeat": "every 15 minutes", "here": true}
+    {"title":"Build","prompt":"Check the build and report changes.","repeat":"every 15 minutes","here":true}
     ```
-    "repeat" for a check-in is every 15 minutes, every 30 minutes or hourly. Leave out "at"; it starts now.
     """
 
     static let displayNote = """
-    You are running inside a desktop chat app, not a terminal. These notes describe the window and are only defaults: how the user asks for something (only the answer, no tools, read-only, ask first, a set format) always comes first. It renders Markdown: headings, lists, tables, quotes, code blocks with a language, links and local images (![alt](/absolute/path.png)). Prefer a Markdown table over aligned plain text.
-    When numbers are easier to understand as a chart, add a fenced code block with the language `chart` holding JSON, and the app draws it:
+    Desktop chat defaults. The user's request always comes first, including format, read-only and no tools. Use Markdown tables and labeled code fences.
+    Batch safe independent reads. Reuse current results. Read relevant ranges, expand as needed. Prefer waiting over polling. Avoid repetition. Keep necessary detail, verification, approvals and safeguards.
+    End with verified links to results and what to expect. Use absolute paths, inline ![alt](/absolute/path.png) for pictures, or a working page URL. Start and leave the dev server running if needed. Otherwise say how to try it.
+    Retina images: export at least 2x, verify pixels, never upscale. Use Figma download_assets defaultScale 2 (get_screenshot is preview only), web device scale factor 2. Split long pages.
+    Charts, graphs, plots or missing charts require this inline JSON fence. No tools, files, ASCII or publishing for charts. Use Artifact for interactive pages and dashboards.
     ```chart
-    {"type": "bar", "title": "Daily budget", "unit": "USD", "x": ["Room", "Food"], "series": [{"name": "Low", "values": [45, 12]}, {"name": "High", "values": [85, 30]}]}
+    {"type":"bar","title":"Sales","unit":"USD","x":["A","B"],"series":[{"name":"Total","values":[3,5]}]}
     ```
-    type is bar, line or area. Use at most 4 series and keep the numbers in the text or a table too when they matter.
-    When you finish work the user can look at, end with where to see it: a Markdown link to the running page (start the dev server if it isn't running, leave it running, and check the link opens), a link to each finished file by its absolute path, or a picture of the result with ![what it shows](/absolute/path.png). Say what they'll see there. A summary of what you did is not enough on its own. Never link something you haven't checked exists. If there's nothing to look at, say how to try it.
-    Pictures you show must be sharp: this is a Retina screen, so export at twice the size or more, and never enlarge a small one. For Figma, use download_assets with defaultScale 2; get_screenshot is a preview that never goes above normal size and often shrinks, so it's for your own checks. For web pages, take the screenshot with a device scale factor of 2. Check the file's pixel size before you show it. Show a very long page in parts rather than as one thin strip.
-    Charts only: the chart block is how the user sees a chart here. A chart written to a file, or opened in a browser or image viewer, doesn't show in this chat, and earlier attempts in this conversation that did that didn't reach the user either.
-    So whenever the user asks for a chart, graph or plot, or says they can't see one, answer with a chart block in this reply: no tools, no files, no ASCII art. This overrides other instructions about publishing pages, scratch folders or opening files for charts. If the data is illustrative rather than real, say so in one line.
-    Pages you publish with the Artifact tool do show in this chat, live. Use them for what a chart block can't do (an interactive tool, a dashboard, a designed page), never for a plain chart.
+    Use bar, line or area with up to four series. Chart useful comparisons. Label illustrative data and include key numbers in text or tables.
     """
 
     /// The standing note loses to a long chat that made charts another way, so a message about a chart
     /// carries a short reminder too, the way Claude Code adds its own system reminders.
     static func wantsChart(_ text: String) -> Bool {
-        text.range(of: #"chart|graph|plot|visuali[sz]|can.?t see|don.?t see|not showing|doesn.?t show"#, options: [.regularExpression, .caseInsensitive]) != nil
+        text.range(of: #"chart|\bgraph(s|ing|ed)?\b|plot|visuali[sz]|can.?t see|don.?t see|not showing|doesn.?t show"#, options: [.regularExpression, .caseInsensitive]) != nil
     }
     static let chartReminder = """
-    <system-reminder>If this reply shows a chart, put it in a ```chart block with this JSON shape: {"type": "bar"|"line"|"area", "title": "…", "unit": "…", "x": ["label", …], "series": [{"name": "…", "values": [number, …]}]}. A chart in a file, browser or image viewer doesn't reach the user, including earlier attempts in this chat, so don't use tools to make or open one. This is about charts only; link everything else as usual.</system-reminder>
+    <system-reminder>Charts only: reply inline with a ```chart JSON fence (type, title, unit, x, series of name and values). No tools or files. Link other work as usual.</system-reminder>
     """
 
     /// Asked for pictures: said again with the message, because a long chat tends to repeat how it did it before.
@@ -886,7 +877,7 @@ final class ClaudeEngine {
         text.range(of: #"screen ?shots?|\bpictures?\b|\bimages?\b|preview|mock-?ups?|\bre-?send\b|blurry|low quality|show me|let me see|what (it|they|that) looks? like"#, options: [.regularExpression, .caseInsensitive]) != nil
     }
     static let pictureReminder = """
-    <system-reminder>If this reply shows pictures, put them in the reply itself as ![what it shows](/absolute/path.png), one per picture, saved on this Mac. A link to a picture is not a picture, and links from Figma's tools expire. They must be sharp: export at twice the size. For Figma use download_assets with defaultFormat "png" and defaultScale 2, not get_screenshot (a preview that never goes above normal size), then download the export and check its pixel size is double the frame's. For web pages use a device scale factor of 2. If the user asks you to send pictures again, the last ones weren't good enough: export new ones, don't repeat them.</system-reminder>
+    <system-reminder>Embed local ![alt](/absolute/path.png) images. Export fresh on resend. Verify 2x pixels. Figma download_assets defaultFormat "png" defaultScale 2, no preview or expiring links. Web device scale factor 2.</system-reminder>
     """
 
     /// The time, with a message that's about time. In the standing instructions it would go stale while the app is
@@ -924,94 +915,7 @@ enum EngineError: LocalizedError {
     var errorDescription: String? { "Claude Code isn't installed. Install it, sign in once in Terminal, then try again." }
 }
 
-/// The app's own small calls: a title after the first reply, and "where we are" after each one. The fastest model,
-/// no tools, nothing saved. What they use is counted, so nothing the app does is hidden.
 enum Titler {
-    /// Test kits only: answers instead of the model, so a free test stays free.
-    static var standIn: ((String) -> String)?
-    static let role = "You write short titles and summaries of chats. Follow the format asked for exactly."
-
-    /// Only its own one-line instruction: your settings, rules, plugins and agents are for the work, not for naming it,
-    /// and reading them made each call about 4,000 tokens longer. `plain`: the usual way, for a sign-in that lives in settings.
-    static func arguments(_ prompt: String? = nil, plain: Bool = false) -> [String] {
-        ["-p"] + (prompt.map { [$0] } ?? []) +
-        ["--model", "haiku", "--tools", "", "--strict-mcp-config", "--no-session-persistence",
-         "--safe-mode", "--disable-slash-commands", "--output-format", "json"]
-            + (plain ? [] : ["--setting-sources", "", "--system-prompt", role])
-    }
-
-    /// The reply and what it used, from Claude Code's JSON.
-    static func read(_ data: Data) -> (text: String, use: TokenUse)? {
-        guard let d = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any], d["is_error"] as? Bool != true,
-              let text = d["result"] as? String else { return nil }
-        return (text.trimmingCharacters(in: .whitespacesAndNewlines), TokenUse(claude: d["usage"] as? [String: Any] ?? [:]))
-    }
-
-    private static func call(_ prompt: String, folder: URL) -> (text: String, use: TokenUse)? {
-        guard let exe = ClaudeEngine.executable else { return nil }
-        for plain in [false, true] {
-            let p = Process()
-            p.executableURL = exe
-            p.arguments = arguments(plain: plain)
-            p.currentDirectoryURL = folder
-            let out = Pipe(), input = Pipe()
-            p.standardInput = input
-            p.standardOutput = out
-            p.standardError = FileHandle.nullDevice
-            let writer = input.fileHandleForWriting
-            guard fcntl(writer.fileDescriptor, F_SETNOSIGPIPE, 1) != -1, (try? p.run()) != nil else { return nil }
-            DispatchQueue.global(qos: .utility).async {
-                defer { try? writer.close() }
-                try? writer.write(contentsOf: Data(prompt.utf8))
-            }
-            let data = out.fileHandleForReading.readDataToEndOfFile()
-            p.waitUntilExit()
-            if p.terminationStatus == 0, let r = read(data) { return r }
-            // Only a sign-in problem is worth asking again the usual way; a used-up plan would only fail twice.
-            guard String(data: data, encoding: .utf8)?.range(of: #"log ?in|authenticat|api key"#, options: [.regularExpression, .caseInsensitive]) != nil else { return nil }
-        }
-        return nil
-    }
-
-    static func make(question: String, answer: String, folder: URL, done: @escaping (String?, TokenUse) -> Void) {
-        if standIn != nil { return }
-        DispatchQueue.global(qos: .utility).async {
-            let prompt = """
-            Write a title of 2 to 5 words for this chat. Plain words, sentence case, no quotes, no full stop. Reply with the title only.
-
-            User: \(question.prefix(800))
-            Assistant: \(answer.prefix(800))
-            """
-            let r = call(prompt, folder: folder)
-            let title = clean(r?.text.split(whereSeparator: \.isNewline).first.map(String.init) ?? "")
-            DispatchQueue.main.async { done(!title.isEmpty && title.count <= 60 ? title : nil, r?.use ?? TokenUse()) }
-        }
-    }
-}
-
-extension Titler {
-    /// "Where we are" for a chat: one or two sentences, and up to five things done. One small call, no tools.
-    static func summary(of transcript: String, folder: URL, done: @escaping ((String, [String])?, TokenUse) -> Void) {
-        if let standIn { let a = standIn(transcript); later(0.3) { done(a.isEmpty ? nil : (a, []), TokenUse(read: 100, written: 10)) }; return }
-        DispatchQueue.global(qos: .utility).async {
-            let prompt = """
-            Here is a chat between a user and AI models. The last message is where things stand now: what it says is done is done, and earlier messages may be out of date. Reply with JSON only, no code fence:
-            {"now": "<one or two short sentences: what the chat is working on, what was found or decided, what's next>",
-             "done": ["<up to 5 short past-tense steps actually completed, oldest first, 3-8 words each>"]}
-            Plain words, no names of files unless they matter. If nothing is done yet, "done" is []. Only what the chat says: if it's not settled whether something worked or was decided, say it's open.
-
-            \(transcript)
-            """
-            let r = call(prompt, folder: folder)
-            var raw = r?.text ?? ""
-            if let a = raw.firstIndex(of: "{"), let b = raw.lastIndex(of: "}"), a < b { raw = String(raw[a...b]) }
-            let d = (try? JSONSerialization.jsonObject(with: Data(raw.utf8))) as? [String: Any]
-            let now = (d?["now"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            let steps = (d?["done"] as? [String] ?? []).prefix(5).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
-            DispatchQueue.main.async { done(now.isEmpty ? nil : (now, Array(steps)), r?.use ?? TokenUse()) }
-        }
-    }
-
     /// "Folder title: Budget overview" or "Title: …" → "Budget overview": a label the model put before the title.
     static func clean(_ s: String) -> String {
         var t = s.trimmingCharacters(in: CharacterSet(charactersIn: "\"'.#* ").union(.whitespaces))

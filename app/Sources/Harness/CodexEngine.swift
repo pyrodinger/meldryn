@@ -79,7 +79,7 @@ final class CodexEngine: ProviderEngine {
     private var toolAsks: Set<String> = []
     private var turnUse = TokenUse()                            // this turn's model calls, added up
     private var openReply = ""        // what has streamed of the message being written
-    private var lastTotal: Int?                      // approvals that came as MCP elicitations
+    private var countedTotals: Set<Int> = []
 
     init(sessionId: String?, model: String, effort: String, folder: URL, onEvents: @escaping ([EngineEvent]) -> Void) {
         self.sessionId = sessionId
@@ -386,7 +386,7 @@ final class CodexEngine: ProviderEngine {
         toolAsks = []
         openReply = ""
         turnUse = TokenUse()
-        lastTotal = nil
+        countedTotals.removeAll()
     }
 
     func answer(_ a: Approval, allow: Bool, note: String? = nil) {
@@ -631,7 +631,7 @@ final class CodexEngine: ProviderEngine {
         }
         let events = notification(method, params)
         if method == "turn/completed" {
-            interrupting = false; turnId = nil; scheduleIdleClose()
+            interrupting = false; scheduleIdleClose()
             afterFirstTurn?()
             afterFirstTurn = nil
         }
@@ -717,12 +717,14 @@ final class CodexEngine: ProviderEngine {
             s.output = plan.joined(separator: "\n")
             return [.step(s), .stepResult(id: s.id, output: s.output ?? "", failed: false, image: nil)]
         case "thread/tokenUsage/updated":
+            if let thread = p["threadId"] as? String, thread != sessionId { return [] }
+            if let turn = p["turnId"] as? String, turn != turnId { return [] }
             let u = p["tokenUsage"] as? [String: Any]
             let last = u?["last"] as? [String: Any]
-            // Each update is one model call ("last"); the same total twice is the same call.
+            // A replay can arrive after other calls. Only count a cumulative total once per turn.
             let total = (u?["total"] as? [String: Any])?["totalTokens"] as? Int
-            if let last, total != lastTotal {
-                lastTotal = total
+            if turnId != nil, let last, let total {
+                guard countedTotals.insert(total).inserted else { return [] }
                 turnUse = turnUse + TokenUse(read: last["inputTokens"] as? Int ?? 0, cached: last["cachedInputTokens"] as? Int,
                                              written: last["outputTokens"] as? Int ?? 0, thought: last["reasoningOutputTokens"] as? Int)
             }
@@ -749,6 +751,8 @@ final class CodexEngine: ProviderEngine {
             let status = turn?["status"] as? String
             let err = (turn?["error"] as? [String: Any])?["message"] as? String
             let spent = turnUse
+            turnId = nil
+            countedTotals.removeAll()
             turnUse = TokenUse()
             openReply = ""
             let mark: [EngineEvent] = (turn?["id"] as? String).map { [.mark($0)] } ?? []

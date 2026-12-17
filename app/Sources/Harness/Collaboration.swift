@@ -81,7 +81,7 @@ extension AppModel {
             (.reviewer, "reviews?|checks?"), (.builder, "builds?|codes?|implements?|designs?|writes? the code"), (.lead, "leads?"),
         ]
         var loose: [(UUID, Member.Role)] = [], outright: [(UUID, Member.Role)] = []
-        for sentence in text.replacingOccurrences(of: #"[.!;](?=\s|$)|(?<=\?)"#, with: "\n", options: .regularExpression)   // not the dot in "Opus 5.5"
+        for sentence in routingText(text).replacingOccurrences(of: #"[.!;](?=\s|$)|(?<=\?)"#, with: "\n", options: .regularExpression)   // not the dot in "Opus 5.5"
             .components(separatedBy: "\n") where !sentence.contains("?") {
             // Where each member is named; what follows, up to the next name, is said about that member.
             var at: [(Range<String.Index>, Member)] = []
@@ -152,10 +152,23 @@ extension AppModel {
         return words.range(of: #"^\s*(?:@\S+(?:\s+|$))+"#, options: .regularExpression).map { String(words[$0]) } ?? ""
     }
 
+    /// Examples must not start paid turns or reassign roles. Keep the original words in the chat.
+    private static func routingText(_ text: String) -> String {
+        guard text.contains("@") || text.contains("`") || text.contains("~~~") || text.contains(">") else { return text }
+        return ChatExport.withoutCode(text)
+            .replacingOccurrences(of: #"(?m)^[ \t]*>.*$|`+[^`\n]+`+|(?<=[\p{L}\p{N}/\\+])@[\p{L}\p{N}._-]*"#,
+                                  with: "[omitted]", options: .regularExpression)
+    }
+
+    static func everyone(in text: String) -> Bool {
+        text.localizedCaseInsensitiveContains("@everyone") &&
+            routingText(text).range(of: #"@everyone\b"#, options: [.regularExpression, .caseInsensitive]) != nil
+    }
+
     /// Who answers this message: @Everyone → all of them in turn (Lead, Builders, Reviewers);
     /// anyone named with @; else who it's sent to; else the Lead.
     func order(for text: String, in s: Session) -> [UUID] {
-        if text.range(of: #"@everyone\b"#, options: [.regularExpression, .caseInsensitive]) != nil {
+        if Self.everyone(in: text) {
             let rank: [Member.Role: Int] = [.lead: 0, .builder: 1, .reviewer: 2]
             return s.members.filter { !$0.once }.enumerated()
                 .sorted { (rank[$0.element.role]!, $0.offset) < (rank[$1.element.role]!, $1.offset) }.map(\.element.id)
@@ -163,10 +176,7 @@ extension AppModel {
         // Only a tag that opens the message sends it there. Further in ("then @GPT reviews") it's part of
         // what you're asking, so the Lead still takes it and can plan around it.
         let opening = Self.openingTags(text)
-        let named = opening.isEmpty ? [] : s.members.filter { m in
-            m.tags.contains { opening.range(of: "@" + $0.replacingOccurrences(of: " ", with: ""), options: [.caseInsensitive]) != nil
-                || text.lowercased().hasPrefix("@" + $0.lowercased()) }
-        }
+        let named = opening.isEmpty ? [] : s.members.filter { Member.tagged($0.tags, in: opening) }
         if !named.isEmpty { return named.map(\.id) }
         if let t = s.target, s.members.contains(where: { $0.id == t }) { return [t] }
         // By default the Lead answers. The others come in when the Lead hands off to them,
@@ -193,6 +203,8 @@ extension AppModel {
     /// "@GPT …" in a one-on-one asks a model that isn't here yet, once.
     func askOnceIfNamed(_ text: String, in s: Session) {
         guard !s.messages.isEmpty || s.isCollab else { return }
+        let text = Self.routingText(text)
+        guard text.contains("@") else { return }
         // A model by name ("@Fable", "@Opus"), typed rather than picked: that model, once.
         var asked: Set<Provider> = []
         for c in ModelChoice.claude + ModelChoice.gpt + ModelChoice.grok where c.id != s.model {
@@ -204,7 +216,7 @@ extension AppModel {
             asked.insert(Provider.of(c.id))
         }
         for p in [Provider.openai, .claude, .grok] where (p != s.provider || s.isCollab) && !asked.contains(p) {
-            guard text.range(of: "@" + p.agent, options: .caseInsensitive) != nil || text.range(of: "@" + p.name, options: .caseInsensitive) != nil,
+            guard Member.tagged([p.agent, p.name], in: text),
                   !s.members.contains(where: { $0.provider == p }) else { continue }
             // The model you're talking to hasn't seen this message: it went to the guest.
             guard let id = ModelPreferences.resolved(p) else { continue }
@@ -272,7 +284,9 @@ extension AppModel {
                 let own: (ChatMessage) -> Bool = { $0.speaker == m.model && $0.role == (m.once ? "Asked once" : m.role.name) }
                 let unseen = s.messages.dropFirst(min(m.seen, s.messages.count))
                 if let h = Self.handoff(unseen, sent: prompt, own: own), !h.from.isEmpty || h.messages > 1 { s.pendingHandoff = h }
-                try self.engine(for: s).send(Self.withContinuation(prompt, for: m, in: s), attachments: files)
+                let engine = self.engine(for: s)
+                engine.recap = Self.teamRecovery(for: m, in: s)
+                try engine.send(Self.withContinuation(prompt, for: m, in: s), attachments: files)
                 turn.handed = Date(); s.told = s.messages.count
             } catch {
                 self.finish(s, error: error.localizedDescription)
@@ -280,11 +294,14 @@ extension AppModel {
         }
     }
 
+    private static let fullTeamTail = 6
+    private static let briefTeamThreshold = 10
+
     /// Messages as a model reads them, skipping its own. `brief`: older messages shortened, so a model
     /// joining a long chat reads it in one quick pass; the latest stay word for word.
     static func lines(_ msgs: ArraySlice<ChatMessage>, skipping own: ((ChatMessage) -> Bool)? = nil,
                       brief: Bool = false, keepFirst: Bool = false) -> [String] {
-        let keepWhole = msgs.count - 6
+        let keepWhole = msgs.count - fullTeamTail
         func clip(_ t: String, _ n: Int) -> String { t.count > n ? String(t.prefix(n)) + " […]" : t }
         return msgs.enumerated().compactMap { i, msg -> String? in
             let short = brief && i < keepWhole && !(keepFirst && i == 0)
@@ -324,14 +341,10 @@ extension AppModel {
     static func teamwork(_ m: Member, others: [Member]) -> String {
         let name = "@" + (others.first.map { ModelChoice.family($0.model) } ?? "Name")
         let share = m.role == .lead || m.role == .builder && !others.contains { $0.role == .lead }
-        return " Work as a team: the user says what they want, and you and the others sort out who does what. "
-            + (share ? "Do your part and bring in the others for theirs when it helps, such as a second pair of eyes or a separate piece; don't do everything alone, and don't ask the user who should do it. "
-                     : "Do your part fully, then pass it on. ")
-            + "To pass work on or reply to someone, write \(name) in your message and say exactly what you need or found; they answer next, so never ask the user to pass it along. "
-            + "When you check someone's work, work it out yourself before you judge it. If it's right, say so in a line: that's a complete review, and there's no need to find a fault. If it's wrong, show why and send it back to whoever did it. "
-            + (share ? "When they're done you get the turn back to check it and finish, so end your message after handing on. " : "")
-            + "Tagging someone starts their turn, so don't tag anyone for small talk, to say thanks, or when you can answer alone."
-            + (share ? "" : " If you have nothing useful to add, reply with only PASS and it won't be shown.")
+        return (share ? " Divide work yourself when useful. After delegating, stop. You get the turn back to verify and finish."
+                      : " Complete your part. If nothing to add, reply only PASS.")
+            + " A tag like \(name) starts a turn. Tag only for needed work or feedback, with the exact request or finding. Never ask the user to relay it."
+            + " To review, work it out yourself. If correct, say so in one line and that's a complete review. Otherwise show why and return it to the author."
     }
 
     private static func withContinuation(_ prompt: String, for m: Member, in s: Session) -> String {
@@ -345,16 +358,37 @@ extension AppModel {
         Self.withContinuation(teamPrompt(for: m, in: s), for: m, in: s)
     }
 
+    private static func teamStart(_ m: Member, in s: Session) -> Int {
+        if let from = s.plan?.steps.first(where: { $0.state == .working && $0.owner == m.id })?.takeoverFrom,
+           let i = s.messages.firstIndex(where: { $0.id == from }) { return min(m.seen, i) }
+        return min(m.seen, s.messages.count)
+    }
+
+    static func teamRecovery(for m: Member, in s: Session) -> () -> String {
+        var end = teamStart(m, in: s)
+        // The first prompt shortens older history. A returning member skips its
+        // own replies. Keep that material on recovery, omitting only a complete suffix.
+        if end == 0 {
+            if s.messages.count > briefTeamThreshold { end = s.messages.count - fullTeamTail }
+        } else if let own = s.messages[end...].lastIndex(where: {
+            $0.author == .claude && $0.speaker == m.model && $0.role == (m.once ? "Asked once" : m.role.name)
+        }) {
+            end = own + 1
+        }
+        return recovery(s, before: end, includeContinuation: m.seen > 0 && m.nativeId != nil)
+    }
+
     private func teamPrompt(for m: Member, in s: Session) -> String {
         var m = m
-        if let from = s.plan?.steps.first(where: { $0.state == .working && $0.owner == m.id })?.takeoverFrom,
-           let i = s.messages.firstIndex(where: { $0.id == from }) { m.seen = min(m.seen, i) }
+        m.seen = Self.teamStart(m, in: s)
         let roster = s.members.map { o in
-            "- \(o.name) (\(ModelChoice.displayName(nil, fallback: o.model))), \(o.once ? "asked for this one answer" : o.role.name): \(o.once ? "answers once, then leaves." : o.role.job)"
+            let full = ModelChoice.displayName(nil, fallback: o.model)
+            let name = o.name == full ? full : "\(o.name) (\(full))"
+            return "- \(name): \(o.once ? "one answer only" : o.role.name + ". " + o.role.job)"
         }.joined(separator: "\n")
         let unseen = s.messages.dropFirst(min(m.seen, s.messages.count))
         // A long chat, read for the first time: the summary, older messages shortened, the latest in full.
-        let brief = m.seen == 0 && unseen.count > 10
+        let brief = m.seen == 0 && unseen.count > Self.briefTeamThreshold
         var new = Self.lines(unseen, skipping: { msg in
             m.seen > 0 && msg.speaker == m.model && msg.role == (m.once ? "Asked once" : m.role.name)
         }, brief: brief, keepFirst: s.chatState.continuedFrom != nil && s.chatState.handoff == nil)
@@ -362,36 +396,22 @@ extension AppModel {
             let upTo = s.summary?.messages ?? 0
             new.insert("Summary of the chat\(upTo < s.messages.count ? " up to message \(upTo) of \(s.messages.count); what comes after it below is newer and wins" : " so far"): \(sum)\n(Older messages are shortened with […]; the latest are in full.)", at: 0)
         }
-        let who = m.once ? "asked to give one answer" : "the \(m.role.name)"
-        // A step of the team's plan: just that step, and a summary at the end.
-        if let step = stepInstructions(for: m, in: s) {
-            return """
-            <collaboration>
-            You're in a group chat in Meldryn with the user and other AI models. You are \(m.name), \(who).
-            Who's here:
-            \(roster)
-            \(m.seen == 0 ? "The chat so far" : "New since your last turn"):
-
-            \(new.joined(separator: "\n\n"))
-            </collaboration>
-
-            \(step)\(m.role == .reviewer || m.access == .plan ? " Don't change files." : "")\(backToYou(m, in: s))
-            """
-        }
-        return """
+        let chat = """
         <collaboration>
-        You're in a group chat in Meldryn with the user and other AI models. You are \(m.name), \(who).
-        Who's here:
+        Meldryn team. You are \(m.name), \(m.once ? "guest for one answer" : m.role.name).
         \(roster)
-        \(m.seen == 0 ? "The chat so far" : "New since your last turn"):
-
+        \(m.seen == 0 ? "Chat" : "Since your last turn"):
         \(new.joined(separator: "\n\n"))
         </collaboration>
-
-        It's your turn. Answer the user directly, as \(m.name). Build on what the others said instead of repeating it; if you agree, say so briefly.\
-        \(m.once ? " If you have nothing useful to add, reply with only PASS and it won't be shown." : Self.teamwork(m, others: s.members.filter { $0.id != m.id }))\
-        \(m.role == .reviewer || m.access == .plan ? " Don't change files." : "")\(planInstructions(for: m, in: s) ?? "")\(backToYou(m, in: s))
         """
+        let readOnly = m.role == .reviewer || m.access == .plan ? "\nDon't change files." : ""
+        let returning = backToYou(m, in: s)
+        if let step = stepInstructions(for: m, in: s) {
+            return chat + "\n\n" + step + readOnly + returning
+        }
+        let instructions = m.once ? " If nothing to add, reply only PASS." : Self.teamwork(m, others: s.members.filter { $0.id != m.id })
+        return chat + "\n\nAnswer the user directly. Build on prior replies without repeating them."
+            + instructions + readOnly + (planInstructions(for: m, in: s) ?? "") + returning
     }
 
     /// Whether the files differ from the checkpoint taken before this turn. Outside git there's no
@@ -416,15 +436,16 @@ extension AppModel {
     /// Who a reply brings in: anyone it tags, a Reviewer when it edited files, and a model you asked
     /// once before (so "@Fable, can you check this?" reaches Fable).
     func handedTo(by reply: ChatMessage, from: Member, in s: Session) -> (members: [UUID], guests: [String]) {
+        let text = Self.routingText(reply.text)
         let here = s.members.filter { m in
             m.id != from.id && !m.once && !s.turns.contains(m.id)
-                && (Member.tagged(m.tags, in: reply.text)
+                && (Member.tagged(m.tags, in: text)
                     || m.role == .reviewer && (reply.steps ?? []).contains { $0.kind == .edit })
         }.map(\.id)
         let all = ModelChoice.claude + ModelChoice.gpt + ModelChoice.grok
         let guests = s.guests.map(\.model).filter { g in
             g != from.model && !s.members.contains { $0.model == g }
-                && Member.tagged([all.first { $0.id == g }?.name, ModelChoice.short(g), ModelChoice.family(g)].compactMap { $0 }, in: reply.text)
+                && Member.tagged([all.first { $0.id == g }?.name, ModelChoice.short(g), ModelChoice.family(g)].compactMap { $0 }, in: text)
         }
         return (here, guests)
     }
@@ -433,6 +454,7 @@ extension AppModel {
     /// handed it to you is giving it back, and a Builder's work going to a Reviewer is already the last look.
     func noteOwed(_ from: Member, reply: String, to next: [UUID], in s: Session) {
         guard !from.once else { return }
+        let reply = Self.routingText(reply)
         for m in s.members where next.contains(m.id) && m.id != from.id && Member.tagged(m.tags, in: reply) {
             if s.owed.contains(where: { $0.from == m.id }) || m.role == .reviewer && !m.once && from.role != .lead { continue }
             let o = Owed(from: from.id, to: m.model)
@@ -458,8 +480,8 @@ extension AppModel {
         if let c = s.covering { return "\n\n" + c }
         guard !s.returned.isEmpty else { return "" }
         let who = ListFormatter.localizedString(byJoining: Array(Set(s.returned.map { ModelChoice.short($0.to) })).sorted())
-        return "\n\nYou handed work to \(who), and it's back with you. Check it against what the user asked, do whatever you said you'd do next, and finish. "
-            + "Don't redo what's right, and don't hand it on again unless something is wrong or missing. If nothing is left and the user already has the full answer, reply with only PASS and it won't be shown."
+        return "\n\nYou delegated to \(who), and it's back with you. Verify against the request and finish promised work. "
+            + "Only delegate again for gaps or errors. If the user already has the complete answer, reply only PASS."
     }
 
     /// A reply with what it said before you stepped in, as one.

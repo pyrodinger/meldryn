@@ -13,7 +13,6 @@ for location in [
 }
 precondition(ProcessInfo.processInfo.environment["HARNESS_NO_LIMITS"] == "1")
 precondition(ClaudeEngine.executable == nil && CodexEngine.executable == nil && GrokEngine.executable == nil)
-Titler.standIn = { _ in "" }
 UserDefaults.standard.set(0, forKey: "AppleFontSmoothing")
 UserDefaults.standard.set("Designer", forKey: "profileDisplayName")
 let app = NSApplication.shared

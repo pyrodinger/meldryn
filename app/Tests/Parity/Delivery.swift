@@ -38,6 +38,7 @@ import Foundation
         check("Handoff starts once · \(id)", ear.got.count == 1 && once(first) && first.hasSuffix(LongChat.resumeInstruction) &&
               chat.messages.isEmpty && chat.queued.isEmpty && chat.members.isEmpty && ear.access == .plan,
               "History must not trigger mentions, approvals, or duplicate prompts")
+        check("Lost first thread keeps one brief · \(id)", once((ear.recap?() ?? "") + first), "")
         finish(chat)
         check("Handoff is hidden · \(id)", chat.messages.count == 1 && chat.messages.first?.text == "Checked the total." &&
               chat.messages.first?.handoff == nil, "No synthetic user message or receipt")
@@ -47,6 +48,9 @@ import Foundation
         app.send("Next check", in: reopened)
         check("Handoff survives reopen · \(id)", ear.got.count == 2 && ear.got.last == "Next check" &&
               once(AppModel.transcript(reopened, lost: true)), "Only recover the brief when the original engine thread is gone")
+        let retry = (ear.recap?() ?? "") + (ear.got.last ?? "")
+        check("Solo recovery retains earlier messages once · \(id)", once(retry) && retry.contains("Checked the total.") &&
+              retry.components(separatedBy: "Next check").count == 2, "")
         finish(reopened)
     }
     do {
@@ -65,6 +69,10 @@ import Foundation
         finish(chat)
         chat.target = peer.id
         app.send("Please verify", in: chat, explicitTarget: true)
+        let recovered = (reviewer.recap?() ?? "") + (reviewer.got.first ?? "")
+        check("Team recovery avoids repeating the handoff", once(recovered) &&
+              recovered.components(separatedBy: "Please verify").count == 2 &&
+              recovered.components(separatedBy: "Checked the total.").count == 2, "")
         check("Reviewer receives handoff", once(reviewer.got.first ?? "") && reviewer.access == .plan &&
               chat.pendingHandoff?.sent.contains(marker) != true, "Keep hidden context out of the visible handoff receipt")
         finish(chat)

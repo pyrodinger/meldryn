@@ -92,23 +92,23 @@ enum Browser {
         holder.contentView?.addSubview(v)
     }
 
-    static let instructions = "Meldryn's browser: a real page shown beside this chat, which the user sees. Open a page, read it (you get its text and the clickable parts with refs), then click, type or press keys by ref. Take a screenshot to see the layout."
+    static let instructions = "Shared browser beside chat. Navigate returns text and refs. Reuse unchanged refs. For layout use screenshot."
 
     static let tools: [[String: Any]] = [
-        tool("navigate", "Open a URL (or 'back' / 'forward') in Meldryn's browser beside the chat. Waits for the page to load and returns its title and the start of its text.",
-             ["url": ["type": "string", "description": "A web address, localhost address, file:// path, or 'back' / 'forward'"]], ["url"]),
-        tool("read_page", "The page's title, address, text, and its clickable and typeable parts, each with a ref to use with click and type.", [:], []),
-        tool("find", "Clickable or typeable parts of the page whose label contains the query, with refs.",
+        tool("navigate", "Open and wait for page. Returns preview and refs.",
+             ["url": ["type": "string", "description": "URL, localhost, file://, back or forward"]], ["url"]),
+        tool("read_page", "Refresh title, URL, text and all visible control refs (up to 150).", [:], []),
+        tool("find", "Find control refs by label substring.",
              ["query": ["type": "string"]], ["query"]),
-        tool("click", "Click a part of the page, by ref (from read_page or find) or by its visible text.",
-             ["ref": ["type": "string"], "text": ["type": "string", "description": "Visible text, when you have no ref"]], []),
-        tool("type", "Type into a field, by ref or by its label. Replaces what's there. Set submit to press Enter after.",
+        tool("click", "Click by ref or visible text.",
+             ["ref": ["type": "string"], "text": ["type": "string"]], []),
+        tool("type", "Replace field text by ref or label. Submit presses Enter.",
              ["ref": ["type": "string"], "text": ["type": "string"], "label": ["type": "string"], "submit": ["type": "boolean"]], ["text"]),
-        tool("press_key", "Press a key in the focused part of the page: Enter, Tab, Escape, ArrowDown, ArrowUp, Backspace.",
+        tool("press_key", "Press Enter, Tab, Escape, ArrowDown, ArrowUp or Backspace in focus.",
              ["key": ["type": "string"]], ["key"]),
-        tool("scroll", "Scroll the page up or down by about a screen.",
+        tool("scroll", "Scroll one screen.",
              ["direction": ["type": "string", "enum": ["up", "down"]]], ["direction"]),
-        tool("screenshot", "A picture of the page as it looks now.", [:], []),
+        tool("screenshot", "Capture visible page.", [:], []),
     ]
 
     /// The page as it looks now, for the card in the chat. Kept on disk; never sent to the model.
@@ -155,11 +155,35 @@ enum Browser {
         }
     }
 
-    private static func summary(_ tab: BrowserTab, chars: Int = 1500, _ done: @escaping (String) -> Void) {
+    /// Only suppress a previously delivered, byte-identical section of an automatic
+    /// action result. Explicit reads always refresh both sections, even on the same URL.
+    struct PageSnapshot {
+        let title, address, excerpt, controls: String
+
+        func render(for turn: Meter?, afterAction: Bool) -> String {
+            let previous = turn?.lastPage
+            turn?.lastPage = self
+            let samePage = afterAction && previous?.address.utf8.elementsEqual(address.utf8) == true
+                && previous?.title.utf8.elementsEqual(title.utf8) == true
+            func section(_ value: String, _ old: String?) -> String {
+                if samePage, value.utf8.count > 100, old?.utf8.elementsEqual(value.utf8) == true {
+                    return "(unchanged from previous snapshot, read_page to refresh)"
+                }
+                return value
+            }
+            let text = section(excerpt, previous?.excerpt)
+            let refs = controls.isEmpty ? "(none)" : section(controls, previous?.controls)
+            return "Title: \(title)\nAddress: \(address)\n\nText:\n\(text)\n\nClickable and typeable:\n\(refs)"
+        }
+    }
+
+    private static func summary(_ tab: BrowserTab, chars: Int, turn: Meter?, afterAction: Bool = false,
+                                _ done: @escaping (String) -> Void) {
         js(tab, "return [document.title, location.href, (document.body ? document.body.innerText : '').slice(0, \(chars)), H.list('').join('\\n')]") { v, err in
             let a = v as? [String] ?? []
             if a.count < 4 { return done("Page: \(tab.url)" + (err.map { "\n(\($0))" } ?? "")) }
-            done("Title: \(a[0])\nAddress: \(a[1])\n\nText:\n\(a[2])\n\nClickable and typeable:\n\(a[3].isEmpty ? "(none)" : a[3])")
+            done(PageSnapshot(title: a[0], address: a[1], excerpt: a[2], controls: a[3])
+                .render(for: turn, afterAction: afterAction))
         }
     }
 
@@ -171,7 +195,7 @@ enum Browser {
     }
 
     /// One tool call from a model in chat `s`.
-    static func call(_ name: String, _ input: [String: Any], in s: Session, done: @escaping (ToolResult) -> Void) {
+    static func call(_ name: String, _ input: [String: Any], in s: Session, turn: Meter? = nil, done: @escaping (ToolResult) -> Void) {
         let tab = tab(for: s)
         tab.using(s.who, ["navigate": "is opening a page", "read_page": "is reading the page", "find": "is looking for something", "click": "is clicking",
                           "type": "is typing", "press_key": "is pressing a key", "scroll": "is scrolling", "screenshot": "is taking a picture"][name] ?? "is using this page")
@@ -187,9 +211,9 @@ enum Browser {
         case "navigate":
             let u = str("url")
             if u == "back" { tab.web.goBack() } else if u == "forward" { tab.web.goForward() } else { tab.open(u) }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { tab.whenLoaded { summary(tab, chars: 1500) { done(ToolResult(text: $0)) } } }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { tab.whenLoaded { summary(tab, chars: 1500, turn: turn) { done(ToolResult(text: $0)) } } }
         case "read_page":
-            summary(tab, chars: 20000) { done(ToolResult(text: $0)) }
+            summary(tab, chars: 20000, turn: turn) { done(ToolResult(text: $0)) }
         case "find":
             js(tab, "return H.list(q).join('\\n')", ["q": str("query")]) { v, err in
                 let t = v as? String ?? ""
@@ -199,7 +223,7 @@ enum Browser {
             js(tab, "const e = H.get(ref, text); if (!e) return null; e.scrollIntoView({block: 'center'}); e.focus && e.focus(); const b = e.getBoundingClientRect(), what = H.role(e) + ' \"' + H.label(e) + '\"'; e.click(); return [what, b.x + b.width / 2, b.y + b.height / 2];",
                ["ref": str("ref"), "text": str("text")]) { v, err in
                 guard let what = point(v, on: tab) else { return done(.fail(err ?? "Nothing on the page matches that. Use read_page or find for refs.")) }
-                settle { summary(tab, chars: 1200) { done(ToolResult(text: "Clicked \(what).\n\n" + $0)) } }
+                settle { summary(tab, chars: 1200, turn: turn, afterAction: true) { done(ToolResult(text: "Clicked \(what).\n\n" + $0)) } }
             }
         case "type":
             js(tab, """
@@ -213,7 +237,7 @@ enum Browser {
                 return [H.role(e) + ' "' + H.label(e) + '"', b.x + Math.min(b.width / 2, 120), b.y + b.height / 2];
                 """, ["ref": str("ref"), "label": str("label"), "text": str("text"), "submit": input["submit"] as? Bool ?? false]) { v, err in
                 guard let what = point(v, on: tab) else { return done(.fail(err ?? "No field to type into. Use read_page or find for refs.")) }
-                settle { summary(tab, chars: 800) { done(ToolResult(text: "Typed into \(what).\n\n" + $0)) } }
+                settle { summary(tab, chars: 800, turn: turn, afterAction: true) { done(ToolResult(text: "Typed into \(what).\n\n" + $0)) } }
             }
         case "press_key":
             js(tab, """
@@ -223,7 +247,7 @@ enum Browser {
                 if (key === 'Enter' && !e.form && e.click && e !== document.body) e.click();
                 return true;
                 """, ["key": str("key")]) { _, err in
-                settle { summary(tab, chars: 800) { done(err != nil ? .fail(err!) : ToolResult(text: "Pressed \(str("key")).\n\n" + $0)) } }
+                settle { summary(tab, chars: 800, turn: turn, afterAction: true) { done(err != nil ? .fail(err!) : ToolResult(text: "Pressed \(str("key")).\n\n" + $0)) } }
             }
         case "scroll":
             js(tab, "window.scrollBy(0, (dir === 'up' ? -1 : 1) * innerHeight * 0.8); return Math.round(scrollY)", ["dir": str("direction")]) { v, _ in

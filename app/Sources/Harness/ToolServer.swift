@@ -111,7 +111,7 @@ extension ToolServer {
                 }
                 guard let s, let (chat, caller) = origin(s) else { return done(.fail("This chat is closed.")) }
                 guard kind == "sessions" || caller.access != .plan else { return done(.fail("This turn is read-only.")) }
-                if kind == "browser" { Browser.call(name, input, in: chat, done: done) }
+                if kind == "browser" { Browser.call(name, input, in: chat, turn: chat.engine === caller ? chat.meter : nil, done: done) }
                 else if kind == "sessions" { SessionTools.call(name, input, in: chat, caller: caller, done: done) }
                 else if kind == "terminal" { Terminals.call(name, input, in: chat, done: done) }
                 else { done(.fail("Unknown tool server.")) }

@@ -371,8 +371,19 @@ final class AppModel {
         """
     }
 
-    static func transcript(_ s: Session, lost: Bool = false) -> String {
-        let lines = s.messages.dropLast(lost && s.isCollab ? 0 : 1).compactMap { m -> String? in
+    /// A retry sends its original prompt again. Restore only the earlier history it lacks.
+    /// Freeze the boundary at dispatch so queued replies cannot leak into the recap.
+    static func recovery(_ s: Session, before end: Int, includeContinuation: Bool) -> () -> String {
+        { [weak s] in
+            guard let s else { return "" }
+            return transcript(s, lost: true, before: end, includeContinuation: includeContinuation)
+        }
+    }
+
+    static func transcript(_ s: Session, lost: Bool = false, before end: Int? = nil,
+                           includeContinuation: Bool = true) -> String {
+        let count = end ?? (s.messages.count - (lost && s.isCollab ? 0 : 1))
+        let lines = s.messages.prefix(max(0, count)).compactMap { m -> String? in
             switch m.author {
             case .you: return "User: \(m.forModel)" + m.attachedLine
             case .claude: return "\(m.modelName ?? "Assistant"): \(m.text)" + (m.toolWork.map { "\n" + $0 } ?? "")
@@ -380,7 +391,8 @@ final class AppModel {
             }
         }
         let why = lost ? "Your earlier thread for this chat couldn't be reopened, so this is a new one" : "This chat started with another model"
-        let context = lost ? continuationContext(s).map { $0 + "\n\n" } ?? "" : ""
+        let context = lost && includeContinuation ? continuationContext(s).map { $0 + "\n\n" } ?? "" : ""
+        if lost && lines.isEmpty { return context + "Earlier thread unavailable. Continue from the supplied context." }
         return context + "<conversation_so_far>\n\(why); here is everything said so far. Carry on from it.\n\n"
             + lines.joined(separator: "\n\n") + "\n</conversation_so_far>"
     }
@@ -630,7 +642,7 @@ final class AppModel {
         if s.isCollab {
             if let replyTo, replyTo != s.speaker { return false }
             if replyTo == nil, let t = s.target, t != s.speaker { return false }
-            if text.range(of: #"@everyone\b"#, options: [.regularExpression, .caseInsensitive]) != nil || !Self.roles(in: text, for: s).isEmpty { return false }
+            if Self.everyone(in: text) || !Self.roles(in: text, for: s).isEmpty { return false }
         }
         if !Self.openingTags(text).isEmpty {
             let me = s.current?.tags ?? [s.who, ModelChoice.family(s.model), s.provider.agent, s.provider.name]
@@ -772,7 +784,7 @@ final class AppModel {
             } else if !direct.isEmpty && recipient?.everyone != true && !Member.tagged(["everyone"], in: opening) {
                 s.turns = direct + guests.filter { !direct.contains($0) }
             } else {
-                s.turns = !guests.isEmpty ? guests : replyTarget == nil || !Self.openingTags(text).isEmpty || text.lowercased().contains("@everyone") ? named : [replyTarget!]
+                s.turns = !guests.isEmpty ? guests : replyTarget == nil || !Self.openingTags(text).isEmpty || Self.everyone(in: text) ? named : [replyTarget!]
             }
             if s.linkedAsk != nil { s.turns = Array(s.turns.prefix(1)) }
             s.hops = 0
@@ -783,13 +795,17 @@ final class AppModel {
         }
         let owing = (s.leadSeen, s.carryOver)
         var outgoing = mine.forModel
+        var recoveryEnd = s.messages.count - (startingContinuation ? 0 : 1)
+        var needsBriefOnRecovery = true
         if s.carryOver {
+            recoveryEnd = 0
             let recap = Self.transcript(s)
             outgoing = recap + "\n\n" + mine.forModel
             s.pendingHandoff = Self.handoff(s.messages.dropLast(), sent: recap)
             s.carryOver = false
             s.leadSeen = nil
         } else if let seen = s.leadSeen, let missed = catchUp(s, before: mine) {
+            recoveryEnd = seen
             outgoing = missed + "\n\n" + mine.forModel
             s.pendingHandoff = Self.handoff(s.messages[min(seen, s.messages.count - 1)..<(s.messages.count - 1)], sent: missed)
         }
@@ -797,6 +813,7 @@ final class AppModel {
            startingContinuation || owing.0 == 0 || owing.1 || s.claudeSessionId == nil ||
               !s.messages.contains(where: { $0.author == .claude && $0.error == nil && !$0.stopped }),
            let context = Self.continuationContext(s) {
+            needsBriefOnRecovery = false
             outgoing = context + "\n\n" + outgoing
         }
         if let rest = rest(for: s.model, in: s) { outgoing = rest + "\n\n" + outgoing }
@@ -809,7 +826,9 @@ final class AppModel {
                 return
             }
             do {
-                try self.engine(for: s).send(outgoing, attachments: files)
+                let engine = self.engine(for: s)
+                engine.recap = Self.recovery(s, before: recoveryEnd, includeContinuation: needsBriefOnRecovery)
+                try engine.send(outgoing, attachments: files)
                 turn.handed = Date()
                 s.told = s.messages.count
             } catch {
@@ -927,7 +946,6 @@ final class AppModel {
         case .claude: ClaudeEngine(sessionId: sessionId, model: model, effort: effort, folder: s.folder, onEvents: report)
         }
         me = e
-        e.recap = { [weak s] in s.map { Self.transcript($0, lost: true) } ?? "" }
         e.chatId = UUID()
         (e as? ClaudeEngine)?.tools = s.tools
         return e
@@ -1089,6 +1107,7 @@ final class AppModel {
                 // One line per kind: a newer retry replaces the last one instead of piling up.
                 // Only while nothing has been said since: an old line further up is history.
                 if key == "compact" {
+                    s.meter?.lastPage = nil
                     switch s.engine {
                     case let e as ClaudeEngine: e.briefing.compacted(e.sessionId, rewrites: true)
                     case let e as CodexEngine: e.briefing.compacted(e.sessionId, rewrites: false)
@@ -1108,6 +1127,7 @@ final class AppModel {
             case let .turnTokens(t):
                 s.turnTokens = (s.turnTokens ?? TokenUse()) + t
             case .lostThread:
+                s.meter?.lastPage = nil
                 // Said plainly, not hidden: the new thread has the chat so far, but not the tool work behind it.
                 s.claudeSessionId = nil
                 if let i = s.members.firstIndex(where: { $0.id == s.speaker }) { s.members[i].seen = 0 }
@@ -1239,16 +1259,6 @@ final class AppModel {
         s.plans = []
         s.updated = Date()
         Store.shared.remove(draftFile(s))
-        if s.linkedAsk == nil, canUseTitleTool(s), !s.titled, !closing, error == nil, !text.isEmpty, let ask = s.messages.last(where: { $0.author == .you })?.text {
-            s.titled = true
-            let originalTitle = s.title
-            Titler.make(question: ask, answer: text, folder: scratch) { [weak self, weak s] title, use in
-                guard let self, let s else { return }
-                s.background = (s.background ?? TokenUse()) + use
-                if let title, s.title == originalTitle { s.title = title }
-                self.save(s)
-            }
-        }
         if selectedId != s.id || !NSApp.isActive { s.unread = selectedId != s.id }
         checkInEnded(s, error: error, stopped: stopped)
         recordScheduledReply(s, error: error, stopped: stopped)
@@ -1321,8 +1331,17 @@ final class AppModel {
     }
 
     static func title(from text: String) -> String {
-        let line = text.split(whereSeparator: \.isNewline).first.map(String.init) ?? text
-        return line.count > 48 ? String(line.prefix(47)) + "…" : line
+        let lines = text.split(whereSeparator: \.isNewline).lazy.map { $0.trimmingCharacters(in: .whitespaces) }
+        guard var line = lines.first(where: { !$0.isEmpty }) else { return "New chat" }
+        if let intro = line.range(of: #"^(?:(?:can|could|would) you (?:please )?|please )"#, options: [.regularExpression, .caseInsensitive]),
+           intro.upperBound < line.endIndex {
+            line.removeSubrange(intro)
+            line = line.prefix(1).uppercased() + line.dropFirst()
+        }
+        guard line.count > 48 else { return line }
+        let start = line.prefix(47)
+        let boundary = start.lastIndex(where: \.isWhitespace) ?? start.endIndex
+        return String(start[..<boundary].count >= 28 ? start[..<boundary] : start) + "…"
     }
 }
 
@@ -1376,45 +1395,9 @@ extension AppModel {
 // MARK: Where we are
 
 extension AppModel {
-    private func canUseTitleTool(_ s: Session) -> Bool {
-        if Titler.standIn != nil { return true }
-        return BackgroundWork.canUseHaiku(s, connected: Accounts.shared.connected)
-    }
-
-    /// Rewrites the chat's summary once a reply (or a round of replies) is done.
+    /// Updated synchronously before finish saves the reply and its summary together.
     func summarize(_ s: Session) {
-        let count = s.messages.count
-        guard !s.deleted, s.messages.contains(where: { $0.author == .claude }), count != (s.summary?.messages ?? 0) else { return }
-        guard !s.summarizing else { s.summarizeAgain = true; return }
-        let local = BackgroundWork.extract(s.messages)
-        guard canUseTitleTool(s) else {
-            s.summary = local
-            save(s)
-            return
-        }
-        s.summarizing = true; s.summarizeAgain = false
-        let lines = s.messages.suffix(30).compactMap { m -> String? in
-            switch m.author {
-            case .you: return "User: \(m.text.prefix(600))"
-            case .claude:
-                let who = m.agent
-                let did = (m.steps ?? []).filter { [.edit, .command, .web, .search].contains($0.kind) }.prefix(8).map(\.title)
-                // The end of a reply says how it turned out, so both ends are kept.
-                let said = m.text.count <= 1400 ? m.text : "\(m.text.prefix(400)) […] \(m.text.suffix(1000))"
-                let end = m.stopped ? " [stopped before it finished]" : m.error.map { " [didn’t finish: \($0.prefix(160))]" } ?? ""
-                return "\(who)\(m.role.map { " (\($0))" } ?? ""):" + end + (did.isEmpty ? "" : " [did: \(did.map { String($0.prefix(120)) }.joined(separator: "; "))]") + " \(said)"
-            case .notice: return nil
-            }
-        }
-        Titler.summary(of: String(lines.joined(separator: "\n").suffix(9000)), folder: scratch) { [weak self, weak s] out, use in
-            guard let self, let s else { return }
-            s.summarizing = false
-            s.background = (s.background ?? TokenUse()) + use
-            if s.messages.count == count {
-                s.summary = out.map { Summary(text: $0.0, done: $0.1, at: Date(), messages: count) } ?? local
-            }
-            self.save(s)
-            if s.summarizeAgain, !s.isWorking { self.summarize(s) }
-        }
+        guard !s.deleted, s.messages.count != s.summary?.messages else { return }
+        s.summary = BackgroundWork.extract(s.messages)
     }
 }

@@ -316,7 +316,7 @@ struct QueuedMessage: Codable, Hashable {
     var urls: [URL] { (files ?? []).map { URL(fileURLWithPath: $0) } }
 }
 
-/// "Where we are": a line on what the chat is doing and the steps done so far, written by the fastest model.
+/// "Where we are": a line on the latest reply and the steps done so far.
 struct Summary: Codable, Equatable {
     var text: String
     var done: [String]
@@ -404,8 +404,6 @@ final class Session: Identifiable {
     var checkpoints: [Checkpoint] = []   // files before each agent turn that could change them
     var worktree: Worktree?        // this chat works in its own git worktree
     @ObservationIgnored var gitRoot: String?   // "" = not a git folder; nil = not checked yet
-    @ObservationIgnored var summarizing = false
-    @ObservationIgnored var summarizeAgain = false
     @ObservationIgnored var draftSize = 0
     var owed: [Owed] = []          // work handed on that its owner gets back when it's done
     var waiting: [UUID] = []       // turns cut short by a failure, to pick up after it

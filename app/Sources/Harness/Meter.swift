@@ -19,6 +19,7 @@ struct Reading: Codable, Equatable {
 
 /// Times a reply from when you send it to when it's done.
 final class Meter {
+    var lastPage: Browser.PageSnapshot?   // transient per turn, never part of Reading
     let start = Date(), ready: Bool
     var handed: Date?, first: Date?, text: Date?
     private var running: Set<String> = [], since: Date?, tools = 0.0   // time with at least one step running

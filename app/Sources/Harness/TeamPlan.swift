@@ -189,17 +189,13 @@ extension AppModel {
         let names = s.members.filter { !$0.once }.map { MemberChips.label($0, in: s) }.joined(separator: ", ")
         return """
 
-        If the user asks for real work that needs several steps or the others' help, don't start it yet, unless they told you to go ahead without stopping: propose a plan. \
-        Say in a sentence or two how you'd split it, then end your reply with a block like this:
+        Answer small tasks and questions directly. For multi-step or shared work, propose a plan and wait for the user to start it unless told to proceed without stopping. Briefly explain, then end with:
         ```plan
         - \(MemberChips.label(m, in: s)): a step
-        - Name: a step that doesn't need the one above (at once)
-        - Name: a step that needs only step 1 (after 1)
+        - Name: start alongside step above (at once)
+        - Name: needs only step 1 (after 1)
         ```
-        One line per step, 2 to 6 steps, each owned by one of: \(names). Steps run one after another; mark one (at once) to \
-        start it with the step above, or (after N) to wait only for step N, when it really doesn't need the others' results. \
-        Steps that change files still take turns; Reviewers can only read and check, so their steps can run alongside. \
-        End with a step for yourself to review and sum up. The user starts the plan. For a question or a small task, just answer.
+        2 to 6 sequential steps, one per line. Owners: \(names). Use parallel markers only for independent work. One writer at a time. Reviewers only read and check. Assign yourself final review and summary.
         """
     }
 
@@ -211,13 +207,13 @@ extension AppModel {
         }
         let after = p.steps[(i + 1)...].map { st in "- \(member(st.owner, in: s).map { MemberChips.label($0, in: s) } ?? "Someone"): \(st.text)" }
         return """
-        You're on step \(i + 1) of \(p.steps.count) of the team's plan for: \(p.goal)
+        Plan \(i + 1)/\(p.steps.count): \(p.goal)
         Your step: \(p.steps[i].text)
-        \(before.isEmpty ? "" : "Done so far:\n" + before.joined(separator: "\n") + "\n")\(after.isEmpty ? "" : "Still to come (others will do these):\n" + after.joined(separator: "\n") + "\n")
-        Do only your step. If you need the user to decide something, ask them with your question tool. When you're done, end your reply with:
+        \(before.isEmpty ? "" : "Done:\n" + before.joined(separator: "\n") + "\n")\(after.isEmpty ? "" : "Next:\n" + after.joined(separator: "\n") + "\n")
+        Do only your step. Use the question tool for user decisions. End with:
         ```step
-        done: what you did, in one sentence
-        decided: a decision you made that the user should know about (leave out if none; one per line)
+        done: one-sentence outcome
+        decided: key decision (optional, one per line)
         ```
         """
     }

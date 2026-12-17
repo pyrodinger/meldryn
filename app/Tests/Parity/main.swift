@@ -52,7 +52,6 @@ func block(_ name: String, _ why: String) {
 
 MainActor.assumeIsolated {
     if !spend {
-        Titler.standIn = { _ in "" }
         ClaudeEngine.executable = nil
         CodexEngine.executable = nil
         GrokEngine.executable = nil
@@ -69,6 +68,11 @@ MainActor.assumeIsolated {
     if kit("settings", paid: false) { settingsParity() }
     if kit("report", paid: false) { reportParity() }
     if kit("background", paid: false) { backgroundParity() }
+    if kit("efficiency", paid: false) {
+        engineEfficiencyParity()
+        teamEfficiencyParity()
+        efficiencyParity()
+    }
     if kit("catalog", paid: false) { catalogParity() }
     if kit("beta", paid: false) { betaParity(app, work: work) }
 
@@ -995,32 +999,22 @@ MainActor.assumeIsolated {
 
         // A closed tool is no longer listened to: it used to keep a processor core busy for as long as the app was open.
         func cpu() -> Double { var r = rusage(); getrusage(RUSAGE_SELF, &r); return Double(r.ru_utime.tv_sec + r.ru_stime.tv_sec) + Double(r.ru_utime.tv_usec + r.ru_stime.tv_usec) / 1e6 }
-        let pipes = (0..<4).map { _ in Pipe() }; var heard = 0
-        pipes.forEach { q in q.fileHandleForReading.follow { heard += $0.count }; q.fileHandleForWriting.write(Data("hello".utf8)) }
+        let pipes = (0..<4).map { _ in Pipe() }
+        // FileHandle callbacks on different pipes can arrive concurrently.
+        let bytesLock = NSLock()
+        var heard = 0
+        pipes.forEach { q in
+            q.fileHandleForReading.follow { data in bytesLock.withLock { heard += data.count } }
+            q.fileHandleForWriting.write(Data("hello".utf8))
+        }
         RunLoop.main.run(until: Date().addingTimeInterval(0.3)); pipes.forEach { try? $0.fileHandleForWriting.close() }
         let busy0 = cpu(); RunLoop.main.run(until: Date().addingTimeInterval(1))
-        check("sound: closed tools cost nothing", cpu() - busy0 < 0.2 && heard == 20, "\(Int((cpu() - busy0) * 100))% of a core for 4 closed tools")
+        let received = bytesLock.withLock { heard }
+        check("sound: closed tools cost nothing", cpu() - busy0 < 0.2 && received == 20, "\(Int((cpu() - busy0) * 100))% of a core for 4 closed tools, \(received) bytes")
         var offs = ToolChoice(); offs.offConnections = ["claude.ai Gmail"]
         check("talk: a connection that's off isn't started", offs.settings.contains("deniedMcpServers") && offs.settings.contains("claude.ai Gmail") && !ToolChoice().settings.contains("denied"), offs.settings)
 
-        // The app's own small calls.
-        let lean = Titler.arguments("x"), usual = Titler.arguments("x", plain: true)
-        check("talk: background calls carry only their own instruction", lean.contains("--system-prompt") && lean.contains("--setting-sources") && !usual.contains("--system-prompt"), "")
-        let j = #"{"type":"result","is_error":false,"result":"Budget plan","usage":{"input_tokens":40,"cache_creation_input_tokens":5,"cache_read_input_tokens":7,"output_tokens":4}}"#
-        let rd = Titler.read(Data(j.utf8))
-        check("talk: and what they use is counted", rd?.text == "Budget plan" && rd?.use.read == 52 && rd?.use.made == 5 && rd?.use.written == 4 && Titler.read(Data("{}".utf8)) == nil, "")
         check("talk: token counts saved by older versions still open", (try? JSONDecoder().decode(TokenUse.self, from: Data(#"{"read":5,"cached":2,"written":1}"#.utf8)))?.total == 6, "")
-        if spend, let exe = ClaudeEngine.executable {
-            // "/context" is answered by Claude Code itself: it proves the flags are right without a message.
-            func size(_ plain: Bool) -> String? {
-                let p = Process(), out = Pipe(); p.executableURL = exe; p.arguments = Titler.arguments("/context", plain: plain); p.currentDirectoryURL = work
-                p.standardOutput = out; p.standardInput = FileHandle.nullDevice; p.standardError = FileHandle.nullDevice; try? p.run()
-                let d = out.fileHandleForReading.readDataToEndOfFile(); p.waitUntilExit()
-                return Titler.read(d)?.text.components(separatedBy: "\n").first { $0.contains("Tokens:") }
-            }
-            let a = size(true), b = size(false)
-            check("talk: Claude Code takes them", a != nil && b != nil, "each call starts at: before \(a ?? "-") now \(b ?? "-")")
-        } else if spend { block("talk: Claude Code takes them", "Claude Code not installed here") }
         let roles = session(C)
         app.invite(G, to: roles, once: false)
         let asks0 = app.prompt(for: roles.members[1], in: roles)
@@ -1336,15 +1330,17 @@ MainActor.assumeIsolated {
             app.finish(t, error: nil, stopped: true); app.delete(t)
         }
 
-        // Where we are: what happens while it's being written isn't missed.
+        // Where we are stays current even when another reply follows immediately.
         do {
-            Titler.standIn = { $0.contains("SECOND") ? "both" : "first" }
             let s = session("sonnet"), e = Ear(); s.engine = e
+            let before = s.background
             app.send("a", in: s); wait(2) { e.got.count == 1 }; says("FIRST", s)
+            let first = s.summary?.text
             app.send("b", in: s); wait(2) { e.got.count == 2 }; says("SECOND", s)
-            wait(3) { s.summary?.text == "both" }
-            check("sound: the summary catches up with what came in meanwhile", s.summary?.text == "both" && s.summary?.messages == s.messages.count, "\(s.summary?.text ?? "none") \(s.summary?.messages ?? 0)/\(s.messages.count)")
-            Titler.standIn = { _ in "" }; app.delete(s)
+            check("sound: each reply updates the summary locally", first == "FIRST" && s.summary?.text == "SECOND" &&
+                  s.summary?.messages == s.messages.count && s.background == before && e.got.count == 2,
+                  "Two requests, two answers, no background tokens")
+            app.delete(s)
         }
 
         // Hand-offs

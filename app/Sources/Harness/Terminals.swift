@@ -98,16 +98,16 @@ final class TerminalSet {
         if set.tabs.isEmpty { set.open = false }
     }
 
-    nonisolated static let instructions = "Meldryn’s terminal: shell tabs in this chat's folder, shown under the chat, which the user sees and can type in. Use it for things the user should watch or that keep running, like dev servers. Each tab keeps its shell between calls."
+    nonisolated static let instructions = "Persistent shells in chat folder, visible and editable by user. Use for live output or servers."
 
     nonisolated static let tools: [[String: Any]] = [
-        Browser.tool("run_in_terminal", "Type a command into a terminal tab and press Enter. Waits until the command finishes (or wait_seconds) and returns what it printed, saying so if it's still running. Long-running commands, like dev servers, keep running in the tab.",
-                     ["command": ["type": "string"], "tab": ["type": "string", "description": "A tab's name; leave out for the current one, or 'new' for a new tab"],
-                      "wait_seconds": ["type": "number", "description": "How long to wait at most, 1 to 120. Default 20."]], ["command"]),
-        Browser.tool("read_terminal", "The last lines of a terminal tab, as the user sees them.",
-                     ["tab": ["type": "string"], "lines": ["type": "number", "description": "How many lines, default 80"]], []),
-        Browser.tool("list_terminal_tabs", "The terminal tabs in this chat, and which is current.", [:], []),
-        Browser.tool("send_keys", "Send keys to a tab: text as typed, or ctrl-c to stop what's running, or enter.",
+        Browser.tool("run_in_terminal", "Run and preview output. Reports if still running after wait. Repeated lines condensed.",
+                     ["command": ["type": "string"], "tab": ["type": "string", "description": "Name, 'new', or omit for current"],
+                      "wait_seconds": ["type": "number", "description": "1–120, default 20"]], ["command"]),
+        Browser.tool("read_terminal", "Read exact last lines.",
+                     ["tab": ["type": "string"], "lines": ["type": "number", "description": "Default 80"]], []),
+        Browser.tool("list_terminal_tabs", "List tabs and current tab.", [:], []),
+        Browser.tool("send_keys", "Type or send keys. Ctrl-c stops.",
                      ["keys": ["type": "string", "description": "Text, or one of ctrl-c, ctrl-d, enter, tab, escape"], "tab": ["type": "string"]], ["keys"]),
     ]
 
@@ -119,6 +119,26 @@ final class TerminalSet {
         if let t = set.tab, !t.exited, t.atPrompt || !forCommand { return t }
         if forCommand, let t = set.tabs.first(where: { !$0.exited && $0.by != nil && $0.atPrompt }) { set.current = t.id; return t }
         return newTab(in: s, title: agent, by: agent)
+    }
+
+    /// Compress consecutive duplicates only in previews. read_terminal returns exact lines.
+    static func automaticOutput(_ text: String) -> String {
+        let lines = text.components(separatedBy: "\n")
+        var result = [String](), i = 0
+        while i < lines.count {
+            var end = i + 1
+            while end < lines.count, lines[i].utf8.elementsEqual(lines[end].utf8) { end += 1 }
+            let count = end - i
+            let marker = "[Meldryn: previous line repeated \(count - 1) more times]"
+            if count > 1, (lines[i].utf8.count + 1) * (count - 1) > marker.utf8.count + 1 {
+                result.append(lines[i])
+                result.append(marker)
+            } else {
+                result.append(contentsOf: lines[i..<end])
+            }
+            i = end
+        }
+        return result.joined(separator: "\n")
     }
 
     static func call(_ name: String, _ input: [String: Any], in s: Session, done: @escaping (ToolResult) -> Void) {
@@ -154,7 +174,7 @@ final class TerminalSet {
                     if (elapsed > 0.5 && done_ && quiet > 0.3) || elapsed > wait || t.exited {
                         let out = t.lines.dropFirst(before).joined(separator: "\n")
                         let still = !done_ && !t.exited
-                        done(ToolResult(text: "In tab “\(t.title)”:\n" + String(out.suffix(8000)) + (still ? "\n\n(Still running after \(Int(wait))s. It keeps running in the tab; read_terminal shows more later.)" : "")))
+                        done(ToolResult(text: "In tab “\(t.title)”:\n" + automaticOutput(String(out.suffix(8000))) + (still ? "\n\n(Still running after \(Int(wait))s. It keeps running in the tab; read_terminal shows more later.)" : "")))
                     } else {
                         later(0.1, check)
                     }
@@ -175,7 +195,7 @@ final class TerminalSet {
             let k = input["keys"] as? String ?? ""
             let special = ["ctrl-c": "\u{03}", "ctrl-d": "\u{04}", "enter": "\r", "tab": "\t", "escape": "\u{1b}"]
             t.view.send(txt: special[k.lowercased()] ?? k)
-            later(0.8) { done(ToolResult(text: "Sent. Last lines:\n" + t.lines.suffix(20).joined(separator: "\n"))) }
+            later(0.8) { done(ToolResult(text: "Sent. Last lines:\n" + automaticOutput(t.lines.suffix(20).joined(separator: "\n")))) }
         default:
             done(.fail("Unknown terminal tool \(name)."))
         }

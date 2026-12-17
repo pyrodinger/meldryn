@@ -90,7 +90,7 @@ extension AppModel {
         case .grok: GrokEngine(sessionId: m.nativeId, model: m.model, effort: m.effort, folder: s.folder, onEvents: report)
         case .claude: ClaudeEngine(sessionId: m.nativeId, model: m.model, effort: m.effort, folder: s.folder, onEvents: report)
         }
-        e.recap = { [weak s] in s.map { Self.transcript($0, lost: true) } ?? "" }
+        e.recap = Self.teamRecovery(for: m, in: s)
         e.chatId = UUID()
         (e as? ClaudeEngine)?.tools = s.tools
         e.access = m.role == .reviewer ? .plan : m.access
