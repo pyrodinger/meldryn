@@ -66,7 +66,10 @@ enum ReviewInput {
         }
         guard let first = edited.first, let last = edited.last else { return nil }
         let start = s.messages[..<first].lastIndex { $0.author == .you } ?? 0
-        let asks = s.messages[start...last].filter { $0.author == .you }.map(\.forModel)
+        var asks = s.messages[start...last].filter { $0.author == .you }.map(\.forModel)
+        if start == 0, s.messages[start].author != .you, let goal = ContinuationBrief.read(s)?.goal {
+            asks.insert(goal, at: 0)
+        }
         let checks = s.messages[start...].flatMap { $0.steps ?? [] }.filter { $0.kind == .command && $0.done }.map { st -> String in
             let cmd = st.detail ?? st.title
             let out = (st.output ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -125,7 +128,7 @@ extension AppModel {
             // Since the chat's first checkpoint when there is one, so your own earlier uncommitted work stays out.
             let changed = ChangesView.changedSinceStart(first, root: root) ?? ChangesView.status(of: folder).entries.map(\.path)
             DispatchQueue.main.async { [weak self] in
-                guard let self, let g = ReviewInput.gather(s, changed: changed) else { return }
+                guard let self, !s.deleted, let g = ReviewInput.gather(s, changed: changed) else { return }
                 let id = UUID()
                 s.reviews.append(Review(id: id, reviewer: ModelChoice.everyday(.openai), request: g.request, files: g.files, diff: "", checks: g.checks, activity: "Freezing the change"))
                 DispatchQueue.global(qos: .userInitiated).async {
@@ -142,7 +145,7 @@ extension AppModel {
 
     /// Runs (or re-runs) a review on its frozen copy.
     func runReview(_ id: UUID, in s: Session) {
-        guard let i = s.reviews.firstIndex(where: { $0.id == id }) else { return }
+        guard !s.deleted, let i = s.reviews.firstIndex(where: { $0.id == id }) else { return }
         let r = s.reviews[i]
         guard !r.diff.isEmpty else {
             s.reviews[i].state = .failed; s.reviews[i].error = "There's no change to review: the files match the last commit."
@@ -287,7 +290,7 @@ struct ReviewBlock: View {
                 Avatar(provider: .openai, size: 20)
                 VStack(alignment: .leading, spacing: 0) {
                     Text("Codex review").font(Fonts.smallStrong).foregroundStyle(Palette.text)
-                    Text(meta).font(Fonts.small).foregroundStyle(Palette.text2).lineLimit(1)
+                    Text(meta).font(Fonts.small).foregroundStyle(Palette.text2).lineLimit(2).fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer()
                 if review.state == .done && !review.findings.isEmpty { CountBadge(count: review.findings.count) }
@@ -360,7 +363,7 @@ struct ReviewBlock: View {
             .buttonStyle(.plain)
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 8) {
-                    Text(f.severity.capitalized).font(Fonts.smallStrong).foregroundStyle(sev)
+                    Text(f.severity.capitalized).font(Fonts.smallStrong).foregroundStyle(sev).fixedSize()
                     Button { PathLink.open(PathLink.url(f.ref), in: session.folder) } label: {
                         Text(f.ref).font(Fonts.mono).foregroundStyle(Palette.accent).underline().lineLimit(1)
                     }

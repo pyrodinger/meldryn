@@ -7,7 +7,7 @@ struct SettingsView: View {
     @AppStorage("profileDisplayName") private var name = UserProfile.fallback
     @Environment(AppModel.self) private var model
     @Environment(Accounts.self) private var accounts
-    private var destination: String { ["instructions", "memory", "native"].contains(tab) ? "about" : tab }
+    private var destination: String { ["profile", "instructions", "memory", "native"].contains(tab) ? "about" : tab }
     private func addAccount() {
         accounts.addingAccount = true
         setup()
@@ -54,7 +54,7 @@ struct SettingsView: View {
                         Text(name).lineLimit(1).font(Fonts.panel.weight(.medium))
                         Spacer()
                     }
-                    .padding(8).background(tab == "profile" ? Palette.surface2 : .clear, in: RoundedRectangle(cornerRadius: 8))
+                    .padding(8)
                     .contentShape(Rectangle())
                 }.buttonStyle(.plain).help("Edit profile").accessibilityLabel("Edit profile, \(name)")
             }
@@ -62,7 +62,7 @@ struct SettingsView: View {
             Rectangle().fill(Palette.border).frame(width: 1)
             VStack(alignment: .leading, spacing: 0) {
                 HStack {
-                    Text(tab == "profile" ? "Profile" : sections.first { $0.0 == destination }?.1 ?? "Accounts")
+                    Text(sections.first { $0.0 == destination }?.1 ?? "Accounts")
                         .font(Font.custom("Geist", size: 18).weight(.medium)).accessibilityAddTraits(.isHeader)
                     Spacer()
                     Button(action: close) {
@@ -81,45 +81,75 @@ struct SettingsView: View {
         .onExitCommand(perform: close)
     }
 
+    private var aboutTabs: some View {
+        ChoiceTabs(options: [("Profile", "profile"), ("Instructions", "instructions"), ("Memory", "memory"), ("Model memory", "native")], selected: tab) {
+            tab = $0
+        }
+    }
+
     @ViewBuilder private var content: some View {
         switch tab {
-        case "profile": ProfileEditor()
-        case "models": ModelsTab(setup: addAccount)
-        case "instructions", "memory", "native":
-            VStack(spacing: 0) {
-                Picker("About you", selection: $tab) {
-                    Text("Instructions").tag("instructions")
-                    Text("Shared memory").tag("memory")
-                    Text("Model memory").tag("native")
-                }.labelsHidden().pickerStyle(.segmented).padding(.horizontal, 24).padding(.top, 16)
-                if tab == "instructions" { ScrollView { InstructionsTab() } }
-                else { MemoryTab(nativeOnly: tab == "native") }
+        case "profile":
+            VStack(alignment: .leading, spacing: 0) {
+                aboutTabs.padding(.horizontal, 26).padding(.top, 16)
+                ProfileEditor()
             }
+        case "models": ModelsTab(setup: addAccount)
+        case "instructions":
+            VStack(alignment: .leading, spacing: 0) {
+                aboutTabs.padding(.horizontal, 26).padding(.top, 16)
+                ScrollView { InstructionsTab() }
+            }
+        case "memory", "native":
+            MemoryTab(nativeOnly: tab == "native", tabs: AnyView(aboutTabs))
         case "permissions": PermissionsTab()
         case "connections": ScrollView { GrokBotsCard().padding(24) }
         case "appearance": AppearanceTab()
         case "accessibility": AccessibilityTab()
         case "notifications": NotificationPreferencesTab()
-        case "shortcuts": ScrollView { ShortcutsTab() }
-        case "updates":
-            VStack(alignment: .leading, spacing: 0) {
-                UpdatesTab()
-                Link("What’s new ↗", destination: URL(string: "https://github.com/pyrodinger/meldryn/releases")!)
-                    .font(Fonts.smallStrong).padding(.leading, 24)
-            }
-        case "data": StorageTab(close: close)
+        case "shortcuts": ShortcutsTab()
+        case "updates": UpdatesTab()
+        case "data": StorageTab()
         case "help":
-            VStack(alignment: .leading, spacing: 16) {
-                SectionLabel(text: "Meldryn \(Updates.current)")
-                SecondaryButton(label: "Run setup", icon: "wand.and.stars", action: setup)
-                SecondaryButton(label: "Report a problem…", icon: "exclamationmark.bubble") {
-                    model.reportProblem()
-                }
-                Link("Open guide ↗", destination: URL(string: "https://github.com/pyrodinger/meldryn#readme")!)
-                    .font(Fonts.smallStrong)
-            }.padding(24)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    SectionLabel(text: "Getting started")
+                    SettingsCard {
+                        helpRow("Run setup again", "Reconnect a provider or choose your first model.", "Open setup", setup)
+                        Rectangle().fill(Palette.border).frame(height: 1)
+                        helpRow("Keyboard shortcuts", "Search the available commands.", "View") { tab = "shortcuts" }
+                        Rectangle().fill(Palette.border).frame(height: 1)
+                        helpRow("Understand permissions", "See what each teammate can do on your Mac.", "View") {
+                            UserDefaults.standard.set("defaults", forKey: "permissionsTab")
+                            tab = "permissions"
+                        }
+                    }
+                    SectionLabel(text: "Troubleshooting")
+                    SettingsCard {
+                        helpRow("Check connections", "See which accounts are signed in.", "Check") { tab = "accounts" }
+                        Rectangle().fill(Palette.border).frame(height: 1)
+                        helpRow("Report a problem", "Preview a report without messages or keys.", "Create report…") {
+                            model.reportProblem()
+                        }
+                    }
+                    HStack {
+                        Text("Meldryn \(Updates.current)").font(Fonts.small).foregroundStyle(Palette.text2)
+                        Spacer()
+                        Link("Open guide ↗", destination: URL(string: "https://github.com/pyrodinger/meldryn#readme")!)
+                            .buttonStyle(QuietActionStyle())
+                    }
+                }.padding(.horizontal, 26).padding(.vertical, 18)
+            }
         default: AccountsTab(setup: addAccount)
         }
+    }
+
+    private func helpRow(_ title: String, _ detail: String, _ label: String, _ action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            PreferenceRow(title: title, detail: detail) {
+                Text(label).font(Fonts.small).foregroundStyle(label == "View" ? Palette.accent : Palette.text2)
+            }.contentShape(Rectangle())
+        }.buttonStyle(.plain)
     }
 }
 
@@ -233,13 +263,12 @@ private struct AccountRow: View {
                 }
                 .buttonStyle(.plain).allowsHitTesting(available)
                 .accessibilityHint(available ? (open ? "Hide plan details" : "Show plan details") : "")
-                Menu {
-                    Button("Switch account…") { accounts.signIn(provider) }
-                    Button("Sign out…", role: .destructive, action: signOut)
-                } label: {
+                ActionPopover(width: 190) {
                     Image(systemName: "ellipsis").foregroundStyle(Palette.text2).frame(width: 24, height: 24)
+                } content: { close in
+                    MenuItem(icon: "arrow.left.arrow.right", title: "Switch account…") { close(); accounts.signIn(provider) }
+                    MenuItem(icon: "rectangle.portrait.and.arrow.right", title: "Sign out…", red: true) { close(); signOut() }
                 }
-                .menuIndicator(.hidden).menuStyle(.borderlessButton).fixedSize()
                 .accessibilityLabel("\(provider.name) account options")
             }
             .padding(.horizontal, 14)
@@ -297,10 +326,12 @@ private struct RemainingBar: View {
 
     var body: some View {
         HStack(spacing: 8) {
-            Capsule().fill(Palette.borderStrong).frame(width: width, height: 4)
-                .overlay(alignment: .leading) {
-                    Capsule().fill(Palette.text2).frame(width: width * CGFloat(left) / 100)
-                }
+            if width > 0 {
+                Capsule().fill(Palette.borderStrong).frame(width: width, height: 4)
+                    .overlay(alignment: .leading) {
+                        Capsule().fill(Palette.text2).frame(width: width * CGFloat(left) / 100)
+                    }
+            }
             Text("\(left)%").font(Fonts.panel).monospacedDigit().foregroundStyle(Palette.text)
                 .frame(width: 36, alignment: .trailing).accessibilityLabel("\(left)% left")
         }
@@ -364,7 +395,10 @@ struct Switch: View {
 
 struct SectionLabel: View {
     let text: String
-    var body: some View { Text(text).font(Fonts.smallStrong).foregroundStyle(Palette.text2) }
+    var body: some View {
+        Text(text).font(Fonts.bodyStrong).foregroundStyle(Palette.text).frame(minHeight: 22)
+            .accessibilityAddTraits(.isHeader)
+    }
 }
 
 /// What every model should know about you, sent with every chat (Claude's "personal preferences",
@@ -402,7 +436,7 @@ private struct InstructionsTab: View {
                 }
             }
         }
-        .padding(24)
+        .padding(.horizontal, 26).padding(.vertical, 18)
     }
 }
 
@@ -439,80 +473,72 @@ private struct FileLink: View {
 }
 
 private struct PermissionsTab: View {
+    @AppStorage("permissionsTab") private var page = "defaults"
     @AppStorage("defaultAccess") private var defaultAccess = Access.ask.rawValue
-    @AppStorage("allowFullAccess") private var allowFull = false
     @AppStorage("coverByItself") private var cover = false
     @AppStorage("teamCovers") private var teamCovers = true
 
     var body: some View {
-        // Taller than the window.
-        ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                SectionLabel(text: "New chats")
-                SettingsCard {
-                    let list = [Access.ask, .acceptEdits, .plan, .auto]
-                    ForEach(Array(list.enumerated()), id: \.element) { i, a in
-                        Choice(title: a.name, subtitle: a.hint, selected: defaultAccess == a.rawValue, last: i == list.count - 1) { defaultAccess = a.rawValue }
-                    }
-                }
-                SettingsCard {
-                    HStack(spacing: 12) {
-                        VStack(alignment: .leading, spacing: 0) {
-                            Text("Allow Full access").font(Fonts.smallStrong).foregroundStyle(Palette.text)
-                            Text("Skips tool approvals. Grok Bot sends still ask.")
-                                .font(Fonts.small).foregroundStyle(Palette.text2).fixedSize(horizontal: false, vertical: true)
+        VStack(alignment: .leading, spacing: 0) {
+            ChoiceTabs(options: [("Defaults", "defaults"), ("Saved rules", "saved")], selected: page) {
+                page = $0
+            }.padding(.horizontal, 26).padding(.top, 16)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    if page == "saved" {
+                        SavedRulesView()
+                    } else {
+                        PermissionDefaults()
+                        SectionLabel(text: "New chats")
+                        SettingsCard {
+                            let list = [Access.ask, .acceptEdits, .plan, .auto]
+                            ForEach(Array(list.enumerated()), id: \.element) { i, access in
+                                Choice(title: access.name, subtitle: access.hint, selected: defaultAccess == access.rawValue,
+                                       last: i == list.count - 1) { defaultAccess = access.rawValue }
+                            }
                         }
-                        Spacer(minLength: 0)
-                        Switch(on: $allowFull).accessibilityLabel("Show Full access")
-                    }
-                    .padding(.horizontal, 16).padding(.vertical, 12)
-                }
-                SavedRulesView()
-                SectionLabel(text: "When a model can’t answer")
-                SettingsCard {
-                    HStack(spacing: 12) {
-                        VStack(alignment: .leading, spacing: 0) {
-                            Text("Let the team pick it up").font(Fonts.smallStrong).foregroundStyle(Palette.text)
-                            Text("A teammate with the same role takes over, or the Lead does. The chat says so.")
-                                .font(Fonts.small).foregroundStyle(Palette.text2).fixedSize(horizontal: false, vertical: true)
+                        SectionLabel(text: "When a model can’t answer")
+                        SettingsCard {
+                            PreferenceSwitch(title: "Let the team pick it up", detail: "A teammate with the same role or the Lead can take over.", on: $teamCovers)
+                            Rectangle().fill(Palette.border).frame(height: 1)
+                            PreferenceSwitch(title: "Bring in a model that isn’t in the chat",
+                                             detail: "If nobody can take over, share this chat with another model automatically.", on: $cover)
                         }
-                        Spacer(minLength: 0)
-                        Switch(on: $teamCovers).accessibilityLabel("Let the team pick it up")
                     }
-                    .padding(.horizontal, 16).padding(.vertical, 12)
-                    Rectangle().fill(Palette.border).frame(height: 1)
-                    HStack(spacing: 12) {
-                        VStack(alignment: .leading, spacing: 0) {
-                            Text("Bring in a model that isn’t in the chat").font(Fonts.smallStrong).foregroundStyle(Palette.text)
-                            Text("When nobody here can take over, another model gets the chat so far. Off: you choose each time.")
-                                .font(Fonts.small).foregroundStyle(Palette.text2).fixedSize(horizontal: false, vertical: true)
-                        }
-                        Spacer(minLength: 0)
-                        Switch(on: $cover).accessibilityLabel("Invite a model automatically")
-                    }
-                    .padding(.horizontal, 16).padding(.vertical, 12)
-                }
-                Text("You can change this for any session from the message bar (⌘⇧M).").font(Fonts.small).foregroundStyle(Palette.text3)
-            }
-            .padding(.horizontal, 24).padding(.top, 16).padding(.bottom, 24)
+                }.frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 26).padding(.vertical, 16)
+            }.id(page)
         }
-        .padding(.top, 8)   // so rows don't slide right under the title
     }
 }
 
 private struct AppearanceTab: View {
     @AppStorage("appearance") private var appearance = "system"
+    @AppStorage("rememberPanels") private var rememberPanels = true
+    @AppStorage("reduceMotion") private var motion = false
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            SettingsCard {
-                let opts = [("system", "Match system"), ("light", "Light"), ("dark", "Dark")]
-                ForEach(Array(opts.enumerated()), id: \.element.0) { i, o in
-                    Choice(title: o.1, selected: appearance == o.0, last: i == opts.count - 1) { appearance = o.0 }
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                SettingsCard {
+                    PreferenceRow(title: "Theme") {
+                        ChoiceButton(label: "Theme", options: [("Match system", "system"), ("Light", "light"), ("Dark", "dark")],
+                                     selected: appearance, menuWidth: 176) { appearance = $0 }
+                    }
+                    Rectangle().fill(Palette.border).frame(height: 1)
+                    TextSizeRow()
+                    Rectangle().fill(Palette.border).frame(height: 1)
+                    PreferenceSwitch(title: "Remember panel widths and tabs", detail: "Restore the workspace for each chat.", on: $rememberPanels)
+                    Rectangle().fill(Palette.border).frame(height: 1)
+                    PreferenceRow(title: "Reduce motion") {
+                        ChoiceButton(label: "Reduce motion", options: [("Match system", false), ("Always", true)],
+                                     selected: motion, menuWidth: 176) { motion = $0 }
+                    }
                 }
-            }
-        }
-        .padding(24)
-        .onChange(of: appearance, initial: true) { _, v in Appearance.apply(v) }
+                SectionLabel(text: "Notifications")
+                NotificationChoices()
+            }.padding(.horizontal, 26).padding(.vertical, 18)
+        }.onChange(of: appearance, initial: true) { _, v in Appearance.apply(v) }
     }
 }
 
@@ -523,29 +549,59 @@ enum Appearance {
 }
 
 private struct ShortcutsTab: View {
-    private let items = [("New chat", "⌘N"), ("Search chats", "⌘K"), ("Find in chat", "⌘F"),
-                         ("Quick actions", "⇧⌘P"), ("Recent chats", "⌃Tab"), ("Show details", "⌘I"), ("Settings", "⌘,"),
-                         ("Expand editor", "⇧⌘E"), ("Previous or next prompt in chat", "⌥↑ / ⌥↓"),
-                         ("Top or latest in chat", "⌘↑ / ⌘↓"), ("Terminal", "⌃\u{60}"), ("Browser", "⇧⌘B"),
-                         ("Chat text size", "⌘− / ⌘+"), ("Reset size", "⌘0"),
-                         ("Permissions", "⌘⇧M"), ("Model and thinking", "⌘⇧I"), ("Attach files", "⌘U"),
-                         ("Send", "Return"), ("New line", "Shift-Return"), ("Back or stop", "Esc")]
+    @StateObject private var query = Box("")
+    private let groups: [(String, [(String, String)])] = [
+        ("Conversations", [
+            ("Search all chats", "⌘ K"), ("Find in chat", "⌘ F"), ("Recent chats", "Control Tab"),
+            ("Previous or next prompt", "Option ↑ / ↓"), ("Start or end of chat", "Command ↑ / ↓"),
+            ("Back to reading or stop", "Esc"), ("Expand message bar", "Shift ⌘ E"), ("Toggle focus mode", "Shift ⌘ F")
+        ]),
+        ("Workspace", [
+            ("New chat", "⌘ N"), ("Quick actions", "Shift ⌘ P"), ("Show details", "⌘ I"),
+            ("Show or hide sidebar", "Control ⌘ S"), ("Settings", "⌘ ,"), ("Terminal", "Control \u{60}"),
+            ("Browser", "Shift ⌘ B"), ("Chat text size", "⌘ − / ⌘ +"), ("Reset size", "⌘ 0")
+        ]),
+        ("Message bar", [
+            ("Permissions", "Shift ⌘ M"), ("Model and thinking", "Shift ⌘ I"), ("Attach files", "⌘ U"),
+            ("Send", "Return"), ("New line", "Shift Return")
+        ])
+    ]
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            SettingsCard {
-                ForEach(Array(items.enumerated()), id: \.element.0) { i, it in
-                    HStack {
-                        Text(it.0).font(Fonts.small).foregroundStyle(Palette.text)
-                        Spacer()
-                        Text(it.1).font(Fonts.smallStrong).foregroundStyle(Palette.text2)
-                            .padding(.horizontal, 8).frame(height: 24)
-                            .background(Palette.surface2, in: RoundedRectangle(cornerRadius: 6))
+        let term = query.value.trimmingCharacters(in: .whitespacesAndNewlines)
+        VStack(alignment: .leading, spacing: 16) {
+            TextField("Search shortcuts", text: $query.value).textFieldStyle(.plain).font(Fonts.panel)
+                .padding(.horizontal, 12).frame(height: 36)
+                .background(Palette.surface, in: RoundedRectangle(cornerRadius: 8))
+                .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Palette.borderStrong))
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    ForEach(groups, id: \.0) { title, items in
+                        let matches = items.filter { term.isEmpty || ($0.0 + " " + $0.1).localizedCaseInsensitiveContains(term) }
+                        if !matches.isEmpty {
+                            Text(title).font(Fonts.panel).foregroundStyle(Palette.text2)
+                            SettingsCard {
+                                ForEach(matches, id: \.0) { name, key in
+                                    HStack {
+                                        Text(name).font(Fonts.panel).foregroundStyle(Palette.text)
+                                        Spacer()
+                                        Text(key).font(Fonts.smallStrong).foregroundStyle(Palette.text)
+                                            .padding(.horizontal, 8).frame(height: 28)
+                                            .background(Palette.surface2, in: RoundedRectangle(cornerRadius: 6))
+                                    }.padding(.horizontal, 16).frame(height: 44)
+                                }
+                            }
+                            if title == "Conversations" {
+                                Text("Navigation keys apply when the conversation has focus. Text fields keep their usual editing shortcuts.")
+                                    .font(Fonts.small).foregroundStyle(Palette.text2)
+                            }
+                        }
                     }
-                    .padding(.horizontal, 16).frame(height: 40)
-                    if i < items.count - 1 { Rectangle().fill(Palette.border).frame(height: 1) }
-                }
+                    if !term.isEmpty && !groups.contains(where: { $0.1.contains { ($0.0 + " " + $0.1).localizedCaseInsensitiveContains(term) } }) {
+                        Text("No matching shortcuts").font(Fonts.panel).foregroundStyle(Palette.text2)
+                    }
+                }.frame(maxWidth: .infinity, alignment: .leading)
             }
-        }
-        .padding(24)
+        }.padding(.horizontal, 26).padding(.vertical, 18)
     }
 }

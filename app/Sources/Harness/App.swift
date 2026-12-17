@@ -13,6 +13,10 @@ struct HarnessApp: App {
         UserDefaults.standard.set(0, forKey: "AppleFontSmoothing")
     }
 
+    private var commandsBlocked: Bool {
+        model.showSetup || model.showSettings || Workspace.shared.sheet != nil
+    }
+
     var body: some Scene {
         Window("Meldryn", id: "main") {
             RootView()
@@ -29,27 +33,27 @@ struct HarnessApp: App {
         .defaultSize(width: 1440, height: 900)
         .commands {
             CommandGroup(replacing: .appInfo) { Button("About Meldryn") { BuildInfo.about() } }
-            CommandGroup(after: .appInfo) { CheckForUpdatesItem() }
+            CommandGroup(after: .appInfo) { CheckForUpdatesItem().disabled(commandsBlocked) }
             CommandGroup(replacing: .appSettings) {
-                Button("Settings…") { model.openSettings() }.keyboardShortcut(",").disabled(model.showSetup || model.showSettings)
+                Button("Settings…") { model.openSettings() }.keyboardShortcut(",").disabled(commandsBlocked)
             }
             CommandGroup(replacing: .newItem) {
-                Button("New Chat") { model.newSession() }.keyboardShortcut("n").disabled(model.showSetup || model.showSettings)
+                Button("New Chat") { model.newSession() }.keyboardShortcut("n").disabled(commandsBlocked)
             }
             CommandGroup(after: .sidebar) {
-                Button("Search chats") { Workspace.shared.sheet = .search }.keyboardShortcut("k").disabled(model.showSetup || model.showSettings)
-                Button("Recent chats") { Workspace.shared.sheet = .recent }.keyboardShortcut(.tab, modifiers: .control).disabled(model.showSetup || model.showSettings)
-                Button("Quick actions") { Workspace.shared.sheet = .actions }.keyboardShortcut("p", modifiers: [.command, .shift]).disabled(model.showSetup || model.showSettings)
+                Button("Search chats") { Workspace.shared.sheet = .search }.keyboardShortcut("k").disabled(commandsBlocked)
+                Button("Recent chats") { Workspace.shared.sheet = .recent }.keyboardShortcut(.tab, modifiers: .control).disabled(commandsBlocked)
+                Button("Quick actions") { Workspace.shared.sheet = .actions }.keyboardShortcut("p", modifiers: [.command, .shift]).disabled(commandsBlocked)
                 Divider()
-                Button(model.sidebarVisible ? "Hide Sidebar" : "Show Sidebar") { model.toggleSidebar() }.keyboardShortcut("s", modifiers: [.command, .control]).disabled(model.showSetup || model.showSettings)
-                Button(model.focusMode ? "Exit Focus Mode" : "Focus Mode") { model.focusMode.toggle() }.keyboardShortcut("f", modifiers: [.command, .shift]).disabled(model.showSetup || model.showSettings)
-                Button("Larger Text") { zoom(0.1) }.keyboardShortcut("+").disabled(model.showSetup || model.showSettings)
-                Button("Smaller Text") { zoom(-0.1) }.keyboardShortcut("-").disabled(model.showSetup || model.showSettings)
-                Button("Actual Size") { zoom(0) }.keyboardShortcut("0").disabled(model.showSetup || model.showSettings)
+                Button(model.sidebarVisible ? "Hide Sidebar" : "Show Sidebar") { model.toggleSidebar() }.keyboardShortcut("s", modifiers: [.command, .control]).disabled(commandsBlocked)
+                Button(model.focusMode ? "Exit Focus Mode" : "Focus Mode") { model.focusMode.toggle() }.keyboardShortcut("f", modifiers: [.command, .shift]).disabled(commandsBlocked)
+                Button("Larger Text") { zoom(0.1) }.keyboardShortcut("+").disabled(commandsBlocked)
+                Button("Smaller Text") { zoom(-0.1) }.keyboardShortcut("-").disabled(commandsBlocked)
+                Button("Actual Size") { zoom(0) }.keyboardShortcut("0").disabled(commandsBlocked)
                 Divider()
-                Button(model.showDetails ? "Hide Details" : "Show Details") { model.showDetails.toggle() }.keyboardShortcut("i").disabled(model.showSetup || model.showSettings)
-                Button("Terminal") { model.showDetails && model.panelTab == .terminal ? (model.panelTab = .overview) : model.openPanel(.terminal) }.keyboardShortcut("`", modifiers: .control).disabled(model.showSetup || model.showSettings)
-                Button("Browser") { model.showDetails && model.panelTab == .browser ? (model.panelTab = .overview) : model.openPanel(.browser) }.keyboardShortcut("b", modifiers: [.command, .shift]).disabled(model.showSetup || model.showSettings)
+                Button(model.detailsVisible ? "Hide Details" : "Show Details") { model.toggleDetails() }.keyboardShortcut("i").disabled(commandsBlocked)
+                Button("Terminal") { model.detailsVisible && model.panelTab == .terminal ? (model.panelTab = .overview) : model.openPanel(.terminal) }.keyboardShortcut("`", modifiers: .control).disabled(commandsBlocked)
+                Button("Browser") { model.detailsVisible && model.panelTab == .browser ? (model.panelTab = .overview) : model.openPanel(.browser) }.keyboardShortcut("b", modifiers: [.command, .shift]).disabled(commandsBlocked)
             }
         }
     }
@@ -135,10 +139,11 @@ struct RootView: View {
 
     var body: some View {
         @Bindable var app = model
-        @Bindable var workspace = Workspace.shared
+        let workspace = Workspace.shared
+        let covered = model.showSettings || model.showSetup || workspace.sheet != nil
         GeometryReader { geo in
-            let details = model.showDetails && !model.focusMode && !model.showSchedules && workspace.page == nil
-            let width = min(sidebarWidth, max(200, geo.size.width - (details ? 850 : 540)))
+            let details = model.detailsVisible && !model.showSchedules && workspace.page == nil
+            let width = min(sidebarWidth, max(200, geo.size.width - (details || model.selected?.showBookmarks == true ? 850 : 540)))
             let sidebar = model.sidebarVisible
             HStack(spacing: 0) {
                 if sidebar {
@@ -173,10 +178,14 @@ struct RootView: View {
                     }
                     HStack(spacing: 0) {
                         if model.showSchedules { SchedulesView() }
-                        else if let page = workspace.page { WorkspacePageView(page: page) }
+                        else if workspace.page != nil { WorkspacePageView() }
                         else if let s = model.selected {
                             ChatView(session: s).id(s.id)
-                            if details {
+                            if s.showBookmarks && !model.focusMode {
+                                ChatIndex(session: s) { s.jumpTarget = $0 }.id(s.id)
+                                    .frame(width: 302)
+                                    .overlay(alignment: .leading) { Rectangle().fill(Palette.border).frame(width: 1) }
+                            } else if details {
                                 DetailsPanel(session: s, maximumWidth: min(760, max(300, geo.size.width - (sidebar ? width : 0) - 510))).id(s.id)
                             }
                         } else {
@@ -194,9 +203,9 @@ struct RootView: View {
         .overlay(alignment: .top) { StoreBanner() }
         .overlay { MenuLayer() }
         .overlay { PictureLayer() }
-        .disabled(model.showSetup || model.showSettings)
-        .allowsHitTesting(!model.showSetup && !model.showSettings)
-        .accessibilityHidden(model.showSetup || model.showSettings)
+        .disabled(covered)
+        .allowsHitTesting(!covered)
+        .accessibilityHidden(covered)
         .overlay {
             if model.showSetup {
                 SetupView(close: {
@@ -221,16 +230,31 @@ struct RootView: View {
                 .onDisappear {
                     if !model.showSetup { NotificationCenter.default.post(name: .focusComposer, object: nil) }
                 }
+            } else if let sheet = workspace.sheet {
+                ZStack {
+                    Color.black.opacity(0.42).onTapGesture {
+                        switch sheet {
+                        case .search, .recent, .actions, .move: workspace.sheet = nil
+                        default: break
+                        }
+                    }
+                    WorkspaceSheetView(sheet: sheet).id(sheet)
+                }
+                .onDisappear {
+                    if !model.showSettings && !model.showSetup && workspace.sheet == nil {
+                        NotificationCenter.default.post(name: .focusComposer, object: nil)
+                    }
+                }
             }
         }
         .ignoresSafeArea()
         .onAppear {
             guard !CommandLine.arguments.contains("--wake") else { return }
-            if !model.sessions.isEmpty || !model.trashed.isEmpty {
+            if !model.sessions.isEmpty {
                 UserDefaults.standard.set(true, forKey: "setupComplete")
             }
             model.showSetup = SetupView.shouldPresent(completed: UserDefaults.standard.bool(forKey: "setupComplete"),
-                                                       hasChats: !model.sessions.isEmpty || !model.trashed.isEmpty, wake: false)
+                                                       hasChats: !model.sessions.isEmpty, wake: false)
             if model.selected == nil && !model.showSetup { model.newSession() }
         }
         .onChange(of: accounts.byProvider) {
@@ -238,6 +262,5 @@ struct RootView: View {
             ModelPreferences.refresh(accounts.byProvider)
             checkSelectedModel()
         }
-        .sheet(item: $workspace.sheet) { WorkspaceSheetView(sheet: $0).environment(model) }
     }
 }

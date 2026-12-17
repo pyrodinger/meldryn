@@ -7,7 +7,7 @@ import SwiftUI
 extension AppModel {
     /// Brings a model into the chat. `once`: it answers the next message with the chat so far, then leaves.
     @discardableResult
-    func invite(_ modelId: String, to s: Session, once: Bool, leadSeen: Int? = nil) -> Member {
+    func invite(_ modelId: String, to s: Session, once: Bool, leadSeen: Int? = nil, effort requested: String? = nil) -> Member {
         if s.members.isEmpty {
             let me = Member(model: s.model, effort: s.effort, role: .lead, access: s.access, nativeId: s.claudeSessionId,
                             seen: s.claudeSessionId == nil ? 0 : [leadSeen, s.leadSeen, s.messages.count].compactMap { $0 }.min()!)
@@ -15,12 +15,12 @@ extension AppModel {
             s.members = [me]
             s.speaker = me.id
         }
-        let effort = ModelPreferences.supportedEffort(modelId)
+        let guest = s.guests.first { $0.model == modelId }
+        let effort = ModelPreferences.supportedEffort(modelId, requested: requested ?? guest?.effort)
         var m = Member(model: modelId, effort: effort, role: .reviewer, access: .plan, once: once)
         // Asked before in this chat: it picks up its own thread and reads only what's new.
-        if let g = s.guests.first(where: { $0.model == modelId }) {
-            m.nativeId = g.nativeId; m.seen = g.seen; m.effort = g.effort
-            if !ModelChoice.efforts(for: modelId).contains(where: { $0.0 == m.effort }) { m.effort = effort }
+        if let g = guest {
+            m.nativeId = g.nativeId; m.seen = g.seen
             m.contextUsed = g.contextUsed; m.contextWindow = g.contextWindow
         }
         if let warm = s.guestEngines.removeValue(forKey: modelId) {
@@ -267,12 +267,12 @@ extension AppModel {
             guard let self, s.isWorking, s.meter === turn, s.speaker == m.id else { return }
             if s.stopping { self.finish(s, error: nil, stopped: true); return }
             do {
-                let prompt = [self.rest(for: m.model, in: s), self.prompt(for: m, in: s)].compactMap { $0 }.joined(separator: "\n\n")
+                let prompt = [self.rest(for: m.model, in: s), self.teamPrompt(for: m, in: s)].compactMap { $0 }.joined(separator: "\n\n")
                 // A hand-off: it reads what the others said since its last turn, not their tool work.
                 let own: (ChatMessage) -> Bool = { $0.speaker == m.model && $0.role == (m.once ? "Asked once" : m.role.name) }
                 let unseen = s.messages.dropFirst(min(m.seen, s.messages.count))
                 if let h = Self.handoff(unseen, sent: prompt, own: own), !h.from.isEmpty || h.messages > 1 { s.pendingHandoff = h }
-                try self.engine(for: s).send(prompt, attachments: files)
+                try self.engine(for: s).send(Self.withContinuation(prompt, for: m, in: s), attachments: files)
                 turn.handed = Date(); s.told = s.messages.count
             } catch {
                 self.finish(s, error: error.localizedDescription)
@@ -334,8 +334,18 @@ extension AppModel {
             + (share ? "" : " If you have nothing useful to add, reply with only PASS and it won't be shown.")
     }
 
+    private static func withContinuation(_ prompt: String, for m: Member, in s: Session) -> String {
+        guard m.seen == 0 || m.nativeId == nil, let context = continuationContext(s) else { return prompt }
+        let starting = s.messages.allSatisfy { $0.author == .notice || $0.stopped || $0.error != nil }
+        return context + "\n\n" + prompt + (starting ? "\n\n" + LongChat.resumeInstruction : "")
+    }
+
     /// Who's here, what's new since this member last spoke, and that it's their turn.
     func prompt(for m: Member, in s: Session) -> String {
+        Self.withContinuation(teamPrompt(for: m, in: s), for: m, in: s)
+    }
+
+    private func teamPrompt(for m: Member, in s: Session) -> String {
         var m = m
         if let from = s.plan?.steps.first(where: { $0.state == .working && $0.owner == m.id })?.takeoverFrom,
            let i = s.messages.firstIndex(where: { $0.id == from }) { m.seen = min(m.seen, i) }
@@ -347,7 +357,7 @@ extension AppModel {
         let brief = m.seen == 0 && unseen.count > 10
         var new = Self.lines(unseen, skipping: { msg in
             m.seen > 0 && msg.speaker == m.model && msg.role == (m.once ? "Asked once" : m.role.name)
-        }, brief: brief, keepFirst: s.chatState.continuedFrom != nil)
+        }, brief: brief, keepFirst: s.chatState.continuedFrom != nil && s.chatState.handoff == nil)
         if brief, let sum = s.summary?.text, !sum.isEmpty {
             let upTo = s.summary?.messages ?? 0
             new.insert("Summary of the chat\(upTo < s.messages.count ? " up to message \(upTo) of \(s.messages.count); what comes after it below is newer and wins" : " so far"): \(sum)\n(Older messages are shortened with […]; the latest are in full.)", at: 0)
@@ -510,7 +520,9 @@ extension AppModel {
                 let commands = (whole(last, in: s).steps ?? []).filter { $0.kind == .command }.compactMap(\.detail)
                 if !idle.isEmpty, !commands.isEmpty {
                     checking = true
+                    s.pendingReviewChecks += 1
                     filesChanged(s, commands: commands) { [weak self, weak s] changed in
+                        defer { s?.pendingReviewChecks -= 1 }
                         // Once the check is in, whoever handed the work on gets it back, after any review.
                         defer { if let self, let s, !s.isWorking, s.messages.last?.author != .you, s.messages.last?.error == nil { self.handBack(s) } }
                         guard changed, let self, let s, !s.deleted, let at = s.messages.firstIndex(where: { $0.id == last.id }),
@@ -580,22 +592,33 @@ struct MemberChips: View {
                         .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(Palette.border))
                 }.buttonStyle(.plain).help("Manage team").accessibilityLabel("Team of \(team.count)")
                     .popover(isPresented: $members.value) {
-                        VStack(alignment: .leading, spacing: 6) {
+                        VStack(alignment: .leading, spacing: 0) {
+                            HStack {
+                                Text("Team").font(Fonts.bodyStrong)
+                                Spacer()
+                                Button {
+                                    members.value = false
+                                    DispatchQueue.main.async { inviting.value = true }
+                                } label: {
+                                    Image(systemName: "plus").frame(width: 28, height: 28)
+                                }.buttonStyle(.plain).accessibilityLabel("Invite a model")
+                            }.padding(.leading, 8).frame(height: 36)
+                            MenuDivider()
                             ForEach(team) { member in
                                 Button { open.value = member.id } label: {
                                     HStack {
-                                        Avatar(provider: member.provider, size: 18)
-                                        Text(member.name).font(Fonts.smallStrong)
+                                        Avatar(provider: member.provider, size: 24)
+                                        Text(member.name).font(Fonts.panel).lineLimit(1)
                                         Spacer()
                                         Text(member.role.name).font(Fonts.small).foregroundStyle(Palette.text2)
                                         Image(systemName: "chevron.right").font(.caption)
-                                    }.frame(height: 28).contentShape(Rectangle())
+                                    }.padding(.horizontal, 8).frame(height: 52).contentShape(Rectangle())
                                 }.buttonStyle(.plain)
                                     .popover(isPresented: Binding(get: { open.value == member.id }, set: { if !$0 { open.value = nil } })) {
                                         MemberMenu(session: session, member: member) { open.value = nil }
                                     }
                             }
-                        }.padding(12).frame(width: 250)
+                        }.padding(12).frame(width: 360).foregroundStyle(Palette.text).background(Palette.surface)
                     }
             }
             Button { inviting.value = true } label: {
@@ -615,66 +638,180 @@ struct MemberChips: View {
 }
 
 extension MemberChips {
-    /// What a member is called: its model, "Astra" or "Opus 5.5".
+    /// What a member is called: its model, "Astra 6.3" or "Opus 5.5".
     static func label(_ m: Member, in s: Session) -> String {
         m.name
     }
 }
 
-/// Bring in: a model, then Ask once or Join the session.
 struct InviteMenu: View {
     @Environment(AppModel.self) private var model
     let session: Session
     let close: () -> Void
     @StateObject private var join = Box(true)
-
     @StateObject private var picks = Box<[Provider: String]>([:])
+    @StateObject private var efforts = Box<[String: String]>([:])
+    @StateObject private var choosing = Box<Provider?>(nil)
     @AppStorage("gptModels") private var catalog = Data()
     @AppStorage("grokModels") private var grokCatalog = Data()
 
-    var body: some View {
-        let _ = (catalog, grokCatalog)
-        VStack(alignment: .leading, spacing: 8) {
-            Text("Invite a model").font(Fonts.bodyStrong)
-            Segmented(options: [("Ask once", false), ("Join the chat", true)], selected: join.value) { join.value = $0 }
-            ForEach(Accounts.shared.connected, id: \.self) { provider in
-                row(provider)
-            }
-            Button("Connect another account…") { close(); model.openSettings("accounts") }.buttonStyle(.link)
-            Text(join.value ? "Joins as a reviewer with access to this chat." : "Sees the chat, answers once and leaves.")
-                .font(Fonts.small).foregroundStyle(Palette.text3).fixedSize(horizontal: false, vertical: true)
-        }.padding(16).frame(width: 342)
-            .onAppear { ModelPreferences.refresh(Accounts.shared.byProvider) }
+    private func options(_ p: Provider) -> [ModelChoice] {
+        ModelPreferences.options(p).filter { item in
+            session.model != item.id && !session.members.contains { $0.model == item.id }
+        }
     }
 
-    @ViewBuilder private func row(_ p: Provider) -> some View {
-        let available = ModelPreferences.options(p).filter { c in
-            session.model != c.id && !session.members.contains(where: { $0.model == c.id })
-        }
-        let selected = picks.value[p] ?? ModelPreferences.resolved(p)
-        let choice = available.first { $0.id == selected }
-        if !available.isEmpty {
+    var body: some View {
+        let _ = (catalog, grokCatalog)
+        let connected = Accounts.shared.connected
+        let providers = connected.filter { !options($0).isEmpty || ModelPreferences.options($0).isEmpty }
+        VStack(alignment: .leading, spacing: 8) {
             HStack {
-                Avatar(provider: p, size: 20)
-                Menu(choice?.name ?? "Choose \(p.agent) model") {
-                    ForEach(available, id: \.id) { option in
-                        Button(option.name) { picks.value[p] = option.id }
+                Text("Invite a model").font(Fonts.bodyStrong).foregroundStyle(Palette.text)
+                Spacer()
+                Button { close(); model.openSettings("models") } label: {
+                    Image(systemName: "gearshape").font(.system(size: 12)).frame(width: 28, height: 28)
+                }.buttonStyle(.plain).accessibilityLabel("Model preferences").help("Model preferences")
+            }.padding(.leading, 6)
+            ChoiceTabs(options: [("Join chat", true), ("Ask once", false)], selected: join.value) { join.value = $0 }
+            Rectangle().fill(Palette.border).frame(height: 1)
+            ForEach(providers, id: \.self) { p in row(p) }
+            if providers.isEmpty {
+                Text(connected.isEmpty ? "Connect an account to invite a model." : "All available models are in this chat.")
+                    .font(Fonts.panel).padding(.horizontal, 8)
+            }
+            if connected.count < ModelPreferences.providers.count {
+                Button(connected.isEmpty ? "Connect account…" : "Connect another account…") {
+                    close()
+                    model.openSettings("accounts")
+                }.buttonStyle(QuietActionStyle()).padding(.horizontal, 8)
+            }
+            Rectangle().fill(Palette.border).frame(height: 1)
+            HStack(spacing: 8) {
+                Image(systemName: session.isWorking ? "clock" : "shield").font(.system(size: 11))
+                Text(session.isWorking ? "Wait for the current reply to finish." :
+                     join.value ? "Read-only reviewer  ·  Can see this chat" : "Can see this chat  ·  Answers once")
+                    .font(Fonts.small)
+            }.padding(.leading, 8).frame(height: 20)
+        }
+        .foregroundStyle(Palette.text2).padding(12).frame(width: 438).background(Palette.surface)
+        .onAppear { ModelPreferences.refresh(Accounts.shared.byProvider) }
+    }
+
+    private func row(_ p: Provider) -> some View {
+        let available = options(p)
+        let choice = InvitationChoices.selection(in: available, provider: p, picked: picks.value[p])
+        let effort = choice.map { ModelPreferences.supportedEffort($0.id, requested: efforts.value[$0.id]) }
+        let add = join.value ? "Invite" : "Ask once"
+        return HStack(spacing: 10) {
+            Avatar(provider: p, size: 24)
+            Text(p.agent).font(Fonts.panel.weight(.medium)).foregroundStyle(Palette.text)
+            Spacer(minLength: 4)
+            if available.isEmpty {
+                Text("Unavailable").font(Fonts.small)
+            } else {
+                Button { choosing.value = p } label: {
+                    HStack(spacing: 8) {
+                        Text(choice.map { ModelChoice.short($0.id) } ?? "Choose model")
+                            .font(Fonts.smallStrong).foregroundStyle(choice == nil ? Palette.accent : Palette.text)
+                            .lineLimit(1).truncationMode(.middle)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        Image(systemName: "chevron.down").font(.system(size: 9, weight: .medium))
                     }
-                }.menuStyle(.borderlessButton)
-                Button(join.value ? "Invite" : "Ask once") {
-                    guard let choice, Accounts.shared.connected.contains(p) else { return }
+                    .padding(.horizontal, 10).frame(width: 132, height: 28)
+                    .background(Palette.surface2, in: RoundedRectangle(cornerRadius: 7))
+                    .contentShape(Rectangle())
+                }.buttonStyle(.plain).help(choice?.name ?? "Choose a model")
+                    .popover(isPresented: Binding(get: { choosing.value == p }, set: { if !$0 { choosing.value = nil } }), arrowEdge: .leading) {
+                        InvitationChoices(provider: p, options: available, selected: choice?.id, choose: { item in
+                            picks.value[p] = item
+                            choosing.value = nil
+                        }, preferences: {
+                            choosing.value = nil
+                            close()
+                            model.openSettings("models")
+                        })
+                    }
+                if let choice, let effort {
+                    ChoiceButton(label: "\(p.agent) reasoning", options: ModelChoice.efforts(for: choice.id).map { ($0.1, $0.0) },
+                                 selected: effort, width: 102, menuWidth: 174) { level in
+                        efforts.value[choice.id] = level
+                    }
+                }
+                Button {
+                    guard !session.isWorking else { return }
+                    guard let choice, let effort, Accounts.shared.connected.contains(p), options(p).contains(where: { $0.id == choice.id }) else {
+                        choosing.value = p
+                        return
+                    }
                     if join.value {
-                        model.invite(choice.id, to: session, once: false)
+                        model.invite(choice.id, to: session, once: false, effort: effort)
                     } else {
-                        let mention = Mention(model: choice.id, name: ModelChoice.family(choice.id), detail: choice.name)
+                        let mention = Mention(model: choice.id, name: ModelChoice.family(choice.id), detail: choice.name, effort: effort)
                         NotificationCenter.default.post(name: .inviteOnce, object: session.id, userInfo: ["mention": mention])
                     }
                     close()
-                }.disabled(choice == nil || session.isWorking)
-            }.frame(height: 34)
-        } else if ModelPreferences.options(p).isEmpty {
-            Text("\(p.agent) models are unavailable.").font(Fonts.small).foregroundStyle(Palette.text2)
+                } label: {
+                    Image(systemName: "plus").font(.system(size: 13, weight: .medium))
+                        .frame(width: 28, height: 28).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain).disabled(session.isWorking)
+                .accessibilityLabel(choice.map { "\(add) \($0.name)" } ?? "Choose \(p.agent) model")
+                .help(choice.map { "\(add) \($0.name)" } ?? "Choose a model")
+            }
         }
+        .padding(.horizontal, 8).frame(height: 44)
+    }
+}
+
+struct InvitationChoices: View {
+    let provider: Provider
+    let options: [ModelChoice]
+    let selected: String?
+    let choose: (String) -> Void
+    var preferences: () -> Void = {}
+    @StateObject private var hovered = Box<String?>(nil)
+
+    static func selection(in available: [ModelChoice], provider: Provider, picked: String?) -> ModelChoice? {
+        if let picked { return available.first { $0.id == picked } }
+        guard let preferred = ModelPreferences.resolved(provider) else { return nil }
+        // The preferred model may already be in the chat.
+        return available.first { $0.id == preferred } ?? ModelPreferences.latest(in: available, provider: provider)
+    }
+
+    var body: some View {
+        let latest = ModelPreferences.latest(in: ModelPreferences.options(provider), provider: provider)?.id
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Text(provider.agent).font(Fonts.panel.weight(.medium)).foregroundStyle(Palette.text2)
+                Spacer()
+                Button("Refresh") {
+                    Accounts.shared.refresh()
+                    ModelPreferences.refresh(Accounts.shared.byProvider)
+                }.buttonStyle(QuietActionStyle())
+            }.padding(.horizontal, 10).frame(height: 30)
+            ScrollView {
+                VStack(spacing: 4) {
+                    ForEach(options) { item in
+                        let active = selected == item.id
+                        Button { choose(item.id) } label: {
+                            HStack(spacing: 10) {
+                                Text(ModelChoice.short(item.id)).font(Fonts.panel).foregroundStyle(Palette.text).lineLimit(1)
+                                Spacer(minLength: 0)
+                                if latest == item.id { Text("Latest").font(Fonts.small).foregroundStyle(Palette.text2) }
+                                if active { Image(systemName: "checkmark").font(.system(size: 11, weight: .medium)).foregroundStyle(Palette.accent) }
+                            }
+                            .padding(.horizontal, 10).frame(height: 36)
+                            .background(active || hovered.value == item.id ? Palette.surface2 : .clear, in: RoundedRectangle(cornerRadius: 7))
+                            .contentShape(Rectangle())
+                        }.buttonStyle(.plain).accessibilityAddTraits(active ? .isSelected : []).help(item.name)
+                            .onHover { over in hovered.value = over ? item.id : nil }
+                    }
+                }
+            }.frame(height: min(280, max(0, CGFloat(options.count) * 40 - 4)))
+            MenuDivider()
+            MenuItem(icon: "gearshape", title: "Model preferences…", action: preferences)
+        }.padding(8).frame(width: 266).background(Palette.surface)
     }
 }
 
@@ -691,7 +828,7 @@ struct MemberMenu: View {
                 Avatar(provider: member.provider, size: 28)
                 VStack(alignment: .leading, spacing: 0) {
                     Text(member.name).font(Fonts.bodyStrong).foregroundStyle(Palette.text)
-                    Text("\(ModelChoice.displayName(nil, fallback: member.model)) · \(member.access.name) · via \(member.provider.tool)")
+                    Text("\(member.access.name) · via \(member.provider.tool)")
                         .font(Fonts.small).foregroundStyle(Palette.text2)
                 }
             }
@@ -704,7 +841,7 @@ struct MemberMenu: View {
                 Button { model.setMemberModel(c.id, of: member.id, in: session) } label: {
                     HStack {
                         VStack(alignment: .leading, spacing: 0) {
-                            Text(c.name).font(Fonts.smallStrong).foregroundStyle(Palette.text)
+                            Text(ModelChoice.short(c.id)).font(Fonts.smallStrong).foregroundStyle(Palette.text)
                             Text(c.hint).font(Fonts.small).foregroundStyle(Palette.text2).lineLimit(1)
                         }
                         Spacer()
@@ -801,6 +938,8 @@ struct Mention: Codable, Hashable, Identifiable {
     var here = false          // the model you're already talking to one-on-one
     var stay = false          // ⇧Return: invited to stay, not asked once
     var everyone = false      // @Everyone: every member answers in turn
+    var effort: String?       // reasoning chosen for this invitation, including a queued Ask once
+    var displayName: String { everyone ? name : ModelChoice.short(model) }
     var id: String { model + (member?.uuidString ?? "") }
     var provider: Provider { Provider.of(model) }
 
@@ -1065,7 +1204,6 @@ struct CollabAccessMenu: View {
 
     var body: some View {
         let members = session.synced.filter { !$0.once }
-        let fullAllowed = UserDefaults.standard.bool(forKey: "allowFullAccess")
         VStack(alignment: .leading, spacing: 4) {
             Text("What each model can do without asking").font(Fonts.small).foregroundStyle(Palette.text2)
                 .padding(.horizontal, 8).padding(.top, 4).padding(.bottom, 4)
@@ -1077,9 +1215,6 @@ struct CollabAccessMenu: View {
                 row(key: m.id.uuidString, icon: m.provider, title: "\(MemberChips.label(m, in: session)) · \(m.role.name)", current: m.access) { a in
                     model.setAccess(a, of: m.id, in: session)
                 }.disabled(m.role == .reviewer)
-            }
-            if !fullAllowed {
-                Text("Full access: turn on in Settings › Permissions").font(Fonts.small).foregroundStyle(Palette.text3).padding(8)
             }
         }
         .padding(8).frame(width: 340)
@@ -1106,9 +1241,8 @@ struct CollabAccessMenu: View {
         }
         .buttonStyle(.plain)
         if open {
-            let fullAllowed = UserDefaults.standard.bool(forKey: "allowFullAccess")
             VStack(alignment: .leading, spacing: 0) {
-                ForEach(Access.allCases.filter { $0 != .full || fullAllowed }, id: \.self) { a in
+                ForEach(Access.allCases, id: \.self) { a in
                     Button { pick(a); openRow.value = nil } label: {
                         HStack {
                             VStack(alignment: .leading, spacing: 0) {

@@ -233,7 +233,8 @@ extension AppModel {
             s.messages[i].text = [text, block.trimmingCharacters(in: .whitespacesAndNewlines)].filter { !$0.isEmpty }.joined(separator: "\n\n")
             return
         }
-        let goal = s.messages[..<i].last { $0.author == .you }?.text ?? "the user's request"
+        let goal = s.messages[..<i].last { $0.author == .you }?.text
+            ?? ContinuationBrief.read(s)?.goal ?? "the user's request"
         s.messages[i].text = text
         s.messages[i].planned = true
         s.plan = TeamPlan(goal: TeamPlan.firstSentence(goal), steps: steps, proposedIn: s.messages[i].id)
@@ -475,13 +476,7 @@ struct PlanStepRow: View {
                 Text(state(waiting)).font(Fonts.small).foregroundStyle(waiting ? Palette.amber : step.state == .working ? Palette.accent : Palette.text3)
                     .monospacedDigit().frame(width: 96, alignment: .trailing)
             } else {
-                Menu {
-                    ForEach(session.members.filter { !$0.once }) { m in
-                        Button("\(MemberChips.label(m, in: session)) · \(m.role.name)") {
-                            model.editPlan(session) { p in if let i = p.steps.firstIndex(where: { $0.id == step.id }) { p.steps[i].owner = m.id } }
-                        }
-                    }
-                } label: {
+                ActionPopover(width: 256) {
                     HStack(spacing: 6) {
                         if let owner { Avatar(provider: owner.provider, size: 16) }
                         Text(owner.map { MemberChips.label($0, in: session) } ?? "Lead").font(Fonts.small).foregroundStyle(Palette.text2)
@@ -489,8 +484,14 @@ struct PlanStepRow: View {
                     }
                     .padding(.horizontal, 6).frame(height: 24)
                     .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Palette.border))
-                }
-                .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize()
+                } content: { close in
+                    ForEach(session.members.filter { !$0.once }) { m in
+                        MenuItem(title: "\(MemberChips.label(m, in: session)) · \(m.role.name)", checked: owner?.id == m.id) {
+                            close()
+                            model.editPlan(session) { p in if let i = p.steps.firstIndex(where: { $0.id == step.id }) { p.steps[i].owner = m.id } }
+                        }
+                    }
+                }.fixedSize()
                 .help("Give this step to another model")
                 Button { model.editPlan(session) { p in p.steps.removeAll { $0.id == step.id } } } label: {
                     Image(systemName: "xmark").font(.system(size: 10, weight: .semibold)).foregroundStyle(Palette.text3).frame(width: 20, height: 20)
@@ -724,7 +725,13 @@ struct FoldedStep<Full: View>: View {
                         VStack(alignment: .leading, spacing: 2) {
                             HStack(spacing: 6) {
                                 ModelName(name: message.agent, provider: message.provider, size: 12)
+                                if let role = message.role, !role.isEmpty {
+                                    Text(role).font(Fonts.small).foregroundStyle(Palette.text2).fixedSize()
+                                }
                                 Text(step?.text ?? "Step").font(Fonts.small).foregroundStyle(Palette.text2).lineLimit(1)
+                                if let work = message.steps, work.contains(where: { $0.kind == .edit && !$0.failed }) {
+                                    EditCards.delta(EditCards.total(work)).font(Fonts.small).monospacedDigit().fixedSize()
+                                }
                             }
                             if let d = step?.done { Text(d).font(Fonts.panel).foregroundStyle(Palette.reading).fixedSize(horizontal: false, vertical: true) }
                         }
@@ -827,29 +834,35 @@ struct ReportCard: View {
     @ViewBuilder private var reportTools: some View {
         let names = Set((report.done + report.decided).map(\.model)).sorted()
         if names.count > 1 {
-            Menu {
-                Button("All teammates") { filter.value = nil }
-                ForEach(names, id: \.self) { name in
-                    Button(ModelChoice.short(name)) { filter.value = name }
-                }
-            } label: {
+            ActionPopover(width: 208) {
                 if let name = filter.value { Text(ModelChoice.short(name)).font(Fonts.smallStrong) }
                 else { Image(systemName: "line.3.horizontal.decrease.circle") }
+            } content: { close in
+                MenuItem(title: "All teammates", checked: filter.value == nil) { close(); filter.value = nil }
+                ForEach(names, id: \.self) { name in
+                    MenuItem(title: ModelChoice.short(name), checked: filter.value == name) { close(); filter.value = name }
+                }
             }
-            .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
             .help("Filter updates by teammate").accessibilityLabel("Filter updates by teammate")
         }
         let available = replies.filter { filter.value == nil || $0.speaker == filter.value }
         if !available.isEmpty {
-            Menu {
-                ForEach(available) { m in
-                    let action = report.done.first { $0.stepID == m.step }?.text ?? m.text
-                    Button(m.agent + " · " + String(action.prefix(72))) { session.jumpTarget = m.id }
-                }
-            } label: {
+            ActionPopover(width: 320) {
                 Image(systemName: "list.bullet")
+            } content: { close in
+                ScrollView {
+                    VStack(spacing: 0) {
+                        ForEach(available) { m in
+                            let action = report.done.first { $0.stepID == m.step }?.text ?? m.text
+                            MenuItem(title: m.agent, subtitle: String(action.prefix(72))) {
+                                close()
+                                session.jumpTarget = m.id
+                            }
+                        }
+                    }
+                }
+                .frame(height: min(CGFloat(available.count) * 70, 320))
             }
-            .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
             .help("Jump to a step").accessibilityLabel("Jump to a step")
         }
     }

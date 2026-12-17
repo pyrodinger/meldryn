@@ -10,32 +10,37 @@ struct ModelsTab: View {
     @AppStorage("grokModels") private var grok = Data()
 
     var body: some View {
+        let _ = (gpt, grok)
+        let providers = accounts.connected
+        let items = providers.flatMap { ModelPreferences.options($0) }
+        let starts: [(String, String?)] = [("Last model used", nil)] + items.map { ($0.name, Optional($0.id)) }
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
-                if accounts.connected.isEmpty {
+                if providers.isEmpty {
                     SecondaryButton(label: "Add account", icon: "plus", action: setup)
                 } else {
-                    SectionLabel(text: "New chats")
                     SettingsCard {
-                        Toggle("Start with the last model used", isOn: $followLast).padding(14)
-                        if !followLast {
-                            Divider()
-                            Picker("Start with", selection: $fixed) {
-                                let items = accounts.connected.flatMap { ModelPreferences.options($0) }
-                                if !items.contains(where: { $0.id == fixed }) {
-                                    Text("Unavailable · Choose a model").tag(fixed)
-                                }
-                                ForEach(items) { choice in Text(choice.name).tag(choice.id) }
-                            }.padding(14)
-                        }
+                        PreferenceRow(title: "Start new chats with") {
+                            ChoiceButton(label: "Start new chats with", options: starts, selected: followLast ? nil : fixed,
+                                         fallback: "Unavailable · Choose a model", menuWidth: 250, quiet: true) { id in
+                                if let id { fixed = id }
+                                followLast = id == nil
+                            }
+                        }.frame(height: 58)
                     }
-                    SectionLabel(text: "When inviting a model")
-                    ForEach(accounts.connected, id: \.self) { p in
-                        ModelDefaultsRow(provider: p).id(p == .openai ? gpt : p == .grok ? grok : Data())
+                    SectionLabel(text: "When inviting a model").padding(.top, 4)
+                    SettingsCard {
+                        VStack(spacing: 0) {
+                            ForEach(providers, id: \.self) { p in
+                                ModelDefaultsRow(provider: p)
+                                if p != providers.last { Rectangle().fill(Palette.border).frame(height: 1) }
+                            }
+                        }.padding(5)
                     }
+                    Text("Choose a specific model to keep using it for new invites.")
+                        .font(Fonts.small).foregroundStyle(Palette.text2)
                 }
-            }
-            .font(Fonts.panel).toggleStyle(.switch).padding(24)
+            }.padding(.horizontal, 26).padding(.vertical, 18)
         }
     }
 }
@@ -51,109 +56,161 @@ private struct ModelDefaultsRow: View {
         _level = StateObject(wrappedValue: Box(ModelPreferences.effort(provider)))
     }
 
+    private func shortName(_ choice: ModelChoice) -> String {
+        if provider == .openai && choice.name.hasPrefix("GPT ") { return String(choice.name.dropFirst(4)) }
+        return choice.name
+    }
+
     var body: some View {
-        let options = ModelPreferences.options(provider)
-        let latest = ModelPreferences.latest(in: options, provider: provider)
-        let model = pin.value ?? latest?.id ?? ""
-        let levels = ModelChoice.efforts(for: model)
-        let available = options.contains { $0.id == model }
-        SettingsCard {
-            HStack(spacing: 10) {
-                Avatar(provider: provider, size: 28)
-                Text(provider.agent).font(Fonts.bodyStrong)
-                Spacer()
-                Picker("Model", selection: $pin.value) {
-                    Text("Latest available" + (latest.map { " · " + $0.name } ?? "")).tag(nil as String?)
-                    if let id = pin.value, !available {
-                        Text(ModelChoice.displayName(nil, fallback: id) + " · Unavailable").tag(Optional(id))
-                    }
-                    ForEach(options) { choice in Text(choice.name).tag(Optional(choice.id)) }
+        let models = ModelPreferences.options(provider)
+        let latest = ModelPreferences.latest(in: models, provider: provider)
+        let active = models.first { $0.id == (pin.value ?? latest?.id) }
+        let options: [(String, String?)] = [("Latest available", nil)] + models.map { (shortName($0), Optional($0.id)) }
+        HStack(spacing: 12) {
+            Avatar(provider: provider, size: 24)
+            Text(provider.agent).font(Fonts.panel)
+            Spacer(minLength: 0)
+            if let active {
+                let levels = ModelChoice.efforts(for: active.id)
+                let chosen = ModelPreferences.supportedEffort(level.value, levels: levels.map(\.0))
+                ChoiceButton(label: "\(provider.agent) thinking", options: levels.map { ($0.1, $0.0) }, selected: chosen,
+                             menuWidth: 174, quiet: true) { effort in
+                    level.value = effort
+                    ModelPreferences.setEffort(effort, for: provider)
                 }
-                .labelsHidden().accessibilityLabel("\(provider.agent) model").fixedSize()
-                .onChange(of: pin.value) { _, id in
-                    ModelPreferences.setPreferred(id, for: provider)
-                    if let active = ModelPreferences.resolved(provider) {
-                        level.value = ModelPreferences.supportedEffort(active)
-                    }
+                if pin.value == nil {
+                    Text(shortName(active)).font(Fonts.panel).foregroundStyle(Palette.text2).lineLimit(1)
                 }
-                if available {
-                    let chosen = levels.first { $0.0 == level.value }?.0 ?? ModelPreferences.supportedEffort(model)
-                    Picker("Thinking", selection: Binding(get: { chosen }, set: {
-                        level.value = $0
-                        ModelPreferences.setEffort($0, for: provider)
-                    })) {
-                        ForEach(levels, id: \.0) { id, name in Text(name).tag(id) }
-                    }
-                    .labelsHidden().fixedSize().accessibilityLabel("\(provider.agent) thinking")
+            } else {
+                Text(pin.value.map { ModelChoice.short($0) + " · Unavailable" } ?? (models.isEmpty ? "Unavailable" : "Choose a model"))
+                    .font(Fonts.small).foregroundStyle(Palette.text2).lineLimit(1)
+            }
+            ChoiceButton(label: "\(provider.agent) model", options: options, selected: pin.value,
+                         width: 152, menuWidth: 246) { id in
+                pin.value = id
+                ModelPreferences.setPreferred(id, for: provider)
+                if let active = ModelPreferences.resolved(provider) {
+                    level.value = ModelPreferences.supportedEffort(active)
                 }
-            }.padding(14)
+            }
+        }.padding(.horizontal, 12).frame(height: 56)
+    }
+}
+
+struct PreferenceRow<Trailing: View>: View {
+    let title: String
+    var detail: String? = nil
+    @ViewBuilder let trailing: () -> Trailing
+
+    var body: some View {
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(title).font(Fonts.panel).foregroundStyle(Palette.text)
+                if let detail {
+                    Text(detail).font(Fonts.small).foregroundStyle(Palette.text2).fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            Spacer(minLength: 4)
+            trailing()
+        }
+        .padding(.horizontal, 16).padding(.vertical, 7).frame(minHeight: detail == nil ? 46 : 60)
+    }
+}
+
+struct PreferenceSwitch: View {
+    let title: String
+    var detail: String? = nil
+    @Binding var on: Bool
+
+    var body: some View {
+        PreferenceRow(title: title, detail: detail) {
+            Switch(on: $on).accessibilityLabel(title)
+        }
+    }
+}
+
+struct TextSizeRow: View {
+    @AppStorage("chatTextScale") private var scale = 1.0
+
+    var body: some View {
+        let options = (8...16).map { ("\($0 * 10)%", $0) }
+        let size = Int((ReadingPreferences.clamped(scale) * 10).rounded())
+        PreferenceRow(title: "Conversation text size", detail: "Use ⌘+ or ⌘− to resize. ⌘0 resets.") {
+            ChoiceButton(label: "Conversation text size", options: options, selected: size, menuWidth: 176) {
+                scale = Double($0) / 10
+            }
         }
     }
 }
 
 struct AccessibilityTab: View {
-    @AppStorage("chatTextScale") private var scale = 1.0
     @AppStorage("reduceMotion") private var motion = false
     @AppStorage("highContrast") private var contrast = false
     @AppStorage("announceReplies") private var announce = true
+    @AppStorage("confirmStop") private var confirmStop = true
+    @AppStorage("showKeyboardFocus") private var showKeyboardFocus = false
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
-                SectionLabel(text: "Chat text")
                 SettingsCard {
-                    HStack {
-                        Slider(value: $scale, in: 0.8...1.6, step: 0.1) { Text("Size") }
-                        Text(scale.formatted(.percent.precision(.fractionLength(0)))).monospacedDigit().frame(width: 48)
-                        GhostButton(label: "Reset") { scale = 1.0 }
-                    }.padding(14)
-                    Divider()
-                    Text("Here’s what a reply looks like.").font(Fonts.reading).foregroundStyle(Palette.reading).padding(14)
-                }
-                SectionLabel(text: "Reading")
-                SettingsCard {
-                    Toggle("Increase contrast", isOn: $contrast).padding(14)
+                    TextSizeRow()
+                    Rectangle().fill(Palette.border).frame(height: 1)
+                    PreferenceSwitch(title: "Reduce motion", detail: "Jump directly to messages without animated scrolling.", on: $motion)
+                    Rectangle().fill(Palette.border).frame(height: 1)
+                    PreferenceSwitch(title: "Increase contrast", detail: "Strengthen text, borders and selected states.", on: $contrast)
                         .onChange(of: contrast) { _, value in ReadingPreferences.shared.highContrast = value }
-                    Divider()
-                    Toggle("Reduce motion", isOn: $motion).padding(14)
-                    Divider()
-                    Toggle("Announce replies with VoiceOver", isOn: $announce).padding(14)
                 }
-            }
-            .font(Fonts.panel).toggleStyle(.switch).padding(24)
+                SectionLabel(text: "Keyboard and VoiceOver")
+                SettingsCard {
+                    PreferenceSwitch(title: "Show keyboard focus around chat", on: $showKeyboardFocus)
+                    Rectangle().fill(Palette.border).frame(height: 1)
+                    PreferenceSwitch(title: "Announce completed replies", detail: "Read the model name and status once a reply finishes.", on: $announce)
+                    Rectangle().fill(Palette.border).frame(height: 1)
+                    PreferenceSwitch(title: "Confirm before stopping with Escape", on: $confirmStop)
+                }
+                Text("Escape closes an open menu or search first.").font(Fonts.small).foregroundStyle(Palette.text2)
+            }.padding(.horizontal, 26).padding(.vertical, 18)
+        }
+    }
+}
+
+struct NotificationChoices: View {
+    @AppStorage("notifyRequests") private var requests = true
+    @AppStorage("notifyCompletions") private var completions = false
+    @AppStorage("notifyFailures") private var failures = true
+    @AppStorage("notifySchedules") private var schedules = true
+
+    var body: some View {
+        SettingsCard {
+            PreferenceSwitch(title: "Approvals and questions", on: $requests)
+            Rectangle().fill(Palette.border).frame(height: 1)
+            PreferenceSwitch(title: "Completed work", on: $completions)
+            Rectangle().fill(Palette.border).frame(height: 1)
+            PreferenceSwitch(title: "Failures and limits", on: $failures)
+            Rectangle().fill(Palette.border).frame(height: 1)
+            PreferenceSwitch(title: "Scheduled checks", on: $schedules)
         }
     }
 }
 
 struct NotificationPreferencesTab: View {
-    @AppStorage("notifyRequests") private var requests = true
-    @AppStorage("notifyCompletions") private var completions = false
-    @AppStorage("notifyFailures") private var failures = true
-    @AppStorage("notifySchedules") private var schedules = true
     @AppStorage("confirmStop") private var confirmStop = true
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 SectionLabel(text: "Notify me about")
-                SettingsCard {
-                    Toggle("Questions & approvals", isOn: $requests).padding(14)
-                    Divider()
-                    Toggle("Finished replies", isOn: $completions).padding(14)
-                    Divider()
-                    Toggle("Failed replies", isOn: $failures).padding(14)
-                    Divider()
-                    Toggle("Scheduled tasks & reminders", isOn: $schedules).padding(14)
-                }
+                NotificationChoices()
                 SectionLabel(text: "Confirmations")
-                SettingsCard { Toggle("Ask before stopping a reply", isOn: $confirmStop).padding(14) }
-                SecondaryButton(label: "macOS Notifications", icon: "arrow.up.right") {
+                SettingsCard { PreferenceSwitch(title: "Ask before stopping a reply", on: $confirmStop) }
+                Button("macOS Notifications ↗") {
                     if let url = URL(string: "x-apple.systempreferences:com.apple.Notifications-Settings.extension") {
                         NSWorkspace.shared.open(url)
                     }
-                }
+                }.buttonStyle(QuietActionStyle())
             }
-            .font(Fonts.panel).toggleStyle(.switch).padding(24)
+            .padding(.horizontal, 26).padding(.vertical, 18)
         }
     }
 }
@@ -168,42 +225,102 @@ enum SettingsExport {
     }
 }
 
+private struct StorageTotals: Sendable {
+    var attachments: Int64 = 0
+    var chats: Int64 = 0
+    var other: Int64 = 0
+    var total: Int64 { attachments + chats + other }
+
+    static func measure(_ root: URL) -> Self? {
+        let keys: Set<URLResourceKey> = [.fileSizeKey, .isRegularFileKey, .isSymbolicLinkKey]
+        guard let files = FileManager.default.enumerator(at: root, includingPropertiesForKeys: Array(keys)) else { return nil }
+        var totals = Self()
+        for case let file as URL in files {
+            guard let values = try? file.resourceValues(forKeys: keys), values.isRegularFile == true,
+                  values.isSymbolicLink != true, let count = values.fileSize else { continue }
+            switch file.pathComponents.dropFirst(root.pathComponents.count).first {
+            case "Pasted", "Shots": totals.attachments += Int64(count)
+            case "Sessions": totals.chats += Int64(count)
+            default: totals.other += Int64(count)
+            }
+        }
+        return totals
+    }
+}
+
 struct StorageTab: View {
-    let close: () -> Void
     @Environment(AppModel.self) private var model
     @StateObject private var result = Box("")
     @StateObject private var exporting = Box(false)
     private var memory: SharedMemory { SharedMemory.shared }
 
+    @StateObject private var sizes = Box<StorageTotals?>(nil)
+    @StateObject private var measuring = Box(true)
+
+    private func bytes(_ count: Int64) -> String {
+        count == 0 ? "0 KB" : ByteCountFormatter.string(fromByteCount: count, countStyle: .file)
+    }
+
     var body: some View {
+        let root = model.dir.deletingLastPathComponent()
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
-                SectionLabel(text: "On this Mac")
                 SettingsCard {
-                    LabeledContent("Chats", value: "\(model.sessions.filter { !$0.messages.isEmpty }.count)").padding(14)
-                    Divider()
-                    LabeledContent("Shared memories", value: "\(memory.facts.count)").padding(14)
-                    Divider()
-                    Button {
-                        close()
-                        model.showSchedules = false
-                        Workspace.shared.page = .trash
-                    } label: {
+                    VStack(alignment: .leading, spacing: 14) {
                         HStack {
-                            Text("Recently deleted")
+                            SectionLabel(text: "Meldryn on this Mac")
                             Spacer()
-                            Text("\(model.trashed.count)")
-                            Image(systemName: "chevron.right")
-                        }.padding(14).contentShape(Rectangle())
-                    }.buttonStyle(.plain)
+                            Button("Show in Finder") { NSWorkspace.shared.open(root) }.buttonStyle(QuietActionStyle())
+                        }
+                        if let totals = sizes.value {
+                            Text(bytes(totals.total)).font(.custom("Geist", size: 22).weight(.medium))
+                            storageBar(totals)
+                        } else {
+                            Text(measuring.value ? "Calculating…" : "Size unavailable").font(Fonts.panel).foregroundStyle(Palette.text2)
+                        }
+                    }.padding(16)
                 }
-                SectionLabel(text: "Export a copy")
-                Text("Includes chat text, archived chats and shared memories. The file may contain private information.")
+                SettingsCard {
+                    PreferenceRow(title: "Export your data",
+                                  detail: "Save chat text, archived chats and shared memories. The file may contain private information.") {
+                        Button("Export…", action: export).buttonStyle(QuietActionStyle()).disabled(exporting.value)
+                    }
+                }
+                Text("\(model.sessions.filter { !$0.messages.isEmpty }.count) chats · \(memory.facts.count) shared memories")
                     .font(Fonts.small).foregroundStyle(Palette.text2)
-                SecondaryButton(label: "Export text…", icon: "square.and.arrow.up", action: export)
-                    .disabled(exporting.value)
                 if !result.value.isEmpty { Text(result.value).font(Fonts.small).foregroundStyle(Palette.text2) }
-            }.font(Fonts.panel).padding(24)
+            }.padding(.horizontal, 26).padding(.vertical, 18)
+        }.task {
+            let usage = await Task.detached(priority: .utility) { StorageTotals.measure(root) }.value
+            sizes.value = usage
+            measuring.value = false
+        }
+    }
+
+    private func storageBar(_ sizes: StorageTotals) -> some View {
+        let groups = [("Attachments", sizes.attachments, Palette.accentFill),
+                      ("Chats", sizes.chats, Palette.green), ("Other", sizes.other, Palette.text3)]
+        return VStack(alignment: .leading, spacing: 12) {
+            GeometryReader { g in
+                HStack(spacing: 0) {
+                    ForEach(groups, id: \.0) { _, value, color in
+                        if value > 0 {
+                            Capsule().fill(color)
+                                .frame(width: g.size.width * CGFloat(value) / CGFloat(max(1, sizes.total)))
+                        }
+                    }
+                }
+            }.frame(height: 8).background(Palette.surface2, in: Capsule()).accessibilityHidden(true)
+            HStack(spacing: 16) {
+                ForEach(groups, id: \.0) { title, value, color in
+                    HStack(spacing: 6) {
+                        Circle().fill(color).frame(width: 6, height: 6)
+                        Text(title)
+                        Text(bytes(value))
+                    }
+                    .font(Fonts.small).foregroundStyle(Palette.text2)
+                }
+            }
         }
     }
 
@@ -214,7 +331,7 @@ struct StorageTab: View {
         guard panel.runModal() == .OK, let destination = panel.url else { return }
         exporting.value = true
         result.value = "Exporting…"
-        let chats = model.sessions.filter { !$0.inTrash && !$0.messages.isEmpty }.map { ($0.title, $0.messages) }
+        let chats = model.sessions.filter { !$0.messages.isEmpty }.map { ($0.title, $0.messages) }
         let memories = memory.facts.map(\.text)
         DispatchQueue.global(qos: .utility).async {
             var contents = "Shared memories\n\n" + memories.joined(separator: "\n\n")

@@ -213,6 +213,9 @@ private extension String {
 /// Settings › Memory.
 struct MemoryTab: View {
     var nativeOnly = false
+    var tabs = AnyView(EmptyView())
+    @StateObject private var managing = Box(false)
+    @FocusState private var inputActive: Bool
     @Environment(Accounts.self) private var accounts
     private var memory: SharedMemory { SharedMemory.shared }
     @StateObject private var adding = Box<String?>(nil)
@@ -223,8 +226,9 @@ struct MemoryTab: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 24) {
+            VStack(alignment: .leading, spacing: 16) {
                 if nativeOnly {
+                    tabs
                     if accounts.connected.isEmpty {
                         Text("Connect an account to view its memory.").font(Fonts.small).foregroundStyle(Palette.text2)
                     }
@@ -232,11 +236,14 @@ struct MemoryTab: View {
                     if accounts.connected.contains(.openai) { section(.openai, "Codex · written by Codex itself", readOnly: true) }
                     if accounts.connected.contains(.grok) { section(.grok, "Grok Build · written by Grok itself", readOnly: true) }
                 } else {
-                    MemoryImportView()
+                    MemoryImportView(tabs: tabs) {
+                        adding.value = ""
+                        inputActive = true
+                    }
                     shared
                 }
             }
-            .padding(24)
+            .padding(.horizontal, 26).padding(.vertical, 16)
         }
         .onChange(of: accounts.connected, initial: true) { _, connected in
             guard nativeOnly else { return }
@@ -253,55 +260,81 @@ struct MemoryTab: View {
         }
     }
 
+    private func add() {
+        guard let text = adding.value, memory.add(text, by: "You") != nil else { return }
+        adding.value = nil
+    }
+
     private var shared: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 8) {
-                Text("Shared with every model").font(Fonts.smallStrong).foregroundStyle(Palette.text2)
-                if !memory.facts.isEmpty { CountBadge(count: memory.facts.count) }
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("Saved memories").font(Fonts.bodyStrong)
                 Spacer()
-                QuietButton(icon: "plus", label: "Add", color: Palette.text) { adding.value = "" }
+                if !memory.facts.isEmpty {
+                    Button(managing.value ? "Done" : "Manage") { managing.value.toggle() }
+                        .buttonStyle(QuietActionStyle())
+                }
             }
             VStack(spacing: 0) {
-                ForEach(memory.facts) { f in factRow(f) }
                 if adding.value != nil {
-                    TextField("Something every model should know", text: Binding(get: { adding.value ?? "" }, set: { adding.value = $0 }))
-                        .textFieldStyle(.plain).font(Fonts.small).foregroundStyle(Palette.text)
-                        .padding(.horizontal, 8).frame(height: 36)
-                        .onSubmit { if let t = adding.value { memory.add(t, by: "You") }; adding.value = nil }
-                        .onExitCommand { adding.value = nil }
+                    HStack(spacing: 10) {
+                        TextField("Something every model should know", text: Binding(get: { adding.value ?? "" }, set: { adding.value = $0 }))
+                            .textFieldStyle(.plain).font(Fonts.panel).foregroundStyle(Palette.text)
+                            .focused($inputActive).onAppear { inputActive = true }
+                            .onSubmit(add).onExitCommand { adding.value = nil }
+                        GhostButton(label: "Cancel") { adding.value = nil }
+                        PrimaryButton(label: "Save", action: add)
+                            .disabled((adding.value ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }.padding(10)
+                    if let text = adding.value, memory.facts.contains(where: {
+                        $0.text.caseInsensitiveCompare(text.trimmingCharacters(in: .whitespacesAndNewlines)) == .orderedSame
+                    }) {
+                        Text("Already saved").font(Fonts.small).foregroundStyle(Palette.text2).padding(.bottom, 8)
+                    }
+                }
+                ForEach(memory.facts) { f in
+                    if f.id != memory.facts.first?.id || adding.value != nil { Rectangle().fill(Palette.border).frame(height: 1) }
+                    factRow(f)
                 }
                 if memory.facts.isEmpty && adding.value == nil {
-                    Text("Nothing yet. Tell any model “remember that…”, or add one here.").font(Fonts.small).foregroundStyle(Palette.text2)
-                        .padding(.horizontal, 8).frame(height: 36).frame(maxWidth: .infinity, alignment: .leading)
+                    Text("No saved memories yet").font(Fonts.panel).foregroundStyle(Palette.text2)
+                        .frame(maxWidth: .infinity, alignment: .leading).padding(12)
                 }
             }
             .padding(4)
-            .background(Palette.surface, in: RoundedRectangle(cornerRadius: 12))
-            .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Palette.border))
-            Text("Every model reads these with each message. They can add to them; you can edit or delete any.")
-                .font(Fonts.small).foregroundStyle(Palette.text3)
+            .background(Palette.surface, in: RoundedRectangle(cornerRadius: 10))
+            .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Palette.border))
+            Text("Import a copy of selected text. You can review and edit it before any model sees it.")
+                .font(Fonts.small).foregroundStyle(Palette.text2)
         }
     }
 
     private func factRow(_ f: Fact) -> some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 10) {
             if editing.value == f.id {
-                TextField("", text: $draft.value, axis: .vertical).textFieldStyle(.plain).font(Fonts.small).foregroundStyle(Palette.text)
-                    .onSubmit { memory.update(f.id, draft.value); editing.value = nil }
-                    .onExitCommand { editing.value = nil }
+                TextField("Memory", text: $draft.value, axis: .vertical)
+                    .textFieldStyle(.plain).font(Fonts.panel).foregroundStyle(Palette.text)
+                    .onSubmit { saveEdit(f) }.onExitCommand { editing.value = nil }
+                GhostButton(label: "Cancel") { editing.value = nil }
+                PrimaryButton(label: "Save") { saveEdit(f) }
+                    .disabled(draft.value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             } else {
-                VStack(alignment: .leading, spacing: 0) {
-                    Text(f.text).font(Fonts.small).foregroundStyle(Palette.text).fixedSize(horizontal: false, vertical: true)
-                    Text("Saved by \(f.by)").font(Fonts.small).foregroundStyle(Palette.text3)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(f.text).font(Fonts.panel).foregroundStyle(Palette.text).fixedSize(horizontal: false, vertical: true)
+                    Text(f.by == "You" ? "Added by you" : "Saved by \(f.by)").font(Fonts.small).foregroundStyle(Palette.text2)
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .contentShape(Rectangle())
+                .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
                 .onTapGesture(count: 2) { draft.value = f.text; editing.value = f.id }
-                RowIcon(icon: "pencil", help: "Edit") { draft.value = f.text; editing.value = f.id }
-                RowIcon(icon: "trash", help: "Delete") { memory.remove(f.id) }
+                Button("Edit") { draft.value = f.text; editing.value = f.id }.buttonStyle(QuietActionStyle())
+                if managing.value { RowIcon(icon: "trash", help: "Delete") { memory.remove(f.id) } }
             }
-        }
-        .padding(.leading, 8).padding(.trailing, 4).padding(.vertical, 8)
+        }.padding(.horizontal, 10).padding(.vertical, 10).frame(minHeight: 60)
+    }
+
+    private func saveEdit(_ fact: Fact) {
+        guard !draft.value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        memory.update(fact.id, draft.value)
+        editing.value = nil
     }
 
     @ViewBuilder

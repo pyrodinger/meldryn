@@ -5,7 +5,7 @@ struct ChatView: View {
     /// What happens to a waiting message next.
     static func queuedLabel(_ i: Int, _ q: QueuedMessage, in s: Session) -> String {
         if let m = q.recipient {
-            return (q.held == true ? "On hold · " : "To ") + (m.everyone ? m.name : ModelChoice.short(m.model))
+            return (q.held == true ? "On hold · " : "To ") + m.displayName
         }
         if q.held == true { return "On hold" }
         if i > 0 { return "Sends after the one above" }
@@ -22,8 +22,7 @@ struct ChatView: View {
     var body: some View {
         VStack(spacing: 0) {
             Header(session: session)
-            LinkedChats(session: session)
-            let empty = session.messages.isEmpty && !session.isWorking && session.queued.isEmpty
+            let empty = session.messages.isEmpty && !session.isWorking && session.queued.isEmpty && session.chatState.handoff == nil
             if empty {
                 Spacer(minLength: 8)
                 Text("What are we making?").font(Font.custom("Geist", size: 24).weight(.medium))
@@ -53,6 +52,10 @@ struct ChatView: View {
                   NSApp.keyWindow?.sheetParent == nil, NSApp.keyWindow?.attachedSheet == nil,
                   !model.showSetup, !model.showSettings, !model.showReport,
                   Workspace.shared.sheet == nil, session.replying == nil else { return .ignored }
+            if session.showBookmarks && !model.focusMode {
+                session.showBookmarks = false
+                return .handled
+            }
             if canGoBack.value {
                 NotificationCenter.default.post(name: .returnToReading, object: nil)
                 return .handled
@@ -85,48 +88,74 @@ private struct Header: View {
             if fresh {
                 Text("New chat").font(Fonts.bodyStrong).foregroundStyle(Palette.text)
             } else {
-                Menu {
-                    Button("Find in chat") { NotificationCenter.default.post(name: .findInConversation, object: nil) }
-                    Button("Bookmarks") { session.showBookmarks = true }
-                    Button("Select messages") { NotificationCenter.default.post(name: .selectChatMessages, object: nil) }
-                    Button("Go to first message") { session.jumpTarget = session.messages.first?.id }
-                    if let m = session.messages.last(where: { $0.report != nil }) {
-                        Button("Latest team report") { session.jumpTarget = m.id }
+                ActionPopover(width: 256) {
+                    HStack(spacing: 7) {
+                        Text(session.title).font(Fonts.bodyStrong).foregroundStyle(Palette.text).lineLimit(1)
+                        Image(systemName: "chevron.down").font(.system(size: 9, weight: .medium)).foregroundStyle(Palette.text2)
                     }
-                    if session.isCollab && !session.didntAnswer && LongChat.betweenTasks(session) {
-                        Button("Carry on") { model.send("Carry on.", in: session) }
-                    }
-                    Divider()
-                    Button("Move to project…") { Workspace.shared.sheet = .move(session.id) }
-                    Button("Notifications…") { Workspace.shared.sheet = .notifications(session.id) }
-                    Button("Export…") { Workspace.shared.sheet = .export(session.id) }
-                    Divider()
-                    Button(model.focusMode ? "Exit focus mode" : "Focus mode") { model.focusMode.toggle() }
-                    if session.folder != model.scratch {
-                        Button("Show folder in Finder") { NSWorkspace.shared.open(session.folder) }
-                    }
-                } label: {
-                    Text(session.title).font(Fonts.bodyStrong).foregroundStyle(Palette.text).lineLimit(1)
-                }.menuStyle(.borderlessButton).menuIndicator(.visible)
-                    .frame(minWidth: 36, maxWidth: 260, alignment: .leading).help(session.folder.path)
+                    .frame(height: 30)
+                } content: { close in
+                    ChatActions(session: session, close: close)
+                }
+                .frame(maxWidth: 260, alignment: .leading).help(session.folder.path)
+                .accessibilityLabel("Chat actions, \(session.title)")
             }
             Spacer(minLength: 0)
             MemberChips(session: session).layoutPriority(1)
             if !fresh || model.showDetails || model.focusMode {
-                Button { if model.focusMode { model.focusMode = false; model.showDetails = true } else { model.showDetails.toggle() } } label: {
+                Button { model.toggleDetails() } label: {
                     Image(systemName: "sidebar.right").font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(model.showDetails ? Palette.text : Palette.text2)
+                        .foregroundStyle(model.detailsVisible ? Palette.text : Palette.text2)
                         .frame(width: 28, height: 28)
-                        .background(model.showDetails ? Palette.surface2 : .clear, in: RoundedRectangle(cornerRadius: 6))
+                        .background(model.detailsVisible ? Palette.surface2 : .clear, in: RoundedRectangle(cornerRadius: 6))
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .help(model.showDetails ? "Hide details (⌘I)" : "Show details (⌘I)")
+                .help(model.detailsVisible ? "Hide details (⌘I)" : "Show details (⌘I)")
             }
         }
         .padding(.leading, 16).padding(.trailing, 12)
         .frame(height: 48)
         .overlay(alignment: .bottom) { Rectangle().fill(Palette.border).frame(height: 1) }
+    }
+}
+
+struct ChatActions: View {
+    @Environment(AppModel.self) private var model
+    let session: Session
+    let close: () -> Void
+
+    var body: some View {
+        VStack(spacing: 0) {
+            MenuItem(icon: "magnifyingglass", title: "Find in chat", key: "⌘F") {
+                close()
+                NotificationCenter.default.post(name: .findInConversation, object: nil)
+            }
+            MenuItem(icon: "bookmark", title: "Bookmarks") { close(); model.focusMode = false; session.showBookmarks = true }
+            MenuItem(icon: "arrow.up.to.line", title: "Go to first message") {
+                close()
+                session.jumpTarget = session.messages.first?.id
+            }
+            if let m = session.messages.last(where: { $0.report != nil }) {
+                MenuItem(icon: "doc.text", title: "Latest team report") { close(); session.jumpTarget = m.id }
+            }
+            LinkedChats(session: session, close: close)
+            MenuDivider()
+            MenuItem(icon: "folder", title: "Move to project…") { close(); Workspace.shared.sheet = .move(session.id) }
+            MenuItem(icon: "bell", title: "Notifications…") { close(); Workspace.shared.sheet = .notifications(session.id) }
+            MenuItem(icon: "square.and.arrow.up", title: "Export…") { close(); Workspace.shared.sheet = .export(session.id) }
+            MenuDivider()
+            MenuItem(icon: "viewfinder", title: model.focusMode ? "Exit focus mode" : "Focus mode", key: "⇧⌘F") {
+                close()
+                model.focusMode.toggle()
+            }
+            if session.folder != model.scratch {
+                MenuItem(icon: "folder", title: "Show folder in Finder") {
+                    close()
+                    NSWorkspace.shared.open(session.folder)
+                }
+            }
+        }
     }
 }
 
@@ -136,6 +165,7 @@ private struct Conversation: View {
     @Binding var canGoBack: Bool
     /// Follow the reply as it streams, but only while you're at the bottom; scrolling up to read stops the follow.
     @StateObject private var following = Box(true)
+    @AppStorage("showKeyboardFocus") private var showKeyboardFocus = false
     @StateObject private var overflows = Box(false)
     @StateObject private var room = Box<CGFloat>(0)   // how tall the visible part is
 
@@ -180,7 +210,7 @@ private struct Conversation: View {
                 .focused($findFocused)
                 .onSubmit { show(pick.value + 1, proxy) }
                 .onChange(of: query.value) { pick.value = 0; show(0, proxy) }
-                .onKeyPress(.escape) { finding.value = false; query.value = ""; highlighted.value = nil; return .handled }
+                .onKeyPress(.escape) { finding.value = false; query.value = ""; revealedStep.value = nil; return .handled }
             if !query.value.isEmpty {
                 Text(m.isEmpty ? "No results" : "\(pick.value + 1) of \(m.count)").font(Fonts.small).foregroundStyle(Palette.text2).monospacedDigit()
             }
@@ -189,7 +219,7 @@ private struct Conversation: View {
                 .keyboardShortcut(.return, modifiers: .shift)
             Button { show(pick.value + 1, proxy) } label: { Image(systemName: "chevron.down").font(.system(size: 11, weight: .semibold)).frame(width: 24, height: 24) }
                 .buttonStyle(.plain).foregroundStyle(Palette.text2).disabled(m.isEmpty).help("Next (↩)")
-            Button { finding.value = false; query.value = ""; highlighted.value = nil } label: { Image(systemName: "xmark").font(.system(size: 11, weight: .semibold)).frame(width: 24, height: 24) }
+            Button { finding.value = false; query.value = ""; revealedStep.value = nil } label: { Image(systemName: "xmark").font(.system(size: 11, weight: .semibold)).frame(width: 24, height: 24) }
                 .buttonStyle(.plain).foregroundStyle(Palette.text2).help("Close (Esc)")
         }
         .padding(.leading, 12).padding(.trailing, 4).frame(width: 360, height: 40)
@@ -203,9 +233,8 @@ private struct Conversation: View {
     @AppStorage("announceReplies") private var announce = true
     @StateObject private var top = Box<UUID?>(nil)
     @StateObject private var back = Box<UUID?>(nil)
-    @StateObject private var selected = Box<Set<UUID>?>(nil)
     @StateObject private var editing = Box<ChatMessage?>(nil)
-    @StateObject private var highlighted = Box<UUID?>(nil)
+    @StateObject private var revealedStep = Box<UUID?>(nil)
     @StateObject private var expanded = Box(false)
     @StateObject private var restored = Box(false)
 
@@ -216,11 +245,16 @@ private struct Conversation: View {
     }
 
     private func jump(_ id: UUID, _ proxy: ScrollViewProxy, remember: Bool = true) {
-        guard session.messages.contains(where: { $0.id == id }) else { return }
+        guard let message = session.messages.first(where: { $0.id == id }) else { return }
         if remember && back.value == nil { back.value = top.value }
         following.value = false
-        highlighted.value = id
-        scroll(id, proxy: proxy)
+        revealedStep.value = message.step == nil ? nil : id
+        if id == session.messages.first?.id, !finding.value, session.chatState.continuedFrom != nil,
+           ContinuationBrief.read(session)?.recap.isEmpty == false {
+            scroll("recap", proxy: proxy)
+        } else {
+            scroll(id, proxy: proxy)
+        }
     }
 
     private func request(_ id: String, _ proxy: ScrollViewProxy) {
@@ -232,7 +266,7 @@ private struct Conversation: View {
     private func toEnd(_ proxy: ScrollViewProxy) {
         following.value = true
         back.value = nil
-        highlighted.value = nil
+        revealedStep.value = nil
         scroll("end", proxy: proxy, anchor: .bottom)
         markRead()
     }
@@ -293,44 +327,11 @@ private struct Conversation: View {
         model.save(session)
     }
 
-    private func toggleSelection(_ id: UUID) {
-        var ids = selected.value ?? []
-        if !ids.insert(id).inserted { ids.remove(id) }
-        selected.value = ids
-    }
-
-    private func copy(_ messages: [ChatMessage]) {
-        let content = messages.map { m in
-            messages.count > 1 ? "\(m.author == .you ? "You" : m.agent)\n\(m.text)" : m.text
-        }.joined(separator: "\n\n")
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(content, forType: .string)
-    }
-
-    @ViewBuilder private var selectionBar: some View {
-        if let ids = selected.value {
-            HStack(spacing: 14) {
-                Text("\(ids.count) selected").font(Fonts.smallStrong)
-                Spacer()
-                Button("Copy") {
-                    copy(session.messages.filter { ids.contains($0.id) })
-                    selected.value = nil
-                }.disabled(ids.isEmpty)
-                Button("Bookmark") {
-                    session.bookmarks.formUnion(ids)
-                    model.save(session)
-                    selected.value = nil
-                }.disabled(ids.isEmpty)
-                Button("Done") { selected.value = nil }
-            }
-            .font(Fonts.small).foregroundStyle(Palette.text)
-            .padding(10).frame(maxWidth: 680)
-        }
-    }
-
     @ViewBuilder private func menu(_ m: ChatMessage) -> some View {
-        Button("Copy") { copy([m]) }.disabled(m.text.isEmpty)
-        Button("Select messages") { toggleSelection(m.id) }
+        Button("Copy") {
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(m.text, forType: .string)
+        }.disabled(m.text.isEmpty)
         Button(session.bookmarks.contains(m.id) ? "Remove bookmark" : "Bookmark") { toggleBookmark(m.id) }
         Button("Remind me…") { Workspace.shared.sheet = .remind(session.id, m.id) }
         if m.author == .you && m.linked != true {
@@ -350,29 +351,31 @@ private struct Conversation: View {
         }.foregroundStyle(accent ? Palette.accent : Palette.text3.opacity(0.75))
     }
 
-    private func cell(_ m: ChatMessage, named: Bool, date: Bool, found: Bool, proxy: ScrollViewProxy) -> some View {
-        VStack(alignment: .leading, spacing: 14) {
+    private func cell(_ original: ChatMessage, named: Bool, date: Bool, found: Bool, proxy: ScrollViewProxy) -> some View {
+        var m = original
+        if m.author == .you, m.id == session.messages.first?.id {
+            m.text = LongChat.visibleSummary(m.text, parent: session.chatState.continuedFrom)
+        }
+        return VStack(alignment: .leading, spacing: 14) {
             if date { divider(m.date.formatted(date: .abbreviated, time: .omitted)) }
             if m.id == session.chatState.firstUnread { divider("New replies", accent: true) }
             HStack(alignment: .top, spacing: 8) {
-                if let ids = selected.value {
-                    Button { toggleSelection(m.id) } label: {
-                        Image(systemName: ids.contains(m.id) ? "checkmark.circle.fill" : "circle")
-                    }.buttonStyle(.plain).foregroundStyle(Palette.accent).accessibilityLabel("Select message")
-                }
                 teamRow(m, proxy) {
                     MessageRow(message: m, named: named,
                                isLast: m.id == session.messages.last?.id && !session.isWorking,
+                               canRetry: session.chatState.handoff == nil || m.error != nil || m.stopped ||
+                                   (m.id == session.messages.last?.id && session.messages.contains { $0.author == .you }),
                                found: found,
                                retry: { model.retry(session) },
                                reply: { session.replying = m.id; NotificationCenter.default.post(name: .focusComposer, object: nil) },
                                jump: { id in jump(id, proxy) },
                                edit: m.author == .you && m.linked != true && LongChat.betweenTasks(session) ? { editing.value = m } : nil,
                                branch: model.canBranch(m, in: session) ? { model.branch(m, in: session) } : nil,
-                               bookmark: session.bookmarks.contains(m.id) ? nil : { toggleBookmark(m.id) })
+                               bookmarked: session.bookmarks.contains(m.id),
+                               bookmark: { toggleBookmark(m.id) })
                         .equatable()
                 }
-                if session.bookmarks.contains(m.id) {
+                if m.author != .you && session.bookmarks.contains(m.id) {
                     Button { toggleBookmark(m.id) } label: { Image(systemName: "bookmark.fill") }
                         .buttonStyle(.plain).font(Fonts.small).foregroundStyle(Palette.accent).accessibilityLabel("Remove bookmark")
                 }
@@ -390,8 +393,11 @@ private struct Conversation: View {
         let named = named
         let all = session.messages
         let results = matches
-        let found = results.indices.contains(pick.value) ? results[pick.value] : highlighted.value
+        let found = results.indices.contains(pick.value) ? results[pick.value] : nil
         return LazyVStack(alignment: .leading, spacing: 24) {
+            if let source = session.chatState.continuedFrom, let rows = ContinuationBrief.read(session)?.recap, !rows.isEmpty {
+                ContinuationRecap(source: source, rows: rows).id("recap")
+            }
             ForEach(Array(all.enumerated()), id: \.element.id) { index, m in
                 cell(m, named: named, date: index > 0 && !Calendar.current.isDate(m.date, inSameDayAs: all[index - 1].date),
                      found: m.id == found, proxy: proxy)
@@ -453,10 +459,10 @@ private struct Conversation: View {
             .scrollIndicators(.hidden)
             .defaultScrollAnchor(.bottom)
             .focusable()
+            .focusEffectDisabled(!showKeyboardFocus)
             .onKeyPress(keys: [.upArrow, .downArrow]) { handle($0, proxy) }
             .safeAreaInset(edge: .top, spacing: 0) {
                 VStack(spacing: 0) {
-                    selectionBar
                     CheckInBar(session: session)
                     PlanPin(session: session).id(session.plan?.proposedIn)
                 }.background(Palette.bg)
@@ -476,12 +482,10 @@ private struct Conversation: View {
             }
             .onReceive(NotificationCenter.default.publisher(for: .findInConversation)) { _ in openFind() }
             .onReceive(NotificationCenter.default.publisher(for: .returnToReading)) { _ in
-                if finding.value { finding.value = false; query.value = ""; highlighted.value = nil }
-                else if selected.value != nil { selected.value = nil }
+                if finding.value { finding.value = false; query.value = ""; revealedStep.value = nil }
                 else if let id = back.value { back.value = nil; jump(id, proxy, remember: false) }
             }
-            .onChange(of: finding.value || selected.value != nil || back.value != nil) { _, active in canGoBack = active }
-            .onReceive(NotificationCenter.default.publisher(for: .selectChatMessages)) { _ in selected.value = [] }
+            .onChange(of: finding.value || back.value != nil) { _, active in canGoBack = active }
             .background(Button("") { openFind() }.keyboardShortcut("f").opacity(0).allowsHitTesting(false))
     }
 
@@ -491,11 +495,9 @@ private struct Conversation: View {
     }
 
     var body: some View {
-        @Bindable var chat = session
         ScrollViewReader { proxy in
             timeline(proxy)
                 .sheet(item: $editing.value) { EditChatPrompt(session: session, message: $0) }
-                .sheet(isPresented: $chat.showBookmarks) { ChatIndex(session: session) { jump($0, proxy) } }
                 .onAppear { DispatchQueue.main.async { restore(proxy) } }
                 .onDisappear { savePlace(); canGoBack = false }
                 .onReceive(NotificationCenter.default.publisher(for: NSApplication.willResignActiveNotification)) { _ in savePlace() }
@@ -532,7 +534,7 @@ private struct Conversation: View {
             PassLine(session: session, message: m, pass: p)
         } else if let r = m.report {
             ReportCard(session: session, message: m, report: r)
-        } else if let id = m.step, !expanded.value && m.id != highlighted.value {
+        } else if let id = m.step, !expanded.value && m.id != revealedStep.value {
             FoldedStep(message: m, step: session.plan?.steps.first { $0.id == id }, full: row)
         } else if m.planned == true, session.plan?.proposedIn == m.id, session.plan?.phase == .proposed {
             VStack(alignment: .leading, spacing: 12) {
@@ -551,20 +553,22 @@ struct MessageRow: View, Equatable {
     let message: ChatMessage
     var named = false         // say who it is above each reply
     let isLast: Bool
+    let canRetry: Bool
     var found = false                  // the message Find in chat is on
     let retry: () -> Void
     var reply: () -> Void = {}
     var jump: (UUID) -> Void = { _ in }
     var edit: (() -> Void)? = nil      // only when the model can go back to before this message
     var branch: (() -> Void)? = nil
-    var bookmark: (() -> Void)? = nil
+    let bookmarked: Bool
+    let bookmark: () -> Void
     @StateObject private var hover = Box(false)
     @StateObject private var copied = Box(false)
     @AppStorage("chatTextScale") private var chatTextScale = 1.0
     @StateObject private var expanded = Box(false)
 
     static func == (a: MessageRow, b: MessageRow) -> Bool {
-        a.message == b.message && a.named == b.named && a.isLast == b.isLast && a.found == b.found && (a.edit == nil) == (b.edit == nil) && (a.branch == nil) == (b.branch == nil) && (a.bookmark == nil) == (b.bookmark == nil)
+        a.message == b.message && a.named == b.named && a.isLast == b.isLast && a.canRetry == b.canRetry && a.found == b.found && (a.edit == nil) == (b.edit == nil) && (a.branch == nil) == (b.branch == nil) && a.bookmarked == b.bookmarked
     }
 
     /// "/pstack:bro make it short" → ("pstack:bro", "make it short")
@@ -602,8 +606,7 @@ struct MessageRow: View, Equatable {
                 if let files = message.files, !files.isEmpty { Attached(files: files) }
                 if !message.text.isEmpty {
                     HStack {
-                        Spacer(minLength: hover.value ? 8 : 80)
-                        if hover.value { mine }
+                        Spacer(minLength: 80)
                         let (command, rest) = Self.command(message.text)
                         VStack(alignment: .leading, spacing: 8) {
                             // A skill or command shows as itself, not as plain text.
@@ -630,8 +633,9 @@ struct MessageRow: View, Equatable {
                         .background(Palette.surface2, in: RoundedRectangle(cornerRadius: 10))
                     }
                 }
-                if message.heard == false { Text("Not read yet").font(Fonts.small).foregroundStyle(Palette.text3) }
             }
+            .padding(.bottom, 28)
+            .overlay(alignment: .bottomTrailing) { mine }
             .contentShape(Rectangle())
             .onHover { hover.value = $0 }
         case .claude:
@@ -653,40 +657,33 @@ struct MessageRow: View, Equatable {
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { copied.value = false }
     }
 
-    /// Beside your own message while the mouse is on it.
     private var mine: some View {
         HStack(spacing: 0) {
-            time.padding(.trailing, 4)
-            if let bookmark { Action(icon: "bookmark", label: "Bookmark", action: bookmark) }
-            Action(icon: copied.value ? "checkmark" : "doc.on.doc", label: copied.value ? "Copied" : "Copy", action: copy)
-            if let edit { Action(icon: "pencil", label: "Edit", action: edit) }
+            if message.heard == false {
+                Text("Not read yet").font(Fonts.small).foregroundStyle(Palette.text3).padding(.trailing, 6)
+            }
+            if hover.value { time.padding(.trailing, 4) }
+            if hover.value || bookmarked {
+                Action(icon: bookmarked ? "bookmark.fill" : "bookmark",
+                       label: bookmarked ? "Remove bookmark" : "Bookmark", action: bookmark)
+            }
+            if hover.value && !message.text.isEmpty {
+                Action(icon: copied.value ? "checkmark" : "doc.on.doc", label: copied.value ? "Copied" : "Copy", action: copy)
+                if let edit { Action(icon: "pencil", label: "Edit", action: edit) }
+            }
         }
+        .frame(height: 24)
     }
 
     /// What you can do with a reply, while the mouse is on it.
     private var actions: some View {
         HStack(spacing: 0) {
-            if let bookmark { Action(icon: "bookmark", label: "Bookmark", action: bookmark) }
+            if !bookmarked { Action(icon: "bookmark", label: "Bookmark", action: bookmark) }
             Action(icon: copied.value ? "checkmark" : "doc.on.doc", label: copied.value ? "Copied" : "Copy", action: copy)
             Action(icon: "arrowshape.turn.up.left", label: "Reply", action: reply)
             if let branch { Action(icon: "arrow.triangle.branch", label: "Branch", action: branch) }
-            if isLast, message.linked != true { Action(icon: "arrow.counterclockwise", label: "Retry", action: retry) }
+            if isLast, canRetry, message.linked != true { Action(icon: "arrow.counterclockwise", label: "Retry", action: retry) }
         }
-    }
-
-    private func activity(_ steps: [Step]) -> String {
-        let files = EditCards.total(steps).files
-        let others = steps.filter { $0.kind != .edit || $0.failed }
-        let failed = others.filter(\.failed).count
-        var parts: [String] = []
-        if files > 0 { parts.append(files == 1 ? "1 file changed" : "\(files) files changed") }
-        if failed > 0 {
-            parts.append("\(failed) failed")
-        } else if !others.isEmpty {
-            let noun = others.allSatisfy { $0.kind == .command } ? "command" : "step"
-            parts.append("\(others.count) \(noun)" + (others.count == 1 ? "" : "s"))
-        }
-        return parts.isEmpty ? "Details" : parts.joined(separator: " · ")
     }
 
     private var said: some View {
@@ -698,7 +695,7 @@ struct MessageRow: View, Equatable {
                         Button { expanded.value.toggle() } label: {
                             HStack(spacing: 5) {
                                 Image(systemName: expanded.value ? "chevron.down" : "chevron.right").font(.system(size: 9))
-                                Text(activity(steps)).lineLimit(1)
+                                EditCards.activity(steps).monospacedDigit().lineLimit(1)
                             }
                         }.buttonStyle(.plain).accessibilityLabel(expanded.value ? "Hide reply details" : "Show reply details")
                         if expanded.value, let use = message.tokens { TokenMeta(use: use) }
@@ -785,8 +782,17 @@ private struct LiveReply: View {
                       thoughtSeconds: details.value && session.thoughtSeconds > 0 ? session.thoughtSeconds : nil,
                       thinking: session.liveThinking.isEmpty ? nil : session.liveThinking, live: true, stop: { NotificationCenter.default.post(name: .stopCurrentReply, object: session.id) })
             if !session.liveSteps.isEmpty || session.thoughtSeconds > 0 {
-                Button(details.value ? "Hide activity" : "Show activity") { details.value.toggle() }
-                    .buttonStyle(.plain).font(Fonts.small).foregroundStyle(Palette.text3)
+                Button { details.value.toggle() } label: {
+                    let finished = session.liveSteps.filter(\.done)
+                    if details.value || finished.isEmpty {
+                        Text(details.value ? "Hide activity" : "Show activity")
+                    } else {
+                        HStack(spacing: 5) {
+                            Image(systemName: "chevron.right").font(.system(size: 9))
+                            EditCards.activity(finished).monospacedDigit().lineLimit(1)
+                        }
+                    }
+                }.buttonStyle(.plain).font(Fonts.small).foregroundStyle(Palette.text3)
             }
             // One status line: here for one model, in the message bar for a team (with Stop and who's next).
             if !session.isCollab, case let .working(since, activity) = session.state {
@@ -909,6 +915,7 @@ private struct PictureTile: View {
 }
 
 private struct Composer: View {
+    @AppStorage("chatTextScale") private var scale = 1.0
     @Environment(AppModel.self) private var model
     let session: Session
     @StateObject private var text = Box("")
@@ -950,10 +957,10 @@ private struct Composer: View {
     private var editor: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
-                Text(mention.value.map { "Ask " + $0.name } ?? session.title)
+                Text(mention.value.map { "Ask " + $0.displayName } ?? session.title)
                     .font(.headline).lineLimit(1)
                 Spacer()
-                Button("Done") { writing.value = false }.keyboardShortcut(.cancelAction)
+                Button("Collapse") { writing.value = false }.buttonStyle(QuietActionStyle()).keyboardShortcut(.cancelAction)
             }
             TextEditor(text: $text.value).font(Fonts.reading).scrollContentBackground(.hidden)
                 .padding(12).background(Palette.surface, in: RoundedRectangle(cornerRadius: 10))
@@ -962,10 +969,10 @@ private struct Composer: View {
                     .font(Fonts.small).foregroundStyle(Palette.text2).lineLimit(2)
             }
             HStack {
-                Button("Attach…") { attach() }
+                Button("Attach files") { attach() }.buttonStyle(QuietActionStyle())
                 Spacer()
                 Text("\(text.value.count) characters").font(Fonts.small).foregroundStyle(Palette.text2).monospacedDigit()
-                Button(session.isWorking ? sendHint : "Send") { writing.value = false; submit() }
+                PrimaryButton(label: session.isWorking ? sendHint : "Send") { writing.value = false; submit() }
                     .keyboardShortcut(.return, modifiers: .command).disabled(empty && session.attachments.isEmpty)
             }
         }.padding(22).frame(width: 560, height: 460).foregroundStyle(Palette.text).background(Palette.bg)
@@ -1035,14 +1042,16 @@ private struct Composer: View {
                 }
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
                 if let m = mention.value {
-                    ModelTag(name: m.everyone ? m.name : ModelChoice.short(m.model) + (m.stay ? " · joins" : m.member == nil ? " · once" : "")) { mention.value = nil }
+                    let effort = m.effort.flatMap { level in ModelChoice.efforts(for: m.model).first { $0.0 == level }?.1 }
+                    let label = [m.displayName, effort, m.stay ? "joins" : m.member == nil ? "once" : nil].compactMap { $0 }.joined(separator: " · ")
+                    ModelTag(name: m.everyone ? m.name : label) { mention.value = nil }
                         .alignmentGuide(.firstTextBaseline) { $0[VerticalAlignment.center] + 5 }
-                        .help(m.stay ? "\(m.name) joins this chat and answers" : "\(m.name) answers this one message, then leaves")
+                        .help(label)
                 }
-                TextField(mention.value.map { "Ask \($0.name)…" } ?? placeholder, text: $text.value, axis: .vertical)
-                    .textFieldStyle(.plain).font(Fonts.body).foregroundStyle(Palette.text)
+                TextField(mention.value.map { "Ask \($0.displayName)…" } ?? placeholder, text: $text.value, axis: .vertical)
+                    .textFieldStyle(.plain).font(Fonts.reading).foregroundStyle(Palette.text)
                     .lineLimit(1...10)
-                    .overlay(alignment: .topLeading) { TagOverlay(text: text.value, typing: true) }
+                    .overlay(alignment: .topLeading) { if scale == 1 { TagOverlay(text: text.value, typing: true) } }
                     .focused($focused)
                     .onKeyPress(.return, phases: .down) { press in
                         if !mentionItems.isEmpty {
@@ -1124,6 +1133,9 @@ private struct Composer: View {
         .onChange(of: session.replying) { rememberDraft() }
         .onChange(of: session.target) { rememberDraft() }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.willResignActiveNotification)) { _ in rememberDraft(flush: true) }
+        .onReceive(NotificationCenter.default.publisher(for: .chooseChatModel)) { _ in
+            open.value = session.isCollab ? "target" : "model"
+        }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in rememberDraft(flush: true) }
         .onAppear {
             text.value = session.draftText
@@ -1146,7 +1158,7 @@ private struct Composer: View {
             // Keyboard shortcuts from Claude: ⌘⇧M permissions, ⌘⇧I model, ⌘U attach.
             Group {
                 Button("") { open.value = "access" }.keyboardShortcut("m", modifiers: [.command, .shift])
-                Button("") { open.value = "model" }.keyboardShortcut("i", modifiers: [.command, .shift])
+                Button("") { open.value = session.isCollab ? "target" : "model" }.keyboardShortcut("i", modifiers: [.command, .shift])
                 Button("") { writing.value = true }.keyboardShortcut("e", modifiers: [.command, .shift])
                 Button("") { attach() }.keyboardShortcut("u", modifiers: .command)
             }
@@ -1247,7 +1259,7 @@ private struct Composer: View {
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { open.value = "tools" }
                 }
             } else {
-                MenuItem(icon: "powerplug", title: "Connections") { close(); model.showDetails = true }
+                MenuItem(icon: "powerplug", title: "Connections") { close(); model.openPanel(.overview) }
             }
         }
     }
@@ -1261,7 +1273,6 @@ private struct Composer: View {
     }
 
     private var soloAccessMenu: some View {
-        let fullAllowed = UserDefaults.standard.bool(forKey: "allowFullAccess")
         return MenuList(width: 320) {
             Text("What \(session.who) can do without asking").font(Fonts.small).foregroundStyle(Palette.text2)
                 .padding(.horizontal, 8).padding(.top, 4).padding(.bottom, 8)
@@ -1269,8 +1280,8 @@ private struct Composer: View {
                 MenuItem(title: a.name, subtitle: a.hint, checked: session.access == a) { close(); model.setAccess(session, a) }
             }
             MenuDivider()
-            MenuItem(title: Access.full.name, subtitle: fullAllowed ? Access.full.hint : "Turn on in Settings › Permissions",
-                     checked: session.access == .full, enabled: fullAllowed) { close(); model.setAccess(session, .full) }
+            MenuItem(title: Access.full.name, subtitle: Access.full.hint,
+                     checked: session.access == .full) { close(); model.setAccess(session, .full) }
         }
     }
 
@@ -1387,12 +1398,12 @@ private struct Composer: View {
         if session.isCollab {
             let to = session.target.flatMap { t in session.members.first { $0.id == t } } ?? session.members.first { $0.role == .lead }
             let name = to.map { MemberChips.label($0, in: session) } ?? "the Lead"
-            if session.target == nil { return session.isWorking ? "Add something while \(ModelChoice.family(session.model)) works…" : "Message the team…" }
-            return session.isWorking ? "Message \(name)…" : "Message \(name)…"
+            if session.target == nil { return session.isWorking ? "Add something while \(session.who) works…" : "Message the team…" }
+            return "Message \(name)…"
         }
-        if session.messages.isEmpty { return "Message \(ModelChoice.family(session.model))…" }
+        if session.messages.isEmpty { return "Message \(session.who)…" }
         guard session.isWorking else { return "Reply to \(session.who)…" }
-        return session.provider == .grok ? "Queue a message for when Grok finishes…" : "Add something while \(ModelChoice.family(session.model)) works…"
+        return session.provider == .grok ? "Queue a message for when \(session.who) finishes…" : "Add something while \(session.who) works…"
     }
     private var sendHint: String { session.engine?.canSteer == true ? "Send now: \(session.who) reads it while it works" : "Sends when \(session.who) finishes" }
     private var targetMember: Member? {
@@ -1441,7 +1452,6 @@ extension Notification.Name {
     static let jumpToRequest = Notification.Name("jumpToRequest")
     static let findInConversation = Notification.Name("findInConversation")
     static let returnToReading = Notification.Name("returnToReading")
-    static let selectChatMessages = Notification.Name("selectChatMessages")
     static let focusComposer = Notification.Name("focusComposer")
     static let fillComposer = Notification.Name("fillComposer")    // an edited message's words, back in the bar
 }
@@ -1606,7 +1616,7 @@ private struct ModelPicker: View {
                 Button { model.setModel(session, model: m.id) } label: {
                     HStack(spacing: 12) {
                         VStack(alignment: .leading, spacing: 0) {
-                            Text(m.name).font(Fonts.smallStrong).foregroundStyle(Palette.text)
+                            Text(ModelChoice.short(m.id)).font(Fonts.smallStrong).foregroundStyle(Palette.text)
                             Text(m.hint).font(Fonts.small).foregroundStyle(Palette.text2)
                         }
                         Spacer()
@@ -1813,33 +1823,30 @@ private struct QueueEditor: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Edit queued message").font(.title2.weight(.semibold))
+            Text("Edit queued message").font(Fonts.title)
             Text("Queue paused. Resume when you’re ready.").font(Fonts.small).foregroundStyle(Palette.text2)
             TextEditor(text: $text.value).font(Fonts.body).scrollContentBackground(.hidden).padding(10)
                 .background(Palette.surface, in: RoundedRectangle(cornerRadius: 10))
             if !clearPicks.value, entry.message.recipient != nil || entry.message.additional != nil {
                 HStack {
-                    let names = ([entry.message.recipient].compactMap { $0 } + (entry.message.additional ?? [])).map { $0.everyone ? $0.name : ModelChoice.short($0.model) }
+                    let names = ([entry.message.recipient].compactMap { $0 } + (entry.message.additional ?? [])).map(\.displayName)
                     Text(names.joined(separator: ", ")).font(Fonts.small)
-                    Button("Clear recipients") { clearPicks.value = true; target.value = nil }
+                    Button("Clear recipients") { clearPicks.value = true; target.value = nil }.buttonStyle(QuietActionStyle())
                 }
             }
             if let files = entry.message.files { Attached(files: files) }
             HStack {
                 if (clearPicks.value || entry.message.recipient == nil) && (session.isCollab || entry.message.target != nil) {
-                    Picker("To", selection: Binding(get: { target.value }, set: {
-                        target.value = $0
+                    let targets = session.synced.filter { !$0.once }.map { ($0.name, Optional($0.id)) }
+                    ChoiceButton(label: "To", options: [("Default", UUID?.none)] + targets,
+                                 selected: target.value, width: 182) { pick in
+                        target.value = pick
                         clearPicks.value = true
-                    })) {
-                        Text("Default").tag(UUID?.none)
-                        ForEach(session.synced.filter { !$0.once }) { member in
-                            Text(member.name).tag(Optional(member.id))
-                        }
-                    }.frame(maxWidth: 210)
+                    }
                 }
                 Spacer()
-                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
-                Button("Save") {
+                SecondaryButton(label: "Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+                PrimaryButton(label: "Save") {
                     guard entry.current(in: session) else { return }
                     var item = entry.message
                     item.text = text.value

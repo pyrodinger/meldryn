@@ -236,38 +236,73 @@ private struct UpdateButton: View {
 }
 
 struct UpdatesTab: View {
+    @Environment(AppModel.self) private var model
     private let updates = Updates.shared
     @AppStorage("checkForUpdates") private var automatic = true
 
+    private let releases = URL(string: "https://github.com/pyrodinger/meldryn/releases")!
+    private let history = [
+        ("0.3.1", "One-click chat continuation, model roles and a smaller profile menu."),
+        ("0.3.0", "Chat navigation, profile and shared memory."),
+        ("0.2.1", "Team handovers, session links and hourly update checks.")
+    ]
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 12) {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("Meldryn \(Updates.current)").font(Fonts.smallStrong).foregroundStyle(Palette.text)
-                    Text(status).font(Fonts.small).foregroundStyle(Palette.text2)
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                SettingsCard {
+                    VStack(alignment: .leading, spacing: 12) {
+                        HStack {
+                            Text("Meldryn \(Updates.current)").font(.custom("Geist", size: 16).weight(.medium))
+                            Spacer()
+                            if updates.note == "Up to date.", !updates.checking, updates.release == nil {
+                                Text("Up to date").font(Fonts.small).foregroundStyle(Palette.green)
+                                    .padding(.horizontal, 8).frame(height: 22)
+                                    .background(Palette.green.opacity(0.12), in: RoundedRectangle(cornerRadius: 6))
+                            }
+                        }
+                        Text(status).font(Fonts.panel).foregroundStyle(Palette.text2)
+                        HStack(spacing: 12) {
+                            actions
+                            Link("View release notes", destination: updates.release?.page ?? releases)
+                                .buttonStyle(QuietActionStyle())
+                        }
+                    }.padding(16)
                 }
-                Spacer()
-                if updates.release != nil, updates.phase == .available {
-                    UpdateButton(label: "Update", primary: true) { updates.download() }
-                } else {
-                    UpdateButton(label: "Check now") { updates.check(asked: true) }
+                PreferenceSwitch(title: "Check for updates automatically", detail: "Check once an hour while Meldryn is open.", on: $automatic)
+                Rectangle().fill(Palette.border).frame(height: 1)
+                SectionLabel(text: "Release history")
+                ForEach(history, id: \.0) { version, detail in
+                    PreferenceRow(title: version, detail: detail) {
+                        Link("What’s new", destination: releases.appendingPathComponent("tag/v" + version))
+                            .buttonStyle(QuietActionStyle()).accessibilityLabel("What’s new in \(version)")
+                    }
                 }
-            }
-            .padding(.horizontal, 16).padding(.vertical, 12)
-            Rectangle().fill(Palette.border).frame(height: 1)
-            HStack(spacing: 12) {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("Check for updates automatically").font(Fonts.smallStrong).foregroundStyle(Palette.text)
-                    Text("About once an hour. Nothing about you is sent.").font(Fonts.small).foregroundStyle(Palette.text2)
-                }
-                Spacer()
-                Switch(on: $automatic)
-            }
-            .padding(.horizontal, 16).padding(.vertical, 12)
+                Text("You decide when to restart. Active work stays visible during the update.")
+                    .font(Fonts.small).foregroundStyle(Palette.text2)
+            }.padding(.horizontal, 26).padding(.vertical, 18)
         }
-        .background(Palette.surface, in: RoundedRectangle(cornerRadius: 10))
-        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Palette.border))
-        .padding(24)
+    }
+
+    @ViewBuilder private var actions: some View {
+        switch updates.phase {
+        case .available:
+            UpdateButton(label: "Update", primary: true) { updates.download() }
+        case .downloading(let progress):
+            PlanBar(done: Int(progress * 100), total: 100).frame(width: 126)
+        case .ready:
+            UpdateButton(label: "Show in sidebar") {
+                updates.check(asked: true)
+                model.focusMode = false
+                model.sidebarEnabled = true
+                model.showSettings = false
+            }
+        case .failed:
+            UpdateButton(label: "Try again", primary: true) { updates.download() }
+            UpdateButton(label: "Check now") { updates.check(asked: true) }
+        case .none:
+            UpdateButton(label: "Check now") { updates.check(asked: true) }.disabled(updates.checking)
+        }
     }
 
     private var status: String {
@@ -280,8 +315,9 @@ struct UpdatesTab: View {
             default: return "\(r.version) is available."
             }
         }
-        let when = updates.lastCheck.map { "Checked \($0.formatted(.relative(presentation: .named)))." }
-        return [updates.note, when].compactMap { $0 }.joined(separator: " ").isEmpty ? "Not checked yet." : [updates.note, when].compactMap { $0 }.joined(separator: " ")
+        if let note = updates.note, note != "Up to date." { return note }
+        guard let date = updates.lastCheck else { return "Not checked yet." }
+        return "Last checked \(date.formatted(date: .abbreviated, time: .shortened))."
     }
 }
 

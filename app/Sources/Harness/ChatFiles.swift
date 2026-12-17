@@ -74,14 +74,10 @@ struct ChatFilesView: View {
         let authors = Set(items.map(\.author)).sorted()
         let visible = items.filter { (kind.value == nil || $0.kind == kind.value) && (author.value == nil || $0.author == author.value) }
         HStack {
-            Picker("Type", selection: $kind.value) {
-                Text("All types").tag(ChatFile.Kind?.none)
-                ForEach(ChatFile.Kind.allCases, id: \.self) { Text($0.rawValue).tag(Optional($0)) }
-            }.labelsHidden()
-            Picker("From", selection: $author.value) {
-                Text("Everyone").tag(String?.none)
-                ForEach(authors, id: \.self) { Text($0).tag(Optional($0)) }
-            }.labelsHidden()
+            let kinds = ChatFile.Kind.allCases.map { ($0.rawValue, Optional($0)) }
+            ChoiceButton(label: "Type", options: [("All types", ChatFile.Kind?.none)] + kinds, selected: kind.value) { kind.value = $0 }
+            let people = authors.map { ($0, Optional($0)) }
+            ChoiceButton(label: "From", options: [("Everyone", String?.none)] + people, selected: author.value) { author.value = $0 }
         }.controlSize(.small)
         if visible.isEmpty {
             Text("No matching files or code").font(Fonts.small).foregroundStyle(Palette.text3)

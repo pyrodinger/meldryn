@@ -1,6 +1,20 @@
 import Foundation
 
 @MainActor func chatParity() {
+    let lead = ChatMessage(author: .claude, text: "Ready", modelName: "Astra", speaker: "gpt-6.3-astra", role: "Lead")
+    check("Team names", lead.agent == "Astra 6.3" && ModelChoice.short("grok-4.7") == "Grok 4.7" &&
+          ModelChoice.short("claude-opus-5-5") == "Opus 5.5", "Keep the reported version")
+    let changes = [
+        Step(id: "a", kind: .edit, tool: "Edit", title: "file", done: true, added: 0, removed: 2),
+        Step(id: "b", kind: .edit, tool: "Edit", title: "file", done: true, added: 0, removed: 1),
+        Step(id: "c", kind: .edit, tool: "Edit", title: "failed", failed: true, done: true, added: 20, removed: 0),
+        Step(id: "d", kind: .command, tool: "Command", title: "check", done: true)
+    ]
+    let total = EditCards.total(changes)
+    check("Collapsed edits", total.files == 1 && total.added == 0 && total.removed == 3 && total.reported,
+          "Count successful edits once per file, including reported zeroes")
+    check("Unknown edit size", !EditCards.total(changes + [Step(id: "e", kind: .edit, tool: "Edit", title: "other")]).reported,
+          "Avoid a misleading total when an edit omits its line counts")
     let now = Date()
     func fixture(_ model: String, _ tokens: TokenUse?) -> Session {
         let messages = (0..<3).flatMap { _ in [
@@ -52,9 +66,13 @@ import Foundation
     team.state = .working(since: now, activity: "")
     check("Quiet while running", LongChat.suggestion(team) == nil, "Reply")
     team.state = .idle
+    team.pendingReviewChecks = 1
+    check("Wait for review checks", LongChat.suggestion(team) == nil && LongChat.continuation(team) == nil,
+          "A pending file check can still schedule a reviewer")
+    team.pendingReviewChecks = 0
     team.approvals = [Approval(id: "1", tool: "read", summary: "", input: Data())]
-    check("Quiet during approval", LongChat.suggestion(team) == nil && LongChat.continuation(team, summary: "draft") == nil,
-          "Recheck even after preview opens")
+    check("Quiet during approval", LongChat.suggestion(team) == nil && LongChat.continuation(team) == nil,
+          "Recheck at handoff")
     team.approvals = []
     team.questions = [Question(id: "q", items: [], input: Data())]
     check("Quiet during question", LongChat.suggestion(team) == nil, "Pending question")
@@ -82,9 +100,11 @@ import Foundation
     team.allowedThisSession = ["old grant"]
     team.bookmarks = [team.messages[0].id]
     let original = team.record
-    let fresh = LongChat.continuation(team, summary: "Edited overview")
-    check("Review summary", LongChat.summary(team).contains("Existing overview") && fresh?.messages.count == 1 &&
-           fresh?.messages.first?.text.contains("Edited overview") == true, "Carry approved text only")
+    let fresh = LongChat.continuation(team)
+    check("Hidden automatic handoff", fresh?.messages.isEmpty == true &&
+          fresh?.chatState?.handoff?.contains("Existing overview") == true &&
+          fresh?.chatState?.handoff?.contains("private draft") == false, "Use existing context without copying drafts")
+    check("Quiet with a draft", LongChat.suggestion(team) == nil, "Never send unsent work")
     check("Link and defaults", fresh?.chatState?.continuedFrom == team.id && fresh?.folder == team.folder.path &&
            fresh?.model == team.model && fresh?.access == .plan && fresh?.effort == team.effort, "Preserve the setup")
     check("Team roles", fresh?.members?.last?.role == .reviewer && fresh?.members?.last?.effort == "medium" &&
@@ -92,8 +112,8 @@ import Foundation
     check("Fresh threads", fresh?.claudeSessionId == nil && fresh?.allowed == nil &&
            fresh?.members?.allSatisfy { $0.nativeId == nil && $0.seen == 0 } == true && fresh?.chatState?.draft == nil,
           "No grants, drafts or engine references")
-    let solo = LongChat.continuation(s, summary: "Only this")
-    check("Solo carryover", solo?.leadSeen == 0 && solo?.members == nil && solo?.claudeSessionId == nil, "Supply summary on first send")
+    let solo = LongChat.continuation(s)
+    check("Solo carryover", solo?.chatState?.handoff != nil && solo?.members == nil && solo?.claudeSessionId == nil, "Supply summary on first send")
     let edit = LongChat.edited(team, before: team.messages[2].id, text: "Edited")
     check("Safe edit", edit?.messages.count == 2 && edit?.chatState?.draft == "Edited" &&
           edit?.chatState?.editedFrom == team.id, "Fresh draft with earlier context")

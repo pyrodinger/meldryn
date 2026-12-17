@@ -34,17 +34,16 @@ struct ChangesView: View {
         let others = outside.filter { !git.value.byChat.contains($0.path) }
         let selected = model.changesFile.flatMap { p in files.first { $0.path == p } } ?? (model.changesFile == nil ? files.first : nil)
         VStack(alignment: .leading, spacing: 16) {
+            gitLine(outside: others.count)
             HStack(spacing: 8) {
-                gitLine(outside: others.count)
-                Spacer(minLength: 8)
                 if git.value.branch != nil && session.worktree == nil && !session.messages.isEmpty {
-                    QuietButton(icon: "arrow.triangle.branch", label: "Try another way", color: Palette.text) { trying.value = true }
+                    QuietButton(icon: nil, label: "Try another way", color: Palette.text) { trying.value = true }
                         .disabled(session.isWorking)
                         .popover(isPresented: $trying.value, arrowEdge: .bottom) { TryAnotherWayMenu(session: session) { trying.value = false } }
                         .help("Redo the last request with another model in a separate git worktree")
                 }
                 if (!files.isEmpty || !git.value.entries.isEmpty) && session.reviews.last?.state != .running {
-                    PrimaryButton(label: session.reviews.isEmpty ? "Review with Codex" : "Review again", icon: "magnifyingglass") { model.startReview(session) }
+                    PrimaryButton(label: session.reviews.isEmpty ? "Codex review" : "Review again") { model.startReview(session) }
                         .disabled(session.isWorking).opacity(session.isWorking ? 0.5 : 1)
                         .help(session.isWorking ? "Wait for the reply to finish" : "Codex reviews a frozen copy of these changes. It can't edit anything.")
                 }
@@ -54,12 +53,9 @@ struct ChangesView: View {
                 ReviewBlock(session: session, review: r, outdated: r.state == .done && current.value != nil && current.value != r.diff)
             }
             if authors.count > 1 {
-                Picker("Edited by", selection: $teammate.value) {
-                    Text("Everyone").tag(String?.none)
-                    ForEach(authors, id: \.self) { author in
-                        Text(author).tag(Optional(author))
-                    }
-                }
+                let people = authors.map { ($0, Optional($0)) }
+                ChoiceButton(label: "Edited by", options: [("Everyone", String?.none)] + people,
+                             selected: teammate.value) { teammate.value = $0 }
                 .onChange(of: teammate.value) { model.changesFile = nil }
             }
             if files.isEmpty && outside.isEmpty {
@@ -191,7 +187,7 @@ struct ChangesView: View {
         HStack(spacing: 8) {
             Image(systemName: "arrow.triangle.branch").font(.system(size: 12)).foregroundStyle(Palette.text2)
             if let b = git.value.branch {
-                Text(b).font(Fonts.smallStrong).foregroundStyle(Palette.text)
+                Text(b).font(Fonts.smallStrong).foregroundStyle(Palette.text).lineLimit(1).truncationMode(.middle).help(b)
                 Text(["\(git.value.entries.count) uncommitted", outside > 0 ? "\(outside) changed outside this chat" : nil].compactMap { $0 }.joined(separator: " · "))
                     .font(Fonts.small).foregroundStyle(Palette.text2).lineLimit(1)
             } else {
@@ -227,13 +223,17 @@ struct ChangesView: View {
         HStack(spacing: 8) {
             Text(name).font(Fonts.smallStrong).foregroundStyle(Palette.text).lineLimit(1).truncationMode(.head)
             Spacer(minLength: 8)
-            QuietButton(icon: "doc.on.doc", label: "Copy path", color: Palette.text) {
+            Button {
                 NSPasteboard.general.clearContents()
                 NSPasteboard.general.setString(path, forType: .string)
-            }
-            QuietButton(icon: "arrow.up.forward.square", label: "Open", color: Palette.text) {
+            } label: {
+                Image(systemName: "doc.on.doc").frame(width: 26, height: 26)
+            }.buttonStyle(.plain).help("Copy path").accessibilityLabel("Copy path")
+            Button {
                 NSWorkspace.shared.open(URL(fileURLWithPath: path))
-            }
+            } label: {
+                Image(systemName: "arrow.up.forward.square").frame(width: 26, height: 26)
+            }.buttonStyle(.plain).help("Open file").accessibilityLabel("Open file")
             .disabled(!FileManager.default.fileExists(atPath: path))
         }
     }

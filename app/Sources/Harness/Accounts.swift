@@ -92,9 +92,13 @@ final class Accounts {
     func signOut(_ p: Provider) {
         DispatchQueue.global(qos: .utility).async {
             let parts = Self.command(p, "logout").split(separator: " ").map(String.init)
-            _ = Self.run(parts[0], Array(parts.dropFirst()))
+            let succeeded = Self.run(parts[0], Array(parts.dropFirst())) != nil
             DispatchQueue.main.async {
-                AppModel.shared.resetUsage(for: p)
+                if succeeded {
+                    AppModel.shared.resetUsage(for: p)
+                } else {
+                    AppModel.shared.banner = "Couldn’t confirm sign-out from \(p.tool). Check Settings → Accounts."
+                }
                 self.refresh()
             }
         }

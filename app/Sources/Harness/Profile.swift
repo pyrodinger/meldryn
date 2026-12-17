@@ -69,7 +69,12 @@ struct ProfileEditor: View {
                     ProfilePicture(size: 72, data: photo.value)
                     VStack(alignment: .leading, spacing: 8) {
                         HStack {
-                            SecondaryButton(label: "Upload photo…") { choosePhoto() }
+                            Button(action: choosePhoto) {
+                                Text("Upload photo…").font(Fonts.smallStrong)
+                                    .padding(.horizontal, 10).frame(height: 28)
+                                    .background(Palette.surface2, in: RoundedRectangle(cornerRadius: 7))
+                                    .contentShape(Rectangle())
+                            }.buttonStyle(.plain)
                             GhostButton(label: "Use default") { photo.value = Data(); issue.value = false }
                                 .disabled(photo.value.isEmpty)
                         }
@@ -81,12 +86,13 @@ struct ProfileEditor: View {
                 field("What should models call you?", call, placeholder: "No preference")
                 HStack(spacing: 8) {
                     ForEach(accounts.connected, id: \.self) { Avatar(provider: $0, size: 24) }
-                    Text(call.value.isEmpty ? "Hi, the checkout is ready." : "Hi \(call.value), the checkout is ready.")
+                    Text(call.value.isEmpty ? "“Hi, the checkout is ready.”" : "“Hi \(call.value), the checkout is ready.”")
                         .lineLimit(1).font(Fonts.body).foregroundStyle(Palette.text)
                     Spacer()
                 }
-                .padding(12).background(Palette.surface, in: RoundedRectangle(cornerRadius: 10))
-                Text(valid ? "Only your preferred form of address is shared with models." : "Enter a display name. Use up to 80 characters per field.")
+                .padding(15).background(Palette.surface, in: RoundedRectangle(cornerRadius: 10))
+                .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Palette.border))
+                Text(valid ? "Only the name you want to be called is shared with models." : "Enter a display name. Use up to 80 characters per field.")
                     .font(Fonts.small).foregroundStyle(valid ? Palette.text2 : Palette.red)
                 HStack {
                     Spacer()
@@ -98,15 +104,15 @@ struct ProfileEditor: View {
                     }
                     .disabled(!valid || !changed)
                 }
-            }.padding(24)
+            }.padding(.horizontal, 26).padding(.vertical, 18)
         }
     }
     private func field(_ label: String, _ value: Box<String>, placeholder: String = "") -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text(label).font(Fonts.smallStrong).foregroundStyle(Palette.text)
+        VStack(alignment: .leading, spacing: 8) {
+            Text(label).font(Fonts.panel).foregroundStyle(Palette.text)
             TextField(placeholder, text: Binding(get: { value.value }, set: { value.value = $0 }))
                 .accessibilityLabel(label).textFieldStyle(.plain).font(Fonts.body).foregroundStyle(Palette.text)
-                .padding(.horizontal, 12).frame(height: 36)
+                .padding(.horizontal, 12).frame(height: 40)
                 .background(Palette.surface, in: RoundedRectangle(cornerRadius: 8))
                 .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Palette.borderStrong))
         }

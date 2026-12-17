@@ -99,13 +99,16 @@ extension AppModel {
     /// Runs the turn that failed again, with the same model or another, and keeps everything done before it:
     /// your message, what others finished, who's waiting for the result and who was next.
     func recover(_ failed: UUID, with id: String, in s: Session, why: String? = nil, limit: Access? = nil) {
-        guard !s.isWorking, let at = s.messages.firstIndex(where: { $0.id == failed }),
-              let mine = s.messages[..<at].lastIndex(where: { $0.author == .you && $0.heard != true }) ?? s.messages[..<at].lastIndex(where: { $0.author == .you }) else { return }
+        guard !s.isWorking, !s.deleted, let at = s.messages.firstIndex(where: { $0.id == failed }) else { return }
+        let preceding = s.messages[..<at]
+        let mine = preceding.lastIndex { $0.author == .you && $0.heard != true } ?? preceding.lastIndex { $0.author == .you }
+        guard mine != nil || s.chatState.handoff != nil else { return }
+        let request = mine.map { s.messages[$0] }
         let lost = s.messages[at], same = lost.speaker == id || lost.speaker == nil && s.model == id
         let kept = !lost.text.isEmpty || !(lost.steps ?? []).isEmpty
-        let files = kept ? [] : (s.messages[mine].files ?? []).map { URL(fileURLWithPath: $0) }.filter { FileManager.default.fileExists(atPath: $0.path) }
+        let files = kept ? [] : (request?.files ?? []).map { URL(fileURLWithPath: $0) }.filter { FileManager.default.fileExists(atPath: $0.path) }
         let was = s.synced.first { $0.model == lost.speaker }
-        guard lost.linked != true, s.messages[mine].linked != true else { return }
+        guard lost.linked != true, request?.linked != true else { return }
         let ceiling = (limit ?? was?.access ?? (lost.speaker == nil ? s.access : .plan)).limited(to: lost.retryAccess)
         if !kept { s.messages.remove(at: at) }
 
@@ -113,7 +116,7 @@ extension AppModel {
         let stand: Member
         let existing = s.synced.first { $0.model == id }
         if let existing { stand = existing }
-        else { stand = invite(id, to: s, once: solo || was == nil || was?.once == true, leadSeen: solo ? mine : nil) }
+        else { stand = invite(id, to: s, once: solo || was == nil || was?.once == true, leadSeen: solo ? (mine ?? 0) : nil) }
         guard let i = s.members.firstIndex(where: { $0.id == stand.id }) else { return }
         // It does the same job, so it may do what the one it stands in for was allowed to.
         let builds = ceiling != .plan && (solo || was.map { $0.role != .reviewer && $0.access != .plan } ?? false)
@@ -122,7 +125,7 @@ extension AppModel {
             s.members[i].access = ceiling
         }
         for k in s.members.indices { s.members[k].seen = min(s.members[k].seen, s.messages.count) }
-        s.members[i].seen = min(s.members[i].seen, mine)
+        s.members[i].seen = min(s.members[i].seen, mine ?? 0)
         s.covering = same
             ? "You were cut off before you finished this. Check what's already done, then do the rest without repeating any of it."
             : "\(lost.agent) was asked to do this and couldn't finish. Take over exactly what \(lost.agent) was asked, with the same instructions and limits. Check what's already done, then do the rest without repeating any of it."
@@ -130,7 +133,7 @@ extension AppModel {
 
         // A step of the team's plan changes hands, and the plan goes on from there.
         // Only if that step is what failed: a plan you paused stays paused when a question of yours goes wrong.
-        let step = s.messages[mine...].last { $0.pass?.to == lost.speaker }?.pass?.step
+        let step = s.messages[(mine ?? 0)...].last { $0.pass?.to == lost.speaker }?.pass?.step
         if var p = s.plan, p.phase == .paused, let k = p.steps.firstIndex(where: { $0.state == .todo && $0.owner == was?.id && $0.text == step }) {
             p.steps[k].owner = stand.id
             p.steps[k].takeoverAccess = ceiling.limited(to: p.steps[k].takeoverAccess)
@@ -206,7 +209,12 @@ extension AppModel {
             let cut = s.speaker != nil && s.waiting.first == s.speaker && s.messages.last?.error == nil
             if cut { s.waiting.removeFirst() }
             if let draft { Store.shared.remove(file); if draft.after == s.messages.last?.id { s.messages.append(draft); save(s) }; continue }
-            guard let last = s.messages.last, cut || last.author == .you, last.checkIn == nil, s.members.isEmpty || s.speaker != nil else { continue }
+            // Older continuations stored their unsent summary as the first user message.
+            if s.chatState.continuedFrom != nil, s.chatState.handoff == nil, s.messages.count == 1,
+               !cut, s.interruptedAccess == nil { continue }
+            let interruptedStart = s.chatState.handoff != nil && s.messages.isEmpty && s.interruptedAccess != nil
+            guard cut || interruptedStart || s.messages.last?.author == .you,
+                  s.messages.last?.checkIn == nil, s.members.isEmpty || s.speaker != nil else { continue }
             s.messages.append(ChatMessage(author: .claude, text: "", modelName: ModelChoice.displayName(nil, fallback: s.model), error: Trouble.closedWords,
                                           speaker: s.members.isEmpty ? nil : s.model, role: s.current.map { $0.role.name },
                                           linked: s.messages.last(where: { $0.author == .you })?.linked, retryAccess: s.interruptedAccess))
@@ -238,11 +246,12 @@ struct TroubleCard: View {
                     }
                 }
             }
-            if latest, let s = model.selected {
+            if latest, kind != .closed, let s = model.selected {
                 HStack(spacing: 8) {
                     if kind == .signIn || kind == .missing { SecondaryButton(label: "Open Settings") { settingsTab = "accounts"; AppModel.shared.openSettings() } }
-                    SecondaryButton(label: kind == .closed ? "Carry on" : "Try again") {
-                        if !s.members.isEmpty, let sp = message.speaker { model.recover(message.id, with: sp, in: s) }
+                    SecondaryButton(label: "Try again") {
+                        if s.chatState.handoff != nil && !s.messages.contains(where: { $0.author == .you }) { retry() }
+                        else if !s.members.isEmpty, let sp = message.speaker { model.recover(message.id, with: sp, in: s) }
                         else if message.text.isEmpty && (message.steps ?? []).isEmpty { retry() }
                         else { model.send("Carry on from where you stopped. Check what’s already done first, so nothing is done twice.", in: s) }
                     }

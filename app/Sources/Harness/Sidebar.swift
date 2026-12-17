@@ -8,10 +8,11 @@ struct Sidebar: View {
     @StateObject private var monitor = Box<Any?>(nil)
     @StateObject private var target = Box<String?>(nil)
 
+    @StateObject private var searchHover = Box(false)
     @StateObject private var projectHover = Box<UUID?>(nil)
 
     private var firstChat: Bool {
-        workspace.index.projects.isEmpty && model.schedules.isEmpty && model.trashed.isEmpty &&
+        workspace.index.projects.isEmpty && model.schedules.isEmpty &&
         workspace.page == nil && !model.showSchedules && workspace.filter == .all &&
         model.sessions.allSatisfy { $0.messages.isEmpty && $0.members.isEmpty && !$0.pinned &&
             !$0.titled && !$0.archived && !$0.isWorking && $0.queued.isEmpty && !$0.hasDraft }
@@ -24,7 +25,7 @@ struct Sidebar: View {
                 Spacer()
             } else {
                 VStack(spacing: 2) {
-                    entry("Activity", "waveform.path.ecg", workspace.page == .activity, model.sessions.filter { WorkStatus.state($0) == .waiting }.count) {
+                    entry("Activity", nil, workspace.page == .activity, model.sessions.filter { WorkStatus.state($0) == .waiting }.count) {
                         model.showSchedules = false
                         workspace.page = .activity
                     }
@@ -32,7 +33,7 @@ struct Sidebar: View {
                         workspace.page = nil
                         model.showSchedules = true
                     }
-                }.padding(.horizontal, 8).padding(.top, 6)
+                }.padding(.horizontal, 8).padding(.top, 12)
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 2) {
                         if workspace.filter == .all {
@@ -44,16 +45,10 @@ struct Sidebar: View {
                                     .buttonStyle(.plain).help("Show all chats")
                             }
                             if matches.isEmpty { Text("No chats").font(Fonts.small).padding(8) }
-                            rows(matches)
+                            rows(matches.map { ContinuationTree.Row(session: $0) })
                         }
                     }.padding(.horizontal, 8).padding(.bottom, 12)
                 }.scrollIndicators(.hidden).frame(maxHeight: .infinity)
-                if !model.trashed.isEmpty {
-                    entry("Recently deleted", "trash", workspace.page == .trash, model.trashed.count) {
-                        model.showSchedules = false
-                        workspace.page = .trash
-                    }.padding(.horizontal, 8)
-                }
             }
             UpdateNotice()
             AccountButton()
@@ -61,11 +56,19 @@ struct Sidebar: View {
         .foregroundStyle(Palette.text2)
         .animation(Motion.settle, value: Updates.shared.phase == .none || Updates.shared.hidden)
         .background(Palette.sidebar)
+        .onChange(of: model.selectedId, initial: true) { _, id in
+            guard let id, workspace.index.foldedChats?.isEmpty == false else { return }
+            workspace.index.reveal(id, in: model.sessions)
+        }
         .onAppear {
             monitor.value = NSEvent.addLocalMonitorForEvents(matching: .rightMouseDown) { event in
                 guard !model.showSettings, !model.showSetup, workspace.sheet == nil, FloatingMenu.shared.content == nil,
-                      let id = hovered.value, let s = model.sessions.first(where: { $0.id == id }),
                       let point = FloatingMenu.mouseInWindow else { return event }
+                if searchHover.value {
+                    FloatingMenu.shared.show(at: point) { searchMenu }
+                    return nil
+                }
+                guard let id = hovered.value, let s = model.sessions.first(where: { $0.id == id }) else { return event }
                 openMenu(for: s, at: point)
                 return nil
             }
@@ -79,7 +82,7 @@ struct Sidebar: View {
                 Spacer()
                 Button { model.toggleSidebar() } label: { Image(systemName: "sidebar.left").frame(width: 28, height: 28) }
                     .help("Hide sidebar").accessibilityLabel("Hide sidebar")
-            }.frame(height: 52)
+            }.frame(height: firstChat ? 52 : 40)
             HStack(spacing: 6) {
                 Button { workspace.sheet = .search } label: {
                     HStack(spacing: 8) {
@@ -91,13 +94,7 @@ struct Sidebar: View {
                     .background(Palette.surface, in: RoundedRectangle(cornerRadius: 6))
                     .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Palette.border))
                 }
-                .contextMenu {
-                    Button("Quick actions…") { workspace.sheet = .actions }
-                    Button("New project…") { workspace.sheet = .project(nil) }
-                    Button("Scheduled") { workspace.page = nil; model.showSchedules = true }
-                    Divider()
-                    filters
-                }
+                .onHover { searchHover.value = $0 }
                 Button { workspace.filter = .all; model.newSession() } label: {
                     Image(systemName: "square.and.pencil").foregroundStyle(Palette.text).frame(width: 30, height: 30)
                         .background(firstChat ? .clear : Palette.surface, in: RoundedRectangle(cornerRadius: 6))
@@ -106,22 +103,38 @@ struct Sidebar: View {
         }.padding(.horizontal, 8).buttonStyle(.plain).font(Fonts.panel)
     }
 
-    @ViewBuilder private var filters: some View {
+    private var searchMenu: some View {
+        MenuPanel {
+            MenuItem(icon: "command", title: "Quick actions", key: "⇧⌘P") { FloatingMenu.shared.close(); workspace.sheet = .actions }
+            MenuItem(icon: "folder.badge.plus", title: "New project…") { FloatingMenu.shared.close(); workspace.sheet = .project(nil) }
+            MenuItem(icon: "clock", title: "Scheduled") { FloatingMenu.shared.close(); workspace.page = nil; model.showSchedules = true }
+            MenuDivider()
+            filters { FloatingMenu.shared.close() }
+        }
+    }
+
+    private func filters(close: @escaping () -> Void) -> some View {
         ForEach(ChatFilter.allCases, id: \.self) { item in
-            Button { workspace.filter = item } label: {
-                if item == workspace.filter { Label(item.rawValue, systemImage: "checkmark") }
-                else { Text(item.rawValue) }
+            MenuItem(title: item.rawValue, checked: item == workspace.filter) {
+                close()
+                workspace.filter = item
             }
         }
     }
 
-    private func entry(_ title: String, _ icon: String, _ selected: Bool, _ count: Int, _ action: @escaping () -> Void) -> some View {
+    private func entry(_ title: String, _ icon: String?, _ selected: Bool, _ count: Int, _ action: @escaping () -> Void) -> some View {
         Button(action: action) {
             HStack(spacing: 8) {
-                Image(systemName: icon).frame(width: 14)
+                if let icon { Image(systemName: icon).frame(width: 14) }
                 Text(title)
                 Spacer()
-                if count > 0 { CountBadge(count: count) }
+                if count > 0 {
+                    if title == "Activity" {
+                        Text("\(count)").font(Fonts.smallStrong).foregroundStyle(Palette.amber)
+                            .padding(.horizontal, 8).frame(height: 22)
+                            .background(Palette.amber.opacity(0.12), in: RoundedRectangle(cornerRadius: 6))
+                    } else { CountBadge(count: count) }
+                }
             }.font(Fonts.panel).foregroundStyle(selected ? Palette.text : Palette.text2)
             .padding(.horizontal, 8).frame(height: 30)
             .background(selected ? Palette.surface2 : .clear, in: RoundedRectangle(cornerRadius: 6))
@@ -134,12 +147,11 @@ struct Sidebar: View {
             ChatFilter.all.matches(s) || (!s.archived && (s.titled || s.pinned || !s.members.isEmpty ||
                 workspace.projectID(for: s.id) != nil || s.chatState.continuedFrom != nil))
         }
-        let pins = workspace.ordered(live.filter(\.pinned))
-        let unpinned = live.filter { !$0.pinned }
-        if !pins.isEmpty {
+        let tree = ContinuationTree(live, index: workspace.index)
+        if !tree.pinned.isEmpty {
             heading("Pinned") { EmptyView() }
                 .dropDestination(for: String.self) { list, _ in drop(list, pin: true) }
-            rows(pins)
+            rows(tree.pinned)
         }
         heading("Projects") {
             Button { workspace.sheet = .project(nil) } label: { Image(systemName: "plus").frame(width: 20, height: 20) }
@@ -148,19 +160,20 @@ struct Sidebar: View {
         ForEach(workspace.index.projects) { p in
             projectHeading(p)
             if !p.collapsed {
-                rows(unpinned.filter { workspace.projectID(for: $0.id) == p.id }, nested: true)
+                rows(tree.others.filter { workspace.projectID(for: $0.id) == p.id }, nested: true)
             }
         }
         heading("Recent") {
-            Menu { filters } label: {
-                Image(systemName: "line.3.horizontal.decrease").frame(width: 20)
-            }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
-                .accessibilityLabel("Filter chats").help("Filter chats")
+            ActionPopover(width: 176) {
+                Image(systemName: "line.3.horizontal.decrease").frame(width: 20, height: 20)
+            } content: { close in
+                filters(close: close)
+            }.accessibilityLabel("Filter chats").help("Filter chats")
         }
             .background(target.value == "recent" ? Palette.surface2 : .clear)
             .dropDestination(for: String.self) { list, _ in drop(list) }
                 isTargeted: { target.value = $0 ? "recent" : nil }
-        rows(unpinned.filter { workspace.projectID(for: $0.id) == nil })
+        rows(tree.others.filter { workspace.projectID(for: $0.id) == nil })
     }
 
     private func heading<Content: View>(_ title: String, @ViewBuilder _ trailing: () -> Content) -> some View {
@@ -183,16 +196,24 @@ struct Sidebar: View {
                     Spacer()
                 }.contentShape(Rectangle())
             }.buttonStyle(.plain)
-            Menu {
-                Button("New chat") {
+            let count = model.sessions.filter { !$0.archived && workspace.projectID(for: $0.id) == project.id }.count
+            ActionPopover(width: 254) {
+                Group {
+                    if projectHover.value == project.id { Image(systemName: "ellipsis") }
+                    else { Text("\(count)").font(Fonts.small).foregroundStyle(Palette.text2) }
+                }.frame(width: 22, height: 24)
+            } content: { close in
+                MenuItem(icon: "square.and.pencil", title: "New chat") {
+                    close()
                     let s = model.newSession()
                     workspace.move(s.id, to: project.id)
                 }
-                Button("Rename") { workspace.sheet = .project(project.id) }
-                Button("Remove project and keep chats") { workspace.index.removeProject(project.id) }
-            } label: { Image(systemName: "ellipsis").frame(width: 20) }
-                .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().accessibilityLabel("Project options")
-                .opacity(projectHover.value == project.id ? 1 : 0)
+                MenuItem(icon: "pencil", title: "Rename") { close(); workspace.sheet = .project(project.id) }
+                MenuDivider()
+                MenuItem(icon: "trash", title: "Remove project and keep chats", red: true) {
+                    close(); workspace.index.removeProject(project.id)
+                }
+            }.accessibilityLabel("Project options").help("Project options")
         }.font(Fonts.panel).foregroundStyle(Palette.reading).padding(.horizontal, 8).frame(height: 32)
         .onHover { inside in
             if inside { projectHover.value = project.id }
@@ -203,13 +224,32 @@ struct Sidebar: View {
             isTargeted: { target.value = $0 ? project.id.uuidString : nil }
     }
 
-    private func rows(_ list: [Session], nested: Bool = false) -> some View {
-        ForEach(list) { s in
+    private func rows(_ list: [ContinuationTree.Row], nested: Bool = false) -> some View {
+        ForEach(list) { item in
+            let s = item.session
+            let indent = CGFloat(nested ? 32 : 8) + CGFloat(min(item.depth, 4)) * 14
             SessionRow(session: s, selected: s.id == model.selectedId && !model.showSchedules && workspace.page == nil,
-                       hovered: hovered.value == s.id, nested: nested, renaming: renaming.value == s.id,
+                       hovered: hovered.value == s.id, indent: indent + (item.hasChildren || item.depth > 0 ? 20 : 2),
+                       renaming: renaming.value == s.id,
                        more: { openMenu(for: s, at: $0) },
                        rename: { renaming.value = nil; if let t = $0 { model.rename(s, to: t) } })
                 .onTapGesture { model.select(s) }
+                .overlay(alignment: .leading) {
+                    if item.hasChildren {
+                        let folded = workspace.index.foldedChats?.contains(s.id) == true
+                        Button { workspace.index.toggleChat(s.id) } label: {
+                            Image(systemName: folded ? "chevron.right" : "chevron.down")
+                                .font(.system(size: 10, weight: .medium))
+                                .frame(width: 20, height: 28).contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain).padding(.leading, indent - 3)
+                        .accessibilityLabel((folded ? "Expand " : "Collapse ") + s.title)
+                    } else if item.depth > 0 {
+                        Image(systemName: "arrow.turn.down.right").font(.system(size: 10))
+                            .foregroundStyle(Palette.text3).frame(width: 20).padding(.leading, indent - 3)
+                            .allowsHitTesting(false).accessibilityHidden(true)
+                    }
+                }
                 .onHover { inside in
                     if inside { hovered.value = s.id } else if hovered.value == s.id { hovered.value = nil }
                 }
@@ -243,7 +283,7 @@ struct SessionRow: View {
     let session: Session
     let selected: Bool
     var hovered = false
-    var nested = false
+    var indent: CGFloat = 10
     var renaming = false
     var more: (CGPoint) -> Void = { _ in }
     var rename: (String?) -> Void = { _ in }       // nil = cancelled
@@ -293,7 +333,7 @@ struct SessionRow: View {
                 }
             }
         }
-        .padding(.leading, nested ? 36 : 10).padding(.trailing, 10).frame(height: 32)
+        .padding(.leading, indent).padding(.trailing, 10).frame(height: 32)
         .background(selected ? Palette.surface2 : hovered ? Palette.surface2.opacity(0.5) : .clear, in: RoundedRectangle(cornerRadius: 6))
         .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(renaming ? Palette.accent : .clear))
         .contentShape(Rectangle())
@@ -315,15 +355,31 @@ enum UsagePanel {
 struct AccountButton: View {
     @Environment(Accounts.self) private var accounts
     @AppStorage("profileDisplayName") private var name = UserProfile.displayName
+    @StateObject private var menuToken = Box<UUID?>(nil)
+
     var body: some View {
         GeometryReader { g in
-            Button {
-                let f = g.frame(in: .global)
-                FloatingMenu.shared.show(at: CGPoint(x: f.minX + 8, y: f.minY - 4), upward: true) { AccountMenu() }
-            } label: { label }
-            .buttonStyle(.plain)
+            let frame = g.frame(in: .global)
+            Button { presentMenu(above: frame) } label: { label }
+                .buttonStyle(.plain)
+                .onChange(of: frame) { dismissMenu() }
+                .onDisappear { dismissMenu() }
         }
         .frame(height: 48).padding(.bottom, 12)
+    }
+
+    private func presentMenu(above frame: CGRect) {
+        let menu = FloatingMenu.shared
+        let inset: CGFloat = 8
+        menu.show(at: CGPoint(x: frame.minX + inset, y: frame.minY - 4), upward: true) {
+            AccountMenu(width: frame.width - 2 * inset)
+        }
+        menuToken.value = menu.token
+    }
+
+    private func dismissMenu() {
+        if FloatingMenu.shared.token == menuToken.value { FloatingMenu.shared.close() }
+        menuToken.value = nil
     }
 
     private var label: some View {

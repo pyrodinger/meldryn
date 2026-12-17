@@ -59,7 +59,12 @@ MainActor.assumeIsolated {
     }
 
     let app = AppModel.shared
-    if kit("chat", paid: false) { chatParity() }
+    if kit("chat", paid: false) {
+        chatParity()
+        continuationParity()
+        briefParity()
+        deliveryParity(app)
+    }
     if kit("workspace", paid: false) { workspaceParity() }
     if kit("settings", paid: false) { settingsParity() }
     if kit("report", paid: false) { reportParity() }

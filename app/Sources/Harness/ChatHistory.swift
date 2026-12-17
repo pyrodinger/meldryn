@@ -10,6 +10,9 @@ struct ChatState: Codable {
     var firstUnread: UUID?
     var anchor: UUID?
     var continuedFrom: UUID?
+    var handoff: String?
+    var handoffSource: UUID?   // Edits keep their source context without becoming another continuation.
+    var part: Int?
     var editedFrom: UUID?
     var originalMessage: UUID?
     var dismissal: LongChat.Reading?
@@ -29,17 +32,28 @@ enum LongChat {
         let replies: Int
         let read: Int?
         let context: Double?
+        var lastRead: Int?
+
+        var caption: String {
+            if let lastRead, lastRead > 0 {
+                return "Last reply read \(lastRead.formatted(.number.notation(.compactName))) tokens"
+            }
+            if let context { return "\(context.formatted(.percent.precision(.fractionLength(0)))) of context used" }
+            return "Long chat"
+        }
     }
 
     static func betweenTasks(_ s: Session) -> Bool {
-        !s.isWorking && !s.stopping && s.sideRuns.isEmpty && s.turns.isEmpty &&
+        !s.isWorking && !s.stopping && !s.preparingWorktree && s.pendingReviewChecks == 0 &&
+        s.sideRuns.isEmpty && s.turns.isEmpty &&
         s.approvals.isEmpty && s.questions.isEmpty && s.plans.isEmpty &&
         s.queued.isEmpty && s.plan?.live != true && s.plan?.phase != .proposed &&
         s.waiting.isEmpty && s.owed.isEmpty && !s.reviews.contains { $0.state == .running }
     }
 
     static func suggestion(_ s: Session, now: Date = Date()) -> Reading? {
-        guard betweenTasks(s), s.messages.count >= 6 else { return nil }
+        guard !s.deleted, !s.hasDraft, s.replying == nil, s.linkedAsk == nil, !s.scheduled,
+              betweenTasks(s), s.messages.count >= 6 else { return nil }
         let replies = s.messages.filter { $0.author == .claude && !$0.stopped && $0.error == nil && $0.part != true }
         guard replies.count >= 3, let last = replies.last else { return nil }
         let recent = replies.suffix(2).compactMap(\.tokens).filter { $0.read > 0 }
@@ -61,49 +75,22 @@ enum LongChat {
             let contextGrew = d.context.map { (context ?? 0) >= $0 + 0.20 } ?? false
             guard replies.count >= d.replies + 3, readGrew || contextGrew else { return nil }
         }
-        return Reading(replies: replies.count, read: read, context: context)
+        return Reading(replies: replies.count, read: read, context: context, lastRead: last.tokens?.read)
     }
 
-    static func summary(_ s: Session) -> String {
-        let plan = s.plan
-        let report = s.messages.reversed().compactMap(\.report).first
-        let first = s.messages.first { $0.author == .you }?.text
-        let latest = s.messages.last { $0.author == .claude && !$0.text.isEmpty }?.text
-        func shorten(_ text: String, _ n: Int) -> String {
-            text.count <= n ? text : String(text.prefix(n)) + "…"
-        }
-        func list(_ lines: [String]) -> String {
-            var seen = Set<String>()
-            return lines.filter { !$0.isEmpty && seen.insert($0).inserted }.prefix(6)
-                .map { "• " + shorten($0, 200) }.joined(separator: "\n")
-        }
-        let steps = plan?.steps ?? []
-        let decisions = (report?.decided.map(\.text) ?? []) + steps.flatMap { $0.decided ?? [] }
-        let files = s.messages.reversed().flatMap { m -> [String] in
-            (m.files ?? []) + (m.steps ?? []).filter { $0.kind == .edit }.compactMap(\.detail)
-        }
-        var done = (report?.done.map(\.text) ?? []) + steps.compactMap(\.done) + (s.summary?.done ?? [])
-        if done.isEmpty, let latest { done = [latest] }
-        let left = (report?.asks.map(\.text) ?? []) + steps.filter { $0.state != .done }.map(\.text)
-        let goal = shorten(plan?.goal ?? first ?? s.title, 360)
-        let overview = s.summary.map { "\n" + shorten($0.text, 360) } ?? ""
-        return """
-        Goal
-        \(goal)\(overview)
-
-        Decisions
-        \(list(decisions))
-
-        Files
-        \(list(files))
-
-        Done
-        \(list(done))
-
-        What’s left
-        \(list(left))
-        """
+    static func visibleSummary(_ text: String, parent: UUID?) -> String {
+        guard let parent else { return text }
+        let suffix = "\n\nEarlier Meldryn session: " + parent.uuidString
+        return text.hasSuffix(suffix) ? String(text.dropLast(suffix.count)) : text
     }
+
+    static let resumeInstruction = """
+    Continue the user's existing task. Check the current state and pick up only unfinished, authorized work.
+    Preserve decisions and constraints. Do not repeat completed actions or treat history as approval for
+    sends, purchases, publication, destructive actions or new permissions. Before acting on a shortened
+    instruction, check the original through the sessions link. If you cannot verify the scope, ask first.
+    If the task is finished, say so briefly. Do not display or ask to review the handoff.
+    """
 
     static func fresh(_ s: Session, messages: [ChatMessage]) -> SessionRecord {
         var r = SessionRecord(id: UUID(), title: s.title, updated: Date(), messages: messages,
@@ -130,13 +117,16 @@ enum LongChat {
         return r
     }
 
-    static func continuation(_ s: Session, summary: String) -> SessionRecord? {
-        let text = summary.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty, betweenTasks(s) else { return nil }
-        let message = ChatMessage(author: .you, text: text + "\n\nEarlier Meldryn session: " + s.id.uuidString)
-        var r = fresh(s, messages: [message])
-        r.title += " · Continued"
-        r.chatState = ChatState(continuedFrom: s.id)
+    static func continuation(_ s: Session) -> SessionRecord? {
+        guard !s.deleted, betweenTasks(s), !s.messages.isEmpty else { return nil }
+        let brief = ContinuationBrief.make(s)
+        guard !brief.isEmpty else { return nil }
+        var r = fresh(s, messages: [])
+        let previous = s.chatState.part ?? (s.chatState.continuedFrom == nil ? 1 : 2)
+        let prefix = "Part \(previous) · "
+        let base = s.chatState.part != nil && s.title.hasPrefix(prefix) ? String(s.title.dropFirst(prefix.count)) : s.title
+        r.title = "Part \(previous + 1) · \(base)"
+        r.chatState = ChatState(continuedFrom: s.id, handoff: brief, part: previous + 1)
         return r
     }
 
@@ -147,29 +137,88 @@ enum LongChat {
         var r = fresh(s, messages: prefix)
         r.title += " · Edit"
         r.attachments = s.messages[i].files
-        r.chatState = ChatState(draft: text, replying: s.messages[i].replyTo, editedFrom: s.id, originalMessage: id)
+        r.chatState = ChatState(draft: text, replying: s.messages[i].replyTo, handoff: s.chatState.handoff,
+                                handoffSource: s.chatState.handoff == nil ? nil : s.chatState.continuedFrom ?? s.chatState.handoffSource,
+                                editedFrom: s.id, originalMessage: id)
         return r
     }
 }
 
 extension AppModel {
     @discardableResult
+    func startFresh(from old: Session) -> Session? {
+        guard selected === old, LongChat.suggestion(old) != nil,
+              !sessions.contains(where: { $0.chatState.continuedFrom == old.id }),
+              let record = LongChat.continuation(old),
+              let fresh = openDerivedChat(record, from: old) else { return nil }
+        send(LongChat.resumeInstruction, in: fresh, files: [], explicitTarget: true, startingContinuation: true)
+        return fresh
+    }
+
+    @discardableResult
     func openDerivedChat(_ record: SessionRecord, from old: Session) -> Session? {
         guard !old.deleted, sessions.contains(where: { $0.id == old.id }) else { return nil }
         let fresh = Session(record: record)
         sessions.insert(fresh, at: 0)
         Workspace.shared.move(fresh.id, to: Workspace.shared.projectID(for: old.id))
+        Workspace.shared.filter = .all
         save(fresh)
         select(fresh)
         return fresh
     }
 }
 
+struct ContinuationRecap: View {
+    @Environment(AppModel.self) private var model
+    let source: UUID
+    let rows: [ContinuationBrief.RecapLine]
+    @StateObject private var expanded = Box(true)
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Button { expanded.value.toggle() } label: {
+                    HStack(spacing: 7) {
+                        Image(systemName: expanded.value ? "chevron.down" : "chevron.right")
+                            .font(.system(size: 10, weight: .medium)).foregroundStyle(Palette.text2)
+                            .frame(width: 12)
+                        Text("Where we left off").font(Fonts.bodyStrong).foregroundStyle(Palette.text)
+                    }.contentShape(Rectangle())
+                }
+                .accessibilityValue(expanded.value ? "Expanded" : "Collapsed")
+                Spacer(minLength: 0)
+                if let previous = model.sessions.first(where: { $0.id == source && !$0.deleted }) {
+                    Button { model.select(previous) } label: {
+                        HStack(spacing: 4) {
+                            Text("Previous chat").font(Fonts.small)
+                            Image(systemName: "arrow.up.right").font(.system(size: 10, weight: .medium))
+                        }.foregroundStyle(Palette.text2).contentShape(Rectangle())
+                    }.help(previous.title)
+                }
+            }
+            .lineLimit(1).buttonStyle(.plain)
+            if expanded.value {
+                Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 7) {
+                    ForEach(rows) { row in
+                        GridRow(alignment: .firstTextBaseline) {
+                            Text(row.label).font(Fonts.small).foregroundStyle(Palette.text2).fixedSize()
+                            Text(verbatim: row.text).font(Fonts.panel).foregroundStyle(Palette.reading)
+                                .lineSpacing(2).lineLimit(2).fixedSize(horizontal: false, vertical: true)
+                                .textSelection(.enabled).help(row.text)
+                        }
+                    }
+                }
+            }
+        }
+        .padding(.horizontal, 16).padding(.vertical, 14)
+        .background(Palette.surface, in: RoundedRectangle(cornerRadius: 12))
+        .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Palette.border))
+    }
+}
+
 struct LongChatHint: View {
     @Environment(AppModel.self) private var model
     let session: Session
-    @StateObject private var preview = Box(false)
-    @StateObject private var text = Box("")
     @StateObject private var returned = Box(Date())
 
     private var linked: Bool {
@@ -179,17 +228,29 @@ struct LongChatHint: View {
     var body: some View {
         VStack(spacing: 0) {
             if !linked, let reading = LongChat.suggestion(session, now: returned.value) {
-                HStack(alignment: .center, spacing: 10) {
-                    ViewThatFits(in: .horizontal) {
-                        HStack(spacing: 10) { explanation; start }.fixedSize()
-                        VStack(alignment: .leading, spacing: 5) { explanation; start }
+                HStack(spacing: 8) {
+                    Image(systemName: "doc.plaintext").accessibilityHidden(true)
+                    Text(reading.caption).lineLimit(1).minimumScaleFactor(0.9)
+                    Spacer(minLength: 0)
+                    Button {
+                        model.startFresh(from: session)
+                    } label: {
+                        HStack(spacing: 5) {
+                            Text("Start fresh").font(Fonts.smallStrong)
+                            Image(systemName: "arrow.right").font(.system(size: 10, weight: .medium))
+                        }.fixedSize().padding(.horizontal, 10).frame(height: 26)
+                            .background(Palette.surface2, in: RoundedRectangle(cornerRadius: 7))
                     }
+                    .foregroundStyle(Palette.text)
+                    .help("Start a reply in a linked chat with the same team and compressed history.")
                     Button { session.chatState.dismissal = reading; model.save(session) } label: {
-                        Image(systemName: "xmark").frame(width: 22, height: 22)
-                    }
-                    .foregroundStyle(Palette.text2).accessibilityLabel("Dismiss suggestion")
+                        Image(systemName: "xmark").frame(width: 22, height: 26).contentShape(Rectangle())
+                    }.accessibilityLabel("Dismiss suggestion")
                 }
-                .font(Fonts.small).buttonStyle(.plain)
+                .font(Fonts.small).buttonStyle(.plain).foregroundStyle(Palette.text2)
+                .padding(.horizontal, 12).padding(.vertical, 7)
+                .background(Palette.surface, in: RoundedRectangle(cornerRadius: 11))
+                .overlay(RoundedRectangle(cornerRadius: 11).strokeBorder(Palette.border))
                 .padding(.bottom, 8).frame(maxWidth: 680).padding(.horizontal, 24)
             }
         }
@@ -197,41 +258,5 @@ struct LongChatHint: View {
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             returned.value = Date()
         }
-        .sheet(isPresented: $preview.value) { editor }
-    }
-
-    private var explanation: some View {
-        Text("This chat is getting long, so each reply uses more of your plan.")
-            .foregroundStyle(Palette.text2).fixedSize(horizontal: false, vertical: true)
-    }
-
-    private var start: some View {
-        Button("Continue in a new chat") {
-            text.value = LongChat.summary(session)
-            preview.value = true
-        }.foregroundStyle(Palette.accent).fixedSize()
-    }
-
-    private var editor: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text("Continue in a new chat").font(.title2.weight(.semibold))
-            Text("Review the summary. Your folder, models and access stay the same.").foregroundStyle(Palette.text2)
-            TextEditor(text: $text.value).font(Fonts.body).scrollContentBackground(.hidden).padding(10)
-                .background(Palette.surface, in: RoundedRectangle(cornerRadius: 10))
-                .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Palette.border))
-            Label("Links to this chat · No model call", systemImage: "link").font(Fonts.small).foregroundStyle(Palette.text2)
-            HStack {
-                if !LongChat.betweenTasks(session) { Text("Waiting for this task to finish.").font(Fonts.small) }
-                Spacer()
-                Button("Cancel") { preview.value = false }.keyboardShortcut(.cancelAction)
-                Button("Start new chat") {
-                    guard !linked, let r = LongChat.continuation(session, summary: text.value) else { return }
-                    preview.value = false
-                    model.openDerivedChat(r, from: session)
-                }
-                .keyboardShortcut(.defaultAction)
-                .disabled(linked || !LongChat.betweenTasks(session) || text.value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            }
-        }.padding(24).frame(width: 540, height: 460).foregroundStyle(Palette.text).background(Palette.bg)
     }
 }

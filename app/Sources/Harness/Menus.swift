@@ -80,18 +80,35 @@ struct SessionMenu: View {
     let rename: () -> Void
     @StateObject private var confirming = Box(false)
 
+    @MainActor private var warning: String {
+        var text = "This chat will be deleted forever."
+        if model.schedules.contains(where: { $0.chat == session.id || $0.reminderChat == session.id }) {
+            text += " Its reminders and check-ins will be removed."
+        }
+        if Terminals.sets[session.id]?.tabs.contains(where: { !$0.exited }) == true {
+            text += " Its terminals will close."
+        }
+        return text + " Project files stay in place."
+    }
+
     var body: some View {
         if confirming.value {
             VStack(alignment: .leading, spacing: 12) {
                 Text("Delete “\(session.title)”?").font(Fonts.smallStrong).foregroundStyle(Palette.text)
                     .fixedSize(horizontal: false, vertical: true)
-                Text("You can restore it from Recently deleted. Files stay in place.")
+                Text(warning)
                     .font(Fonts.small).foregroundStyle(Palette.text2).fixedSize(horizontal: false, vertical: true)
                 HStack(spacing: 8) {
                     Spacer()
                     SecondaryButton(label: "Cancel") { FloatingMenu.shared.close() }
-                    DangerButton(label: "Delete") { FloatingMenu.shared.close(); model.trash(session) }
-                        .keyboardShortcut(.return, modifiers: [])
+                    DangerButton(label: "Delete forever") {
+                        FloatingMenu.shared.close()
+                        guard model.canDelete(session) else {
+                            model.banner = "Stop the running work before deleting this chat."
+                            return
+                        }
+                        model.delete(session)
+                    }
                 }
             }
             .padding(.horizontal, 16).padding(.vertical, 12)
@@ -118,7 +135,7 @@ struct SessionMenu: View {
                 MenuItem(icon: "doc.on.doc", title: "Copy as Markdown") { close(); model.copyMarkdown(session) }
                 MenuDivider()
                 MenuItem(icon: session.archived ? "tray.and.arrow.up" : "archivebox", title: session.archived ? "Unarchive" : "Archive") { close(); model.toggleArchive(session) }
-                MenuItem(icon: "trash", title: "Delete…", enabled: !session.isWorking && session.sideRuns.isEmpty && !session.needsYou, red: true) { confirming.value = true }
+                MenuItem(icon: "trash", title: "Delete…", enabled: model.canDelete(session), red: true) { confirming.value = true }
             }
         }
     }
@@ -128,20 +145,24 @@ struct AccountMenu: View {
     @Environment(Accounts.self) private var accounts
     @Environment(AppModel.self) private var model
     @AppStorage("profileDisplayName") private var name = UserProfile.displayName
+    @StateObject private var confirmingLogout = Box(false)
+    let width: CGFloat
 
     var body: some View {
         let signedIn = accounts.connected
         let measured = signedIn.filter { UsagePanel.tightest(model.usage(for: $0)) != nil }
-        MenuPanel(width: 320) {
-            VStack(spacing: 0) {
-                Button { close(); model.openSettings("profile") } label: {
-                    HStack(spacing: 10) {
-                        ProfileAvatar(size: 32)
+        MenuPanel(width: width) {
+            if confirmingLogout.value, !signedIn.isEmpty {
+                logoutConfirmation(signedIn)
+            } else {
+                Button { model.openSettings("profile") } label: {
+                    HStack(spacing: 8) {
+                        ProfileAvatar(size: 28)
                         Text(name).font(Fonts.bodyStrong).lineLimit(1)
-                        Spacer()
-                        Image(systemName: "pencil").font(.system(size: 13)).foregroundStyle(Palette.text2)
+                        Spacer(minLength: 4)
+                        Image(systemName: "pencil").font(.system(size: 12)).foregroundStyle(Palette.text2)
                     }
-                    .padding(.horizontal, 10).frame(height: 48)
+                    .padding(.horizontal, 8).frame(height: 42)
                     .foregroundStyle(Palette.text).contentShape(Rectangle())
                 }.buttonStyle(.plain).help("Edit profile")
                 MenuDivider()
@@ -152,35 +173,63 @@ struct AccountMenu: View {
                         Text("Plan left")
                     }
                     .font(Fonts.small).foregroundStyle(Palette.text2)
-                    .padding(.horizontal, 10).frame(height: 30)
-                    ForEach(measured, id: \.self) { provider in
-                        Button { close(); model.openSettings("accounts") } label: {
-                            HStack(spacing: 10) {
-                                Avatar(provider: provider, size: 24)
-                                Text(provider.name).font(Fonts.panel).foregroundStyle(Palette.text)
-                                Spacer(minLength: 4)
-                                PlanRemaining(usage: model.usage(for: provider), width: 56)
-                            }
-                            .padding(.horizontal, 10).frame(height: 42).contentShape(Rectangle())
-                        }.buttonStyle(.plain).help("Manage \(provider.name)")
+                    .padding(.horizontal, 8).frame(height: 24)
+                    ViewThatFits(in: .horizontal) {
+                        usageRows(measured, bar: 56)
+                        usageRows(measured, bar: 28)
+                        usageRows(measured, bar: 0)
+                        usageRows(measured, bar: 0, icons: false)
                     }
                     MenuDivider()
                 }
-                if !signedIn.isEmpty {
-                    MenuItem(icon: "person", title: "Manage accounts") { close(); model.openSettings("accounts") }
-                        .frame(height: 40)
-                } else {
-                    MenuItem(icon: "person", title: "Add account…") {
+                if signedIn.isEmpty {
+                    MenuItem(icon: "person.badge.plus", title: "Add account…") {
                         close()
                         accounts.addingAccount = true
                         model.showSetup = true
-                    }.frame(height: 40)
+                    }
                 }
-                MenuItem(icon: "text.alignleft", title: "Settings", key: "⌘,") { close(); model.openSettings() }
-                    .frame(height: 40)
-                MenuDivider()
-                MenuItem(title: "Quit Meldryn", key: "⌘Q") { NSApp.terminate(nil) }.frame(height: 40)
-            }.padding(6)
+                MenuItem(icon: "gearshape", title: "Settings", key: "⌘,") { model.openSettings() }
+                if !signedIn.isEmpty {
+                    MenuItem(icon: "rectangle.portrait.and.arrow.right", title: "Log out") {
+                        confirmingLogout.value = true
+                    }
+                }
+            }
         }
+        .onChange(of: accounts.byProvider) { confirmingLogout.value = false }
+    }
+
+    private func usageRows(_ providers: [Provider], bar: CGFloat, icons: Bool = true) -> some View {
+        VStack(spacing: 0) {
+            ForEach(providers, id: \.self) { provider in
+                Button { model.openSettings("accounts") } label: {
+                    HStack(spacing: 6) {
+                        if icons { Avatar(provider: provider, size: 20) }
+                        Text(provider.name).font(Fonts.panel).foregroundStyle(Palette.text).fixedSize()
+                        Spacer(minLength: 0)
+                        PlanRemaining(usage: model.usage(for: provider), width: bar)
+                    }
+                    .padding(.horizontal, 8).frame(height: 36).contentShape(Rectangle())
+                }.buttonStyle(.plain).help("Manage \(provider.name)")
+            }
+        }
+    }
+
+    private func logoutConfirmation(_ providers: [Provider]) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(providers.count == 1 ? "Log out?" : "Log out of all accounts?")
+                .font(Fonts.smallStrong).foregroundStyle(Palette.text)
+            Text("This also signs you out of \(providers.map(\.tool).formatted()) in Terminal. Your chats stay on this Mac.")
+                .font(Fonts.small).foregroundStyle(Palette.text2).fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: 8) {
+                Spacer(minLength: 0)
+                SecondaryButton(label: "Cancel") { confirmingLogout.value = false }
+                DangerButton(label: "Log out") {
+                    close()
+                    for provider in providers { accounts.signOut(provider) }
+                }
+            }
+        }.padding(8)
     }
 }

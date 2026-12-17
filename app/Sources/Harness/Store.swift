@@ -25,11 +25,32 @@ final class Store {
         }
     }
 
-    func remove(_ url: URL) {
+    func remove(_ url: URL, includingDamaged: Bool = false) {
         Self.queue.async { [self] in
-            waiting[url] = nil
-            try? FileManager.default.removeItem(at: url)
-            try? FileManager.default.removeItem(at: Self.backup(of: url))
+            let backup = Self.backup(of: url)
+            var files = [url, backup, backup.appendingPathExtension("new")]
+            var failed = false
+            if includingDamaged {
+                let damaged = url.deletingLastPathComponent().appendingPathComponent("Damaged")
+                do {
+                    let entries = try FileManager.default.contentsOfDirectory(at: damaged, includingPropertiesForKeys: nil)
+                    files += entries.filter {
+                        let parts = $0.lastPathComponent.split(separator: "-", maxSplits: 1)
+                        return parts.count == 2 && Int(parts[0]) != nil && parts[1] == url.lastPathComponent
+                    }
+                } catch let error as CocoaError {
+                    failed = error.code != .fileReadNoSuchFile && error.code != .fileNoSuchFile
+                } catch { failed = true }
+            }
+            for file in files {
+                waiting[file] = nil
+                if unlink(file.path) != 0 && errno != ENOENT { failed = true }
+            }
+            if failed {
+                DispatchQueue.main.async { [self] in
+                    recovered = "Meldryn couldn’t delete every copy of “\(url.lastPathComponent)”. Check your storage permissions."
+                }
+            }
         }
     }
 

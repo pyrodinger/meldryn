@@ -3,38 +3,38 @@ import SwiftUI
 struct LinkedChats: View {
     @Environment(AppModel.self) private var model
     let session: Session
+    let close: () -> Void
 
     var body: some View {
         let state = session.chatState
         let original = model.sessions.first { $0.id == (state.continuedFrom ?? state.editedFrom) }
         let next = model.sessions.filter { $0.chatState.continuedFrom == session.id || $0.chatState.editedFrom == session.id }
         if original != nil || !next.isEmpty {
-            HStack(spacing: 12) {
-                if let original {
-                    Button {
-                        original.jumpTarget = state.originalMessage
-                        model.select(original)
-                    } label: {
-                        Label(state.editedFrom == nil ? "Previous chat" : "Original version", systemImage: "arrow.uturn.backward")
-                    }.help(original.title)
-                }
-                Spacer(minLength: 4)
-                if let fresh = next.first, next.count == 1 {
-                    Button { model.select(fresh) } label: {
-                        Label(fresh.chatState.editedFrom == nil ? "Continued chat" : "Edited version", systemImage: "arrow.forward")
-                    }.help(fresh.title)
-                } else if !next.isEmpty {
-                    Menu("Versions (\(next.count))") {
-                        ForEach(next) { chat in
-                            Button(chat.title + " · " + chat.updated.formatted(date: .abbreviated, time: .shortened)) {
-                                model.select(chat)
-                            }
-                        }
-                    }.menuStyle(.borderlessButton).fixedSize()
-                }
+            MenuDivider()
+            if let original {
+                MenuItem(icon: "arrow.uturn.backward", title: state.editedFrom == nil ? "Previous chat" : "Original version") {
+                    close()
+                    original.jumpTarget = state.originalMessage
+                    model.select(original)
+                }.help(original.title)
             }
-            .buttonStyle(.plain).font(Fonts.small).foregroundStyle(Palette.text2)
-            .frame(maxWidth: 680).padding(.horizontal, 24).padding(.top, 8)
+            if let fresh = next.first, next.count == 1 {
+                MenuItem(icon: "arrow.forward", title: fresh.chatState.editedFrom == nil ? "Continued chat" : "Edited version") {
+                    close()
+                    model.select(fresh)
+                }.help(fresh.title)
+            } else if !next.isEmpty {
+                ScrollView {
+                    VStack(spacing: 0) {
+                        ForEach(next) { chat in
+                            MenuItem(icon: "arrow.forward", title: chat.title, subtitle: chat.updated.formatted(date: .abbreviated, time: .shortened)) {
+                                close()
+                                model.select(chat)
+                            }.lineLimit(1)
+                        }
+                    }
+                }.frame(height: min(CGFloat(next.count) * 50, 150))
+            }
         }
     }
 }
@@ -48,15 +48,15 @@ struct EditChatPrompt: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("Edit in a new branch").font(.title2.weight(.semibold))
+            Text("Edit in a new chat").font(Fonts.title)
             Text("The original chat and its later replies stay here. Review the draft before sending.")
                 .font(Fonts.body).foregroundStyle(Palette.text2)
             TextEditor(text: $text.value).font(Fonts.body).scrollContentBackground(.hidden)
                 .padding(10).background(Palette.surface, in: RoundedRectangle(cornerRadius: 10))
             HStack {
                 Spacer()
-                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
-                Button("Open draft") {
+                GhostButton(label: "Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+                PrimaryButton(label: "Open draft") {
                     guard let r = LongChat.edited(session, before: message.id, text: text.value) else { return }
                     dismiss()
                     model.openDerivedChat(r, from: session)
@@ -75,7 +75,6 @@ struct ChatIndex: View {
     let jump: (UUID) -> Void
     @StateObject private var tab = Box(0)
     @StateObject private var filter = Box("")
-    @Environment(\.dismiss) private var dismiss
 
     private var rows: [ChatMessage] {
         session.messages.filter { m in
@@ -88,15 +87,24 @@ struct ChatIndex: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Picker("Go to", selection: $tab.value) {
-                    Text("Bookmarks").tag(0)
-                    Text("Prompts").tag(1)
-                    if session.messages.contains(where: { $0.report != nil }) { Text("Reports").tag(2) }
-                }.pickerStyle(.segmented).labelsHidden()
-                Button { dismiss() } label: { Image(systemName: "xmark") }
-                    .buttonStyle(.plain).accessibilityLabel("Close").keyboardShortcut(.cancelAction)
+                Text("Bookmarks").font(Fonts.bodyStrong)
+                Spacer()
+                Button { session.showBookmarks = false } label: {
+                    Image(systemName: "xmark").font(Fonts.smallStrong).foregroundStyle(Palette.text2).frame(width: 24, height: 24)
+                }.buttonStyle(.plain).accessibilityLabel("Close bookmarks").keyboardShortcut(.cancelAction)
             }
-            TextField("Filter", text: $filter.value).textFieldStyle(.roundedBorder)
+            Text(session.title).font(Fonts.small).foregroundStyle(Palette.text2).lineLimit(1)
+            HStack {
+                let reports = session.messages.contains(where: { $0.report != nil })
+                ChoiceTabs(options: [("Saved", 0), ("Prompts", 1)] + (reports ? [("Reports", 2)] : []),
+                           selected: tab.value) { tab.value = $0 }
+            }
+            HStack(spacing: 8) {
+                Image(systemName: "magnifyingglass").foregroundStyle(Palette.text2)
+                TextField("Filter", text: $filter.value).textFieldStyle(.plain).font(Fonts.panel)
+            }.padding(.horizontal, 12).frame(height: 34)
+                .background(Palette.surface, in: RoundedRectangle(cornerRadius: 8))
+                .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Palette.border))
             let items = rows
             if items.isEmpty {
                 Text(tab.value == 0 && session.bookmarks.isEmpty ? "Right-click a message to bookmark it." : "No matches")
@@ -105,12 +113,17 @@ struct ChatIndex: View {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 8) {
                         ForEach(items) { m in
-                            Button { dismiss(); jump(m.id) } label: {
+                            Button { jump(m.id) } label: {
                                 VStack(alignment: .leading, spacing: 4) {
-                                    Text((m.author == .you ? "You" : m.agent) + " · " + m.date.formatted(date: .abbreviated, time: .shortened))
-                                        .font(Fonts.small).foregroundStyle(Palette.text2)
+                                    Text(m.author == .you ? "You" : m.agent)
+                                        .font(Fonts.smallStrong).foregroundStyle(Palette.text2)
                                     Text(m.text.isEmpty ? (m.report == nil ? "Attachment" : "Team report") : m.text)
-                                        .lineLimit(2).font(Fonts.body)
+                                        .lineLimit(3).font(Fonts.panel)
+                                    HStack {
+                                        Text(m.date.formatted(date: .abbreviated, time: .shortened)).foregroundStyle(Palette.text2)
+                                        Spacer()
+                                        Text("Jump").foregroundStyle(Palette.accent)
+                                    }.font(Fonts.small).padding(.top, 4)
                                 }
                                 .frame(maxWidth: .infinity, alignment: .leading)
                                 .padding(10).background(Palette.surface, in: RoundedRectangle(cornerRadius: 8))
@@ -120,7 +133,7 @@ struct ChatIndex: View {
                 }
             }
         }
-        .padding(18).frame(width: 370, height: 380).foregroundStyle(Palette.text).background(Palette.bg)
+        .padding(16).frame(maxHeight: .infinity, alignment: .topLeading).foregroundStyle(Palette.text).background(Palette.bg)
     }
 }
 

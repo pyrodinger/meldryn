@@ -229,8 +229,12 @@ extension AppModel {
     /// A new chat in its own worktree, starting from the files before the latest agent turn, that tries
     /// the last request again with another model.
     func tryAnotherWay(_ s: Session, with modelId: String, done: @escaping (String?) -> Void) {
+        guard !s.deleted, !s.preparingWorktree else { done("This chat is unavailable."); return }
         guard let root = s.gitRoot ?? Git.root(of: s.folder), !root.isEmpty else { done("Worktrees need a git repository."); return }
-        let request = s.messages.last { $0.author == .you }?.forModel ?? ""
+        s.preparingWorktree = true
+        let access = s.access
+        let request = s.messages.last { $0.author == .you }?.forModel
+            ?? (s.chatState.handoff == nil ? "" : LongChat.resumeInstruction)
         let base = s.checkpoints.last(where: \.beforeAgent)?.commit
         let rel = s.folder.standardizedFileURL.path.hasPrefix(root + "/") ? String(s.folder.standardizedFileURL.path.dropFirst(root.count + 1)) : ""
         let tag = String(UUID().uuidString.prefix(4)).lowercased()
@@ -242,9 +246,15 @@ extension AppModel {
             // No checkpoint yet: start from the files as they are now.
             let start = base ?? Git.snapshot(root, message: "Harness: start of \(branch)")?.commit
             guard let start, Git.run(["worktree", "add", "-q", "-b", branch, dir, start], in: root) != nil else {
-                DispatchQueue.main.async { done("Git couldn't make the worktree.") }; return
+                DispatchQueue.main.async {
+                    s.preparingWorktree = false
+                    done("Git couldn't make the worktree.")
+                }
+                return
             }
             DispatchQueue.main.async {
+                s.preparingWorktree = false
+                guard !s.deleted else { done("The chat was deleted."); return }
                 let folder = rel.isEmpty ? dir : dir + "/" + rel
                 let n = Session(record: SessionRecord(id: UUID(), title: s.title + " · try " + ModelChoice.short(modelId), updated: Date(),
                                                       messages: s.messages.filter { $0.author != .notice }, claudeSessionId: nil, model: modelId,
@@ -252,7 +262,11 @@ extension AppModel {
                                                       folder: folder, unread: false))
                 n.worktree = Worktree(path: dir, branch: branch, repo: root, base: start)
                 n.gitRoot = dir
-                n.access = s.access == .plan ? .acceptEdits : s.access
+                n.access = access
+                if let handoff = s.chatState.handoff {
+                    n.chatState.handoff = handoff
+                    n.chatState.handoffSource = s.chatState.continuedFrom ?? s.chatState.handoffSource
+                }
                 n.carryOver = true
                 n.messages.append(ChatMessage(author: .notice, text: "Working in a separate worktree (\(branch)). Your folder isn’t touched."))
                 self.sessions.insert(n, at: 0)

@@ -88,6 +88,8 @@ enum MemoryImport {
 }
 
 struct MemoryImportView: View {
+    let tabs: AnyView
+    let add: () -> Void
     private enum Stage { case idle, select, edit, paste }
     @StateObject private var stage = Box(Stage.idle)
     @StateObject private var source = Box("")
@@ -108,10 +110,16 @@ struct MemoryImportView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 6) {
-                ForEach(accounts.connected, id: \.self) { Avatar(provider: $0, size: 20) }
+                tabs
+                Spacer(minLength: 0)
+                if stage.value == .idle {
+                    SecondaryButton(label: "Add a memory", action: add)
+                    PrimaryButton(label: "Import file…", action: choose)
+                } else { GhostButton(label: "Cancel", action: reset) }
+            }
+            HStack(spacing: 6) {
+                ForEach(accounts.connected, id: \.self) { Avatar(provider: $0, size: 24) }
                 Text("Shared with every model across chats").foregroundStyle(Palette.text2)
-                Spacer()
-                if stage.value != .idle { GhostButton(label: "Cancel", action: reset) }
             }
             if let error = issue.value { Text(error).foregroundStyle(Palette.red) }
             if !saved.value.isEmpty {
@@ -121,14 +129,14 @@ struct MemoryImportView: View {
                     Button("Undo") {
                         memory.undoImport(saved.value)
                         saved.value = []
-                    }
+                    }.buttonStyle(QuietActionStyle())
                 }
             }
             switch stage.value {
             case .idle: dropArea
             case .select, .edit: review
             case .paste:
-                TextEditor(text: $pasted.value).frame(height: 120).padding(8).background(Palette.surface)
+                TextEditor(text: $pasted.value).scrollContentBackground(.hidden).font(Fonts.body).frame(height: 120).padding(8).background(Palette.surface)
                 SecondaryButton(label: "Preview") { preview(pasted.value, name: "Pasted text", markdown: true) }
             }
         }.font(Fonts.small)
@@ -137,13 +145,13 @@ struct MemoryImportView: View {
     private var dropArea: some View {
         VStack(spacing: 8) {
             Text(target.value ? "Drop to preview" : "Drop a file here").font(Fonts.bodyStrong)
-            Text("Markdown or plain text · Up to 1 MB").foregroundStyle(Palette.text2)
+            Text("Markdown (.md, .markdown) or plain text (.txt) · Up to 1 MB").foregroundStyle(Palette.text2)
             HStack {
-                SecondaryButton(label: "Choose file…", icon: "doc", action: choose)
+                SecondaryButton(label: "Choose file…", action: choose)
                 GhostButton(label: "Paste text…") { reset(); stage.value = .paste }
             }
         }
-        .frame(maxWidth: .infinity).padding(16)
+        .frame(maxWidth: .infinity, minHeight: 130)
         .background(target.value ? Palette.accentSoft : Palette.surface, in: RoundedRectangle(cornerRadius: 12))
         .overlay(RoundedRectangle(cornerRadius: 12).stroke(target.value ? Palette.accent : Palette.borderStrong,
                                                           style: StrokeStyle(lineWidth: 1, dash: [6, 4])))
@@ -163,9 +171,9 @@ struct MemoryImportView: View {
                     HStack {
                         Text(entry.title).font(Fonts.smallStrong).lineLimit(1)
                         Spacer()
-                        Button("Remove") { entry.selected = false; if selection.isEmpty { stage.value = .select } }
+                        Button("Remove") { entry.selected = false; if selection.isEmpty { stage.value = .select } }.buttonStyle(QuietActionStyle())
                     }
-                    TextEditor(text: $entry.text).font(Fonts.body).frame(height: 88)
+                    TextEditor(text: $entry.text).scrollContentBackground(.hidden).font(Fonts.body).frame(height: 88)
                         .padding(6).background(Palette.surface, in: RoundedRectangle(cornerRadius: 8))
                     if !MemoryImport.valid(entry.text) { Text("Enter 1–4,000 characters without control tags.").foregroundStyle(Palette.red) }
                 } else if stage.value == .select {
@@ -176,7 +184,7 @@ struct MemoryImportView: View {
                         }
                         Spacer()
                         if entry.duplicate { Text("Already listed").foregroundStyle(Palette.text2) }
-                        else { Toggle(entry.title, isOn: $entry.selected).labelsHidden().toggleStyle(.switch) }
+                        else { Switch(on: $entry.selected).accessibilityLabel(entry.title) }
                     }.padding(12).background(Palette.surface, in: RoundedRectangle(cornerRadius: 8))
                 }
             }

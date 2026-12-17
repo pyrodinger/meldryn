@@ -245,18 +245,22 @@ struct SetupView: View {
                 }
                 Spacer()
                 if let provider = chosen.value {
-                    Menu {
-                        ForEach(ModelPreferences.options(provider)) { item in
-                            Button { choices.value[provider] = item.id } label: {
-                                if selection(provider) == item.id { Label(item.name, systemImage: "checkmark") }
-                                else { Text(item.name) }
-                            }
-                        }
-                    } label: {
+                    ActionPopover(width: 250) {
                         Text("Change model").font(Fonts.smallStrong).foregroundStyle(Palette.text2)
-                            .padding(.horizontal, 4).frame(height: 28).contentShape(Rectangle())
+                            .padding(.horizontal, 4).frame(height: 28)
+                    } content: { close in
+                        let items = ModelPreferences.options(provider)
+                        ScrollView {
+                            VStack(spacing: 0) {
+                                ForEach(items) { item in
+                                    MenuItem(title: item.name, checked: selection(provider) == item.id) {
+                                        choices.value[provider] = item.id
+                                        close()
+                                    }
+                                }
+                            }
+                        }.frame(height: min(CGFloat(items.count) * 34, 320))
                     }
-                    .menuStyle(.button).menuIndicator(.hidden).buttonStyle(.plain).fixedSize()
                 }
             }
             Toggle("Start new chats with the last model used", isOn: $last.value)

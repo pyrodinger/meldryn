@@ -19,6 +19,7 @@ extension ModelChoice {
 
     static func short(_ id: String) -> String {
         if Provider.of(id) == .claude, let known = versions[id] { return known }
+        if id.hasPrefix("claude-") { return displayName(id, fallback: id) }
         return short(named: displayName(nil, fallback: id))
     }
 
@@ -75,10 +76,15 @@ struct Spoken<Content: View>: View {
         HStack(alignment: .top, spacing: 12) {
             Avatar(provider: provider, size: 24)
             VStack(alignment: .leading, spacing: 6) {
-                Text(ModelName.split(name).0).font(Fonts.bodyStrong).foregroundStyle(provider.tint)
-                    .frame(height: 24)
-                    .help([name, role, date?.formatted(date: .omitted, time: .shortened) ?? ""].filter { !$0.isEmpty }.joined(separator: " · "))
-                    .accessibilityLabel(name).accessibilityValue(role)
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    ModelName(name: name, provider: provider, size: 14)
+                    if !role.isEmpty {
+                        Text(role).font(Fonts.small).foregroundStyle(Palette.text2).lineLimit(1)
+                    }
+                }
+                .frame(height: 24)
+                .help([name, role, date?.formatted(date: .omitted, time: .shortened) ?? ""].filter { !$0.isEmpty }.joined(separator: " · "))
+                .accessibilityElement(children: .combine)
                 content()
             }
             .frame(maxWidth: .infinity, alignment: .leading)

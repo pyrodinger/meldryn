@@ -397,40 +397,81 @@ struct ScheduleCard: View {
 struct SchedulesView: View {
     @Environment(AppModel.self) private var model
 
+    @StateObject private var selection = Box<UUID?>(nil)
+    @StateObject private var hover = Box<UUID?>(nil)
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 12) {
-                Image(systemName: "clock").font(.system(size: 16)).foregroundStyle(Palette.text2)
-                Text("Scheduled").font(Fonts.title).foregroundStyle(Palette.text)
-                Spacer()
-                PrimaryButton(label: "New task", icon: "plus") {
-                    model.editing = ScheduledTask(title: "", prompt: "", next: Date().addingTimeInterval(3600), model: model.defaultModel)
+        let tasks = model.schedules.sorted { $0.effectiveNext < $1.effectiveNext }
+        GeometryReader { geo in
+            let margin: CGFloat = geo.size.width < 860 ? 24 : 55
+            VStack(alignment: .leading, spacing: 18) {
+                HStack {
+                    Text("Scheduled").font(.custom("Geist", size: 22).weight(.semibold))
+                    Spacer()
+                    PrimaryButton(label: "New task") {
+                        model.editing = ScheduledTask(title: "", prompt: "", next: Date().addingTimeInterval(3600), model: model.defaultModel)
+                    }.disabled(model.editing != nil)
                 }
-            }
-            .padding(.horizontal, 24).frame(height: 64)
-            .overlay(alignment: .bottom) { Rectangle().fill(Palette.border).frame(height: 1) }
-            ScrollView {
-                VStack(alignment: .leading, spacing: 12) {
-                    RunWhenClosedRow()
-                    RemovedScheduleNotice()
-                    if let e = model.editing {
-                        ScheduleEditor(task: e).id(e.id)
+                RemovedScheduleNotice()
+                if let editing = model.editing {
+                    ScrollView {
+                        ScheduleEditor(task: editing).id(editing.id).frame(maxWidth: 680)
+                            .frame(maxWidth: .infinity, alignment: .leading)
                     }
-                    if model.schedules.isEmpty && model.editing == nil {
-                        VStack(spacing: 8) {
-                            Text("Nothing scheduled").font(Fonts.bodyStrong).foregroundStyle(Palette.text)
-                            Text("Ask any model “remind me…” or “every weekday, do…”, or add a task here.")
-                                .font(Fonts.small).foregroundStyle(Palette.text2).multilineTextAlignment(.center)
-                        }
-                        .frame(maxWidth: 420).frame(maxWidth: .infinity).padding(.top, 80)
+                } else if let task = tasks.first(where: { $0.id == selection.value }) ?? tasks.first {
+                    HStack(alignment: .top, spacing: geo.size.width < 860 ? 16 : 32) {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("Your tasks").font(Fonts.bodyStrong).frame(height: 26)
+                            ScrollView {
+                                LazyVStack(spacing: 4) {
+                                    ForEach(tasks) { item in
+                                        taskButton(item, selected: task.id == item.id)
+                                    }
+                                }
+                            }.scrollIndicators(.hidden)
+                        }.frame(width: (geo.size.width - 2 * margin) * 0.36)
+                        ScrollView {
+                            ScheduleRow(task: task).id(task.id)
+                        }.scrollIndicators(.hidden)
                     }
-                    ForEach(model.schedules.sorted { $0.effectiveNext < $1.effectiveNext }) { t in ScheduleRow(task: t) }
+                    .onAppear { selection.value = task.id }
+                    .onChange(of: task.id) { selection.value = task.id }
+                } else {
+                    VStack(spacing: 8) {
+                        Text("Nothing scheduled").font(Fonts.bodyStrong)
+                        Text("Ask any model to remind you, or add a task here.")
+                            .font(Fonts.small).foregroundStyle(Palette.text2)
+                    }.frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
-                .frame(maxWidth: 720).padding(24).frame(maxWidth: .infinity)
+                RunWhenClosedRow()
             }
-            .scrollIndicators(.hidden)
+            .padding(.horizontal, margin).padding(.top, geo.size.height < 660 ? 24 : 36).padding(.bottom, 24)
+        }.font(Fonts.panel).foregroundStyle(Palette.text).background(Palette.bg)
+        .onChange(of: model.editing?.id) { old, new in
+            if new == nil, model.schedules.contains(where: { $0.id == old }) { selection.value = old }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private func taskButton(_ item: ScheduledTask, selected: Bool) -> some View {
+        Button { selection.value = item.id } label: {
+            HStack {
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(item.title).font(Fonts.panel.weight(.medium))
+                    Text(item.summary).font(Fonts.small).foregroundStyle(Palette.text2)
+                }.lineLimit(1)
+                Spacer(minLength: 0)
+                Text(item.statusLabel).font(Fonts.small)
+                    .foregroundStyle(selected && item.on ? Palette.accent : Palette.text2)
+                    .padding(.horizontal, 8).frame(height: 26)
+                    .background(selected && item.on ? Palette.accentSoft : .clear, in: RoundedRectangle(cornerRadius: 7))
+                    .fixedSize()
+            }.padding(.horizontal, 12).frame(height: 60)
+                .background(selected || hover.value == item.id ? Palette.surface2 : .clear, in: RoundedRectangle(cornerRadius: 9))
+                .contentShape(Rectangle())
+        }.buttonStyle(.plain).accessibilityAddTraits(selected ? .isSelected : []).onHover { inside in
+            if inside { hover.value = item.id }
+            else if hover.value == item.id { hover.value = nil }
+        }
     }
 }
 
@@ -440,19 +481,16 @@ private struct RunWhenClosedRow: View {
 
     var body: some View {
         HStack(spacing: 12) {
-            Image(systemName: "moon").font(.system(size: 13)).foregroundStyle(Palette.text2).frame(width: 16)
             VStack(alignment: .leading, spacing: 0) {
                 Text("Run tasks when Meldryn is closed").font(Fonts.smallStrong).foregroundStyle(Palette.text)
                 Text(model.runWhenClosed ? "Meldryn opens in the background at a task’s time, runs it, and closes again."
-                     : "Off: tasks wait until you open Meldryn, then run.")
+                     : "Tasks wait until you open Meldryn.")
                     .font(Fonts.small).foregroundStyle(Palette.text2).fixedSize(horizontal: false, vertical: true)
             }
             Spacer()
             Switch(on: Binding(get: { model.runWhenClosed }, set: { model.runWhenClosed = $0 }))
         }
-        .padding(.horizontal, 16).padding(.vertical, 12)
-        .background(Palette.surface, in: RoundedRectangle(cornerRadius: 12))
-        .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Palette.border))
+        .padding(.top, 14).overlay(alignment: .top) { Rectangle().fill(Palette.border).frame(height: 1) }
     }
 }
 
@@ -471,7 +509,7 @@ private struct ScheduleEditor: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text(isNew ? "New task" : "Edit task").font(Fonts.smallStrong).foregroundStyle(Palette.text)
+            Text(isNew ? "New task" : "Edit task").font(Fonts.bodyStrong).foregroundStyle(Palette.text)
             field("Title") {
                 TextField("Morning brief", text: $t.value.title).textFieldStyle(.plain).font(Fonts.small).foregroundStyle(Palette.text)
             }
@@ -481,26 +519,28 @@ private struct ScheduleEditor: View {
                         .textFieldStyle(.plain).font(Fonts.small).foregroundStyle(Palette.text).lineLimit(2...6)
                 }
             }
-            HStack(spacing: 12) {
-                field("Next time") {
-                    DatePicker("", selection: $t.value.next).labelsHidden().datePickerStyle(.field)
-                }
-                field("Repeat") {
-                    Picker("", selection: $t.value.repeats) {
-                        ForEach(ScheduledTask.Repeat.allCases, id: \.self) { Text($0.name).tag($0) }
-                    }
-                    .labelsHidden()
-                }
-                if !t.value.isReminder && original.chat == nil && original.reminderChat == nil {
-                    field("Model") {
-                        Picker("", selection: $t.value.model) {
-                            ForEach(ModelChoice.claude + ModelChoice.gpt + ModelChoice.grok) { Text($0.name).tag($0.id) }
-                        }
-                        .labelsHidden()
-                    }
+            HStack {
+                Text("Next time").foregroundStyle(Palette.text2)
+                Spacer()
+                DatePicker("Next time", selection: $t.value.next).labelsHidden().datePickerStyle(.field)
+            }
+            HStack {
+                Text("Repeat").foregroundStyle(Palette.text2)
+                Spacer()
+                ChoiceButton(label: "Repeat", options: ScheduledTask.Repeat.allCases.map { ($0.name, $0) },
+                             selected: t.value.repeats, width: 190) { t.value.repeats = $0 }
+            }
+            if !t.value.isReminder && original.chat == nil && original.reminderChat == nil {
+                HStack {
+                    Text("Model").foregroundStyle(Palette.text2)
+                    Spacer()
+                    ChoiceButton(label: "Model", options: (ModelChoice.claude + ModelChoice.gpt + ModelChoice.grok).map { ($0.name, $0.id) },
+                                 selected: t.value.model, fallback: ModelChoice.displayName(nil, fallback: t.value.model), width: 190) { t.value.model = $0 }
                 }
             }
             HStack(spacing: 8) {
+                Spacer()
+                SecondaryButton(label: "Cancel") { model.editing = nil }
                 PrimaryButton(label: isNew ? "Add" : "Save") {
                     var v = t.value
                     v.title = v.title.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -514,18 +554,17 @@ private struct ScheduleEditor: View {
                     model.editing = nil
                 }
                 .disabled((original.chat != nil && t.value.isReminder) || t.value.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                SecondaryButton(label: "Cancel") { model.editing = nil }
             }
         }
-        .padding(16)
+        .padding(20)
         .background(Palette.surface, in: RoundedRectangle(cornerRadius: 12))
-        .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Palette.accent))
+        .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Palette.border))
     }
 
     private func field<C: View>(_ label: String, @ViewBuilder _ c: () -> C) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             Text(label).font(Fonts.small).foregroundStyle(Palette.text2)
-            c().padding(.horizontal, 8).frame(minHeight: 32)
+            c().padding(.horizontal, 10).padding(.vertical, 8).frame(minHeight: 34)
                 .background(Palette.bg, in: RoundedRectangle(cornerRadius: 8))
                 .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Palette.borderStrong))
         }

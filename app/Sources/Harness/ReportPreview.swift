@@ -71,26 +71,44 @@ struct ReportPreview: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("Problem report").font(Fonts.bodyStrong)
-            Text("Only versions, error counts and timings. Nothing is sent.")
+            Text("Report a problem").font(Fonts.title)
+            Text("Review this file before sharing it. Nothing is sent.")
                 .font(Fonts.small).foregroundStyle(Palette.text2)
-            ScrollView {
-                Text(report.value ?? "Preparing preview…").font(Fonts.mono).textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading).padding(14)
-            }.background(Palette.surface, in: RoundedRectangle(cornerRadius: 10))
-            if !result.value.isEmpty { Text(result.value).font(Fonts.small).foregroundStyle(Palette.text2) }
+            VStack(spacing: 10) {
+                HStack {
+                    Text("meldryn-report.txt").font(Fonts.smallStrong)
+                    Spacer()
+                    Button("Copy") {
+                        guard let text = report.value else { return }
+                        NSPasteboard.general.clearContents()
+                        result.value = NSPasteboard.general.setString(text, forType: .string) ? "Copied." : "Couldn’t copy."
+                    }.buttonStyle(QuietActionStyle()).disabled(report.value == nil)
+                }
+                Rectangle().fill(Palette.border).frame(height: 1)
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 10) {
+                        ForEach(Array((report.value ?? "Preparing preview…").components(separatedBy: "\n").enumerated()), id: \.offset) { _, line in
+                            let fields = line.components(separatedBy: "   ")
+                            HStack {
+                                Text(fields[0]).foregroundStyle(fields.count == 1 ? Palette.text : Palette.text2)
+                                Spacer()
+                                if fields.count > 1 { Text(fields[1]).monospacedDigit() }
+                            }
+                        }
+                    }.textSelection(.enabled).font(Fonts.small)
+                }
+            }
+            .padding(14).background(Palette.surface, in: RoundedRectangle(cornerRadius: 10))
+            Text("Excludes messages, attachments, file paths, account details and keys.")
+                .font(Fonts.small).foregroundStyle(Palette.text2)
             HStack {
-                Button("Close") { dismiss() }.keyboardShortcut(.cancelAction)
+                if !result.value.isEmpty { Text(result.value).font(Fonts.small).foregroundStyle(Palette.text2) }
                 Spacer()
-                SecondaryButton(label: "Copy", icon: "doc.on.doc") {
-                    guard let text = report.value else { return }
-                    NSPasteboard.general.clearContents()
-                    result.value = NSPasteboard.general.setString(text, forType: .string) ? "Copied." : "Couldn’t copy."
-                }.disabled(report.value == nil)
-                PrimaryButton(label: "Save report…", icon: "arrow.down.doc") { save() }.disabled(report.value == nil)
+                SecondaryButton(label: "Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+                PrimaryButton(label: "Save report…") { save() }.disabled(report.value == nil)
             }
         }
-        .padding(22).frame(width: 490, height: 456).foregroundStyle(Palette.text).background(Palette.bg)
+        .padding(24).frame(width: 540, height: 438).foregroundStyle(Palette.text).background(Palette.bg)
         .task {
             guard report.value == nil else { return }
             let text = await Task.detached(priority: .utility) { ProblemReport.preview() }.value
@@ -102,7 +120,7 @@ struct ReportPreview: View {
         guard let text = report.value else { return }
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.plainText]
-        panel.nameFieldStringValue = "Meldryn problem report.txt"
+        panel.nameFieldStringValue = "meldryn-report.txt"
         guard panel.runModal() == .OK, let url = panel.url else { return }
         do {
             try text.write(to: url, atomically: true, encoding: .utf8)

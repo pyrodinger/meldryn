@@ -16,7 +16,7 @@ struct WorkSummary: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
             if let secs = thoughtSeconds, secs > 0 {
-                FoldRow(icon: "brain", label: "Thought for \(Self.duration(secs))", open: openThought.value, canOpen: thinking != nil) {
+                FoldRow(icon: "brain", label: Text("Thought for \(Self.duration(secs))"), open: openThought.value, canOpen: thinking != nil) {
                     openThought.value.toggle()
                 }
                 if openThought.value, let thinking {
@@ -27,7 +27,7 @@ struct WorkSummary: View {
                 }
             }
             if !work.isEmpty {
-                FoldRow(icon: Self.icon(Self.dominant(work)), label: Self.count(work), open: openSteps.value,
+                FoldRow(icon: Self.icon(Self.dominant(work)), label: Text(Self.count(work)) + EditCards.delta(EditCards.total(work.filter(\.done))), open: openSteps.value,
                         canOpen: true) {
                     openSteps.value.toggle()
                 }
@@ -118,7 +118,7 @@ struct WorkSummary: View {
 /// A line you can open: icon, words, chevron.
 private struct FoldRow: View {
     let icon: String
-    let label: String
+    let label: Text
     let open: Bool
     var canOpen = true
     let action: () -> Void
@@ -132,7 +132,7 @@ private struct FoldRow: View {
                     Image(systemName: "chevron.right").font(.system(size: 8, weight: .semibold)).rotationEffect(.degrees(open ? 90 : 0))
                         .foregroundStyle(Palette.text3).frame(width: 12)
                 }
-                Text(label).font(Fonts.small).foregroundStyle(hover.value ? Palette.text2 : Palette.text3).lineLimit(1)
+                label.font(Fonts.small).monospacedDigit().foregroundStyle(hover.value ? Palette.text2 : Palette.text3).lineLimit(1)
                 Spacer(minLength: 0)
             }
             .frame(height: 18)
@@ -226,10 +226,47 @@ struct StepRow: View {
 struct EditCards: View {
     let steps: [Step]
 
-    /// "2 files +8 −4", for the line that opens these.
-    static func total(_ steps: [Step]) -> (files: Int, added: Int, removed: Int) {
-        let f = EditCards(steps: steps).files
-        return (f.count, f.map(\.added).reduce(0, +), f.map(\.removed).reduce(0, +))
+    struct Totals {
+        let files: Int
+        let added: Int
+        let removed: Int
+        let reported: Bool
+    }
+
+    static func total(_ steps: [Step]) -> Totals {
+        var paths = Set<String>()
+        var added = 0, removed = 0
+        var complete = true
+        for step in steps where step.kind == .edit && !step.failed {
+            paths.insert(step.detail ?? step.title)
+            if let a = step.added, let r = step.removed {
+                added += a
+                removed += r
+            } else { complete = false }
+        }
+        return Totals(files: paths.count, added: added, removed: removed, reported: complete && !paths.isEmpty)
+    }
+
+    static func delta(_ total: Totals) -> Text {
+        guard total.reported else { return Text("") }
+        return Text(" · ") + Text("+\(total.added)").foregroundColor(Palette.green)
+            + Text(" ") + Text("−\(total.removed)").foregroundColor(Palette.red)
+    }
+
+    static func activity(_ steps: [Step]) -> Text {
+        let total = total(steps)
+        let others = steps.filter { $0.kind != .edit || $0.failed }
+        let failed = others.filter(\.failed).count
+        var line = Text("")
+        if total.files > 0 {
+            line = Text(total.files == 1 ? "1 file changed" : "\(total.files) files changed")
+            line = line + delta(total)
+        }
+        guard !others.isEmpty else { return total.files == 0 ? Text("Details") : line }
+        if total.files > 0 { line = line + Text(" · ") }
+        if failed > 0 { return line + Text("\(failed) failed") }
+        let noun = others.allSatisfy { $0.kind == .command } ? "command" : "step"
+        return line + Text("\(others.count) \(noun)" + (others.count == 1 ? "" : "s"))
     }
 
     private var files: [(path: String, added: Int, removed: Int, diff: String)] {

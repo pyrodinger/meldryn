@@ -20,100 +20,108 @@ struct RemovedScheduleNotice: View {
     }
 }
 
+extension ScheduledTask {
+    var summary: String {
+        let mode = isReminder ? "Reminder" : chat != nil ? "Check-in" : ModelChoice.short(model)
+        return "\(when) · \(mode)"
+    }
+
+    var statusLabel: String {
+        if on { return "On" }
+        return repeats == .once && lastRun != nil ? "Ended" : "Paused"
+    }
+}
+
 struct ScheduleRow: View {
     @Environment(AppModel.self) private var model
     let task: ScheduledTask
-    @StateObject private var expanded = Box(false)
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 12) {
-                Image(systemName: task.isReminder ? "bell" : task.chat == nil ? "clock" : "arrow.clockwise")
-                    .foregroundStyle(task.on ? Palette.accent : Palette.text3).frame(width: 16)
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(task.title).font(Fonts.bodyStrong).lineLimit(1)
-                    Text(subtitle).font(Fonts.small).foregroundStyle(Palette.text2).lineLimit(1)
-                }
-                Spacer()
-                Menu {
-                    Button("Edit…") { model.editing = task }
-                    if task.on {
-                        Button("Snooze…") { Workspace.shared.sheet = .snooze(task.id) }
-                        if task.snoozedUntil != nil {
-                            Button("Cancel snooze") {
-                                var t = task; t.snoozedUntil = nil
-                                if t.next <= Date() { t.resume() }
-                                model.updateSchedule(t)
-                            }
+        VStack(alignment: .leading, spacing: 16) {
+            HStack(spacing: 10) {
+                Text(task.title).font(Fonts.bodyStrong).lineLimit(2)
+                Spacer(minLength: 0)
+                Button("Edit") { model.editing = task }.buttonStyle(QuietActionStyle())
+                ActionPopover(width: 204) {
+                    Image(systemName: "ellipsis").foregroundStyle(Palette.text2).frame(width: 24, height: 24)
+                } content: { close in
+                    if task.on && task.snoozedUntil != nil {
+                        MenuItem(icon: "clock", title: "Cancel snooze") {
+                            close()
+                            var t = task; t.snoozedUntil = nil
+                            if t.next <= Date() { t.resume() }
+                            model.updateSchedule(t)
                         }
                     }
-                    Divider()
-                    Button("Remove", role: .destructive) { model.removeSchedule(task) }
-                        .disabled(task.history?.first?.result == .running)
-                } label: { Image(systemName: "ellipsis").frame(width: 26, height: 24) }
-                    .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().accessibilityLabel("Task options")
-                Switch(on: Binding(get: { task.on }, set: {
-                    var t = task
-                    if $0 { t.resume() } else { t.on = false }
-                    model.updateSchedule(t)
-                })).accessibilityLabel(task.on ? "Pause" : "Resume")
+                    MenuItem(icon: "trash", title: "Remove", enabled: task.history?.first?.result != .running, red: true) {
+                        close()
+                        model.removeSchedule(task)
+                    }
+                }.accessibilityLabel("Task options")
             }
-            HStack(spacing: 10) {
-                if task.on {
-                    Text("\(task.snoozedUntil == nil ? "Next" : "Snoozed until") \(date(task.effectiveNext))")
-                        .lineLimit(1).help(date(task.effectiveNext))
-                } else {
-                    Text(task.repeats == .once && task.lastRun != nil ? "Ended" : "Paused")
-                }
-                Spacer()
-                if let last = task.lastRun {
-                    Text("Last \(date(last))").lineLimit(1)
-                }
-                if let run = task.history?.first {
-                    Button {
-                        expanded.value.toggle()
-                    } label: {
-                        HStack(spacing: 6) {
-                            Text(run.result.rawValue)
-                            Image(systemName: expanded.value ? "chevron.up" : "chevron.down")
-                                .font(.system(size: 9, weight: .medium))
-                        }
-                    }.buttonStyle(.plain).foregroundStyle(Palette.accent).help("Run history")
-                } else if let s = target(task.chat ?? task.reminderChat) {
-                    link(s, task.reminderMessage)
-                }
-            }.font(Fonts.small).foregroundStyle(Palette.text2)
-            if expanded.value {
-                Divider()
-                ForEach(task.history ?? []) { run in
+            Text(task.summary + (task.folder.map { " · " + URL(fileURLWithPath: $0).lastPathComponent } ?? ""))
+                .foregroundStyle(Palette.text2).lineLimit(2)
+            ViewThatFits(in: .horizontal) {
+                HStack { next.fixedSize(); Spacer(); controls.fixedSize() }
+                VStack(alignment: .leading, spacing: 10) { next; controls }
+            }
+            if let s = target(task.chat ?? task.reminderChat) { link(s, task.reminderMessage) }
+            Rectangle().fill(Palette.border).frame(height: 1)
+            Text("Recent runs").font(Fonts.bodyStrong)
+            if let history = task.history, !history.isEmpty {
+                ForEach(history) { run in
                     HStack {
-                        Text(date(run.date)).foregroundStyle(Palette.text2)
-                        Text(run.result.rawValue)
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(date(run.date, sentence: true)).font(Fonts.panel.weight(.medium))
+                            Text(run.result.rawValue).font(Fonts.small)
+                                .foregroundStyle(run.result == .failed ? Palette.red : Palette.text2)
+                        }
                         Spacer()
                         if let s = target(run.session) { link(s, run.message) }
-                        else if run.session != nil { Text("Chat unavailable").foregroundStyle(Palette.text3) }
-                    }.font(Fonts.small)
+                        else if run.session != nil { Text("Chat unavailable").font(Fonts.small).foregroundStyle(Palette.text3) }
+                    }.padding(.vertical, 8).padding(.horizontal, 8)
                 }
+            } else {
+                Text(task.lastRun.map { "Last run " + date($0) } ?? "No runs yet").foregroundStyle(Palette.text2)
+            }
+            if !task.on {
+                Text("Editing a paused task keeps it paused.").font(Fonts.small).foregroundStyle(Palette.text2)
             }
         }
-        .padding(16).foregroundStyle(Palette.text)
+        .padding(20).foregroundStyle(Palette.text).frame(maxWidth: .infinity, alignment: .leading)
         .background(Palette.surface, in: RoundedRectangle(cornerRadius: 12))
         .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Palette.border))
     }
 
-    private var subtitle: String {
-        let mode = task.isReminder ? "Reminder" : task.chat != nil ? "Check-in" : ModelChoice.displayName(nil, fallback: task.model)
-        return "\(task.when) · \(mode)"
+    private var next: some View {
+        Text(task.on ? (task.snoozedUntil == nil ? "Next run " : "Snoozed until ") + date(task.effectiveNext) : task.statusLabel)
     }
-    private func date(_ d: Date) -> String {
-        d.formatted(date: Calendar.current.isDateInToday(d) ? .omitted : .abbreviated, time: .shortened)
+
+    private var controls: some View {
+        HStack(spacing: 8) {
+            if task.on {
+                SecondaryButton(label: "Snooze") { Workspace.shared.sheet = .snooze(task.id) }
+            }
+            SecondaryButton(label: task.on ? "Pause" : "Resume") {
+                var t = task
+                if t.on { t.on = false } else { t.resume() }
+                model.updateSchedule(t)
+            }
+        }
+    }
+
+    private func date(_ d: Date, sentence: Bool = false) -> String {
+        let cal = Calendar.current
+        let day = cal.isDateInToday(d) ? "today" : cal.isDateInTomorrow(d) ? "tomorrow" : cal.isDateInYesterday(d) ? "yesterday" : nil
+        if let day { return "\(sentence ? day.capitalized : day) at \(d.formatted(date: .omitted, time: .shortened))" }
+        return d.formatted(date: .abbreviated, time: .shortened)
     }
     private func target(_ id: UUID?) -> Session? { model.sessions.first { $0.id == id } }
     private func link(_ s: Session, _ message: UUID?) -> some View {
         Button(message == nil ? "Open chat" : "Open message") {
             s.jumpTarget = message.flatMap { id in s.messages.contains(where: { $0.id == id }) ? id : nil }
             model.select(s)
-        }.buttonStyle(.plain).foregroundStyle(Palette.accent)
+        }.buttonStyle(QuietActionStyle())
     }
 }
 
@@ -156,15 +164,17 @@ struct ScheduleTimeSheet: View {
                 if let item = session.messages.first(where: { $0.id == message }) {
                     Text(item.text).font(Fonts.small).foregroundStyle(Palette.text2).lineLimit(2)
                 }
-                TextField("Reminder title", text: $title.value).textFieldStyle(.roundedBorder)
+                TextField("Reminder title", text: $title.value).textFieldStyle(.plain)
+                    .padding(10).background(Palette.bg, in: RoundedRectangle(cornerRadius: 8))
+                    .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Palette.borderStrong))
             } else if let schedule {
                 Text(schedule.title).lineLimit(1)
                 Text("Next run \(schedule.next.formatted(date: .abbreviated, time: .shortened))").foregroundStyle(Palette.text2)
             } else { Text("This task is no longer active.") }
             HStack {
-                Button("15 minutes") { date.value = earliest.addingTimeInterval(900) }
-                Button("1 hour") { date.value = earliest.addingTimeInterval(3600) }
-                Button("Tomorrow at 9") { date.value = Self.tomorrow }.disabled(Self.tomorrow <= earliest)
+                SecondaryButton(label: "15 minutes") { date.value = earliest.addingTimeInterval(900) }
+                SecondaryButton(label: "1 hour") { date.value = earliest.addingTimeInterval(3600) }
+                SecondaryButton(label: "Tomorrow at 9") { date.value = Self.tomorrow }.disabled(Self.tomorrow <= earliest)
             }
             DatePicker("Date and time", selection: $date.value, displayedComponents: [.date, .hourAndMinute])
             if task == nil && (!authorized || session.flatMap { Workspace.shared.index.alerts[$0.id] }?.permits(.schedule, at: date.value) == false) {

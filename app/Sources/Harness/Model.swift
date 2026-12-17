@@ -344,7 +344,6 @@ final class Session: Identifiable {
     var speaker: UUID?             // the member whose model, engine and session id are loaded
     var target: UUID?              // who your next message goes to; nil = everyone
     var chatState = ChatState()
-    var inTrash = false
     var draftText: String {
         get { chatState.draft ?? "" }
         set { chatState.draft = newValue.isEmpty ? nil : newValue }
@@ -418,6 +417,8 @@ final class Session: Identifiable {
     @ObservationIgnored var afterBackground: [URL]?
     @ObservationIgnored var linkedAsk: LinkAsk?
     @ObservationIgnored var linkedAccess: Access?
+    var preparingWorktree = false
+    var pendingReviewChecks = 0
     @ObservationIgnored var deleted = false
     @ObservationIgnored var botApprovals: [String: (Bool) -> Void] = [:]
     var restricted: Bool {
@@ -466,7 +467,6 @@ final class Session: Identifiable {
         replying = chatState.replying
         target = chatState.target
         untangle()
-        inTrash = r.inTrash == true
         resumeAt = r.resumeAt; guests = r.guests ?? []; allowedThisSession = Set(r.allowed ?? [])
         // A plan that was running when Meldryn closed waits for you to resume it.
         plan = r.plan.map { p in
@@ -494,7 +494,7 @@ final class Session: Identifiable {
                       tools: tools == ToolChoice() ? nil : tools, allowed: allowedThisSession.isEmpty ? nil : allowedThisSession.sorted(),
                       guests: guests.isEmpty ? nil : guests, resumeAt: resumeAt, plan: plan,
                       owed: owed.isEmpty ? nil : owed, waiting: upNext.isEmpty ? nil : upNext,
-                      interruptedAccess: isWorking ? turnAccess : nil, chatState: savedChatState, inTrash: inTrash ? true : nil)
+                      interruptedAccess: isWorking ? turnAccess : nil, chatState: savedChatState)
     }
 
     /// Version 0.2.0 could save one model's thread under another company's model, which then can't open it.

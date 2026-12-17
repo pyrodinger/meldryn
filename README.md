@@ -33,9 +33,9 @@ You need a Mac on macOS 14 (Sonoma) or later, and at least one of [Claude Code](
 
 ## Updates
 
-Meldryn checks for a new version once a day. When there is one, a notice appears at the bottom of the sidebar: click **Update**, then **Restart**. Your chats are kept.
+Meldryn checks for a new version about once an hour while it’s open. When a notice appears at the bottom of the sidebar, click **Update**, then **Restart**. Your chats are kept.
 
-Every update is signed, and the app refuses one that doesn't match. To check yourself, choose Meldryn › Check for Updates. To turn the daily check off, go to Settings › Updates.
+Every update is signed, and the app refuses one that doesn't match. To check yourself, choose Meldryn › Check for Updates. To turn automatic checks off, go to Settings › Updates.
 
 ## Your data
 

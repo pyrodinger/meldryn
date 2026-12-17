@@ -141,6 +141,7 @@ struct ChatExport {
 struct ExportConversation: View {
     let session: Session
     @StateObject private var options = Box(ChatExport())
+    @StateObject private var preview = Box(false)
     @StateObject private var issue = Box<String?>(nil)
     @StateObject private var busy = Box(false)
 
@@ -148,43 +149,48 @@ struct ExportConversation: View {
         let images = options.value.attachments(session.messages, bookmarks: session.bookmarks)
         let transcript = options.value.transcript(title: session.title, messages: session.messages, bookmarks: session.bookmarks)
         VStack(alignment: .leading, spacing: 14) {
-            Text("Export chat").font(Fonts.title)
-            Picker("Format", selection: $options.value.format) {
-                ForEach(ChatExport.Format.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-            }.pickerStyle(.segmented).labelsHidden()
-            Grid(alignment: .leading, horizontalSpacing: 30, verticalSpacing: 10) {
-                GridRow {
-                    Toggle("Model names", isOn: $options.value.modelNames)
-                    Toggle("Timestamps", isOn: $options.value.times)
+            Text("Export conversation").font(Fonts.title)
+            Text(session.title + "  ·  " + String(session.messages.count) + " messages")
+                .font(Fonts.small).foregroundStyle(Palette.text2).lineLimit(1)
+            if preview.value {
+                ScrollView {
+                    Text(verbatim: transcript).font(Fonts.small).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+                }.padding(12).frame(height: 286).background(Palette.bg, in: RoundedRectangle(cornerRadius: 10))
+            } else {
+                ChoiceTabs(options: ChatExport.Format.allCases.map { ($0 == .markdown ? "Markdown (.md)" : $0.rawValue, $0) }, selected: options.value.format) {
+                    options.value.format = $0
                 }
-                GridRow {
-                    Toggle("Code blocks", isOn: $options.value.code)
-                    Toggle("Tool activity and commands", isOn: $options.value.steps)
+                VStack(spacing: 0) {
+                    option("Model names", $options.value.modelNames)
+                    option("Timestamps", $options.value.times)
+                    option("Code blocks", $options.value.code)
+                    option("Tool activity and commands", $options.value.steps)
+                    option("Attached images", $options.value.images)
+                    option("Attachment names", $options.value.fileNames)
+                    if !session.bookmarks.isEmpty { option("Bookmarks only", $options.value.savedOnly) }
                 }
-                GridRow {
-                    Toggle("Attached images", isOn: $options.value.images)
-                    Toggle("Attachment names", isOn: $options.value.fileNames)
-                }
-                GridRow {
-                    Toggle("Bookmarks only", isOn: $options.value.savedOnly).disabled(session.bookmarks.isEmpty)
+                if options.value.images {
+                    Text(images.isEmpty ? "No attached images" : "\(images.count) attached · " + images.map(\.lastPathComponent).joined(separator: ", "))
+                        .lineLimit(1).font(Fonts.small).foregroundStyle(Palette.text2)
                 }
             }
-            if options.value.images {
-                Text(images.isEmpty ? "No attached images" : "\(images.count) attached · " + images.map(\.lastPathComponent).joined(separator: ", "))
-                    .lineLimit(1).font(Fonts.small).foregroundStyle(Palette.text2)
-            }
-            Text("Preview").font(Fonts.smallStrong).foregroundStyle(Palette.text2)
-            ScrollView {
-                Text(verbatim: transcript).font(Fonts.small).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
-            }.padding(12).frame(height: 146).background(Palette.bg, in: RoundedRectangle(cornerRadius: 10))
+            Text("Check the preview for private details before sharing.").font(Fonts.small).foregroundStyle(Palette.text2)
             if let message = issue.value { Text(message).font(Fonts.small).foregroundStyle(Palette.amber) }
             HStack {
-                Text("Check for private details before sharing.").font(Fonts.small).foregroundStyle(Palette.text2)
+                Button(preview.value ? "Back" : "Preview") { preview.value.toggle() }.buttonStyle(QuietActionStyle())
                 Spacer()
                 SecondaryButton(label: "Cancel") { Workspace.shared.sheet = nil }
                 PrimaryButton(label: busy.value ? "Saving…" : "Save…") { save(transcript, images: images) }.disabled(busy.value)
             }
         }
+    }
+
+    private func option(_ title: String, _ value: Binding<Bool>) -> some View {
+        HStack {
+            Text(title).font(Fonts.panel)
+            Spacer()
+            Switch(on: value).accessibilityLabel(title)
+        }.frame(height: 32)
     }
 
     private func save(_ transcript: String, images: [URL]) {

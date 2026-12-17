@@ -95,8 +95,10 @@ enum ModelPreferences {
         defaults.set(data, forKey: ModelChoice.catalogKey(p))
     }
 
-    static func supportedEffort(_ id: String) -> String {
-        supportedEffort(effort(Provider.of(id)), levels: ModelChoice.efforts(for: id).map(\.0))
+    static func supportedEffort(_ id: String, requested: String? = nil) -> String {
+        let levels = ModelChoice.efforts(for: id).map(\.0)
+        if let requested, levels.contains(requested) { return requested }
+        return supportedEffort(effort(Provider.of(id)), levels: levels)
     }
     static func supportedEffort(_ requested: String, levels: [String]) -> String {
         if levels.contains(requested) { return requested }

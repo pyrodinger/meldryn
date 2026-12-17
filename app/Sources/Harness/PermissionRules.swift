@@ -85,80 +85,218 @@ struct ApprovalControls: View {
     let approval: Approval
     var body: some View {
         let rule = PermissionRule.matching(approval, in: session)
-        let choices = ApprovalScope.allCases.filter { $0 != .always || rule?.project != model.scratch.resolvingSymlinksInPath().path }
-        let primary = rule == nil ? ApprovalScope.once : (choices.first { $0.rawValue == preference } ?? .chat)
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: 8) {
             if let rule {
                 Text([ModelChoice.short(rule.model), URL(fileURLWithPath: rule.project).lastPathComponent, rule.label].joined(separator: " · "))
                     .font(Fonts.small).foregroundStyle(Palette.text2).help(rule.project)
             }
-            if approval.tool == "grokbot_send" {
-                Text("Always asks").font(Fonts.small).foregroundStyle(Palette.text2)
-            }
-            HStack(spacing: 6) {
-                PrimaryButton(label: approval.tool == "grokbot_send" ? "Send" : primary.rawValue) { approve(primary) }
-                if rule != nil {
-                    Menu {
-                        ForEach(choices.filter { $0 != primary }) { scope in
-                            Button(scope.rawValue) { approve(scope) }
-                        }
-                    } label: { Image(systemName: "chevron.down") }
-                    .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().accessibilityLabel("Other approval choices")
-                }
-                Spacer()
-                GhostButton(label: "No") { model.answer(approval, in: session, allow: false) }
-            }
+            actions(rule)
         }
     }
+
+    private func actions(_ rule: PermissionRule?) -> some View {
+        let choices = ApprovalScope.allCases.filter { $0 != .always || rule?.project != model.scratch.resolvingSymlinksInPath().path }
+        let primary = rule == nil ? ApprovalScope.once : (choices.first { $0.rawValue == preference } ?? .chat)
+        return HStack(spacing: 10) {
+            if rule != nil {
+                HStack(spacing: 0) {
+                    Button { approve(primary) } label: {
+                        Text(primary.rawValue).font(Fonts.smallStrong).lineLimit(1)
+                            .padding(.horizontal, 12).frame(height: 30).contentShape(Rectangle())
+                    }
+                    Rectangle().fill(Palette.onColor.opacity(0.35)).frame(width: 1, height: 16)
+                    ActionPopover(width: 264) {
+                        Image(systemName: "chevron.down").font(.system(size: 10, weight: .medium))
+                            .frame(width: 30, height: 30)
+                    } content: { close in
+                        ForEach(choices) { scope in
+                            MenuItem(title: scope.rawValue, key: scope == .always ? "This project" : nil,
+                                     checked: primary == scope) {
+                                close()
+                                approve(scope)
+                            }
+                        }.lineLimit(1)
+                        MenuDivider()
+                        MenuItem(icon: "shield", title: "Permission settings…") {
+                            close()
+                            UserDefaults.standard.set("defaults", forKey: "permissionsTab")
+                            model.openSettings("permissions")
+                        }
+                    }.accessibilityLabel("Other approval choices")
+                }
+                .buttonStyle(.plain).foregroundStyle(Palette.onColor)
+                .background(Palette.accentFill, in: RoundedRectangle(cornerRadius: 7))
+                if primary != .once {
+                    GhostButton(label: "Allow once") { approve(.once) }
+                }
+            } else {
+                PrimaryButton(label: approval.tool == "grokbot_send" ? "Send" : "Allow once") { approve(.once) }
+            }
+            Spacer(minLength: 0)
+            if let rule {
+                let text = primary == .always ? "This project" : primary == .chat ? "This chat" : "Once"
+                Text(text).font(Fonts.small).foregroundStyle(Palette.text2).lineLimit(1)
+                    .help([ModelChoice.short(rule.model), rule.project, rule.label].joined(separator: " · "))
+            } else if approval.tool == "grokbot_send" {
+                Text("Always asks").font(Fonts.small).foregroundStyle(Palette.text2)
+            }
+            GhostButton(label: "Deny") { model.answer(approval, in: session, allow: false) }
+        }
+    }
+
     private func approve(_ scope: ApprovalScope) {
         model.answer(approval, in: session, allow: true, forSession: scope == .chat, always: scope == .always)
     }
 }
 
-struct SavedRulesView: View {
-    @Environment(AppModel.self) private var model
+struct PermissionDefaults: View {
     @AppStorage("approvalScope") private var preference = ApprovalScope.always.rawValue
-    @StateObject private var rules = Box(PermissionRule.saved)
-    @StateObject private var confirm = Box(false)
+
+    private var explanation: String {
+        switch ApprovalScope(rawValue: preference) ?? .always {
+        case .always: "Your first approval saves the rule."
+        case .chat: "Your approval applies only to this chat."
+        case .once: "The model asks each time."
+        }
+    }
+
     var body: some View {
         SectionLabel(text: "When a model asks")
         SettingsCard {
-            VStack(alignment: .leading, spacing: 10) {
-                Picker("First choice", selection: $preference) {
-                    ForEach(ApprovalScope.allCases) { scope in Text(scope.rawValue).tag(scope.rawValue) }
-                }
-                Text("Always allow saves your first approval for the same model, action and project. Sends and sensitive actions can’t be saved.")
-                    .font(Fonts.small).foregroundStyle(Palette.text2)
-                ForEach(rules.value) { rule in
-                    HStack {
-                        VStack(alignment: .leading) {
-                            Text(rule.label).font(Fonts.smallStrong)
-                            Text(ModelChoice.short(rule.model) + " · " + rule.project).lineLimit(1).truncationMode(.middle).font(Fonts.small)
+            VStack(spacing: 0) {
+                ForEach(ApprovalScope.allCases) { scope in
+                    let selected = (ApprovalScope(rawValue: preference) ?? .always) == scope
+                    Button { preference = scope.rawValue } label: {
+                        HStack(spacing: 12) {
+                            Text(scope.rawValue).font(Fonts.panel).foregroundStyle(selected ? Palette.text : Palette.reading)
+                            Spacer()
+                            if scope == .always {
+                                Text("Same model, action and project").font(Fonts.small).foregroundStyle(Palette.text2)
+                            }
+                            if selected {
+                                Image(systemName: "checkmark").font(.system(size: 11, weight: .semibold))
+                                    .foregroundStyle(Palette.accent)
+                            }
                         }
-                        Spacer()
-                        Button("Revoke") {
-                            rules.value.removeAll { $0 == rule }
-                            PermissionRule.saved = rules.value
-                        }
+                        .padding(.horizontal, 10).frame(height: 36)
+                        .background(selected ? Palette.surface2 : .clear, in: RoundedRectangle(cornerRadius: 7))
+                        .contentShape(Rectangle())
                     }
+                    .buttonStyle(.plain)
+                    .accessibilityAddTraits(selected ? .isSelected : [])
                 }
-                ForEach((model.sessions + model.trashed).filter { !$0.allowedThisSession.isEmpty }) { s in
-                    HStack {
-                        Text(s.title).lineLimit(1)
-                        Spacer()
-                        Button("Reset chat permissions") { model.clearGrants(s) }
-                    }
-                }
-                Button("Reset all saved permissions…") { confirm.value = true }
-            }.padding(16)
+            }.padding(5)
         }
-        .alert("Reset all saved permissions?", isPresented: $confirm.value) {
+        Text(explanation).font(Fonts.small).foregroundStyle(Palette.text2)
+        SectionLabel(text: "Actions you can’t save as rules")
+        SettingsCard {
+            VStack(spacing: 0) {
+                exception("arrow.right", "Sending to Grok Bot", "Always asks")
+                exception("trash", "Deleting files", "No saved approval")
+                exception("shield", "Changing access", "No saved approval")
+            }.padding(5)
+        }
+        Rectangle().fill(Palette.border).frame(height: 1)
+        Text("Read-only teammates stay read-only.").font(Fonts.small).foregroundStyle(Palette.text2)
+    }
+
+    private func exception(_ icon: String, _ label: String, _ status: String) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: icon).font(.system(size: 12)).frame(width: 14).foregroundStyle(Palette.text2)
+            Text(label).font(Fonts.panel)
+            Spacer()
+            Text(status).font(Fonts.small).foregroundStyle(Palette.text2)
+        }.padding(.horizontal, 6).frame(height: 30)
+    }
+}
+
+struct SavedRulesView: View {
+    @Environment(AppModel.self) private var model
+    @StateObject private var rules = Box(PermissionRule.saved)
+    @StateObject private var project = Box<String?>(nil)
+    @StateObject private var confirm = Box(false)
+
+    private var chats: [Session] {
+        model.sessions.filter { !$0.allowedThisSession.isEmpty }
+    }
+
+    var body: some View {
+        let grouped = Dictionary(grouping: rules.value, by: \.project)
+        VStack(alignment: .leading, spacing: 16) {
+            if grouped.isEmpty && chats.isEmpty {
+                Text("No saved permissions.").font(Fonts.panel).foregroundStyle(Palette.text2)
+            }
+            ForEach(grouped.keys.sorted(), id: \.self) { folder in
+                let name = URL(fileURLWithPath: folder).lastPathComponent
+                let duplicate = grouped.keys.contains { $0 != folder && URL(fileURLWithPath: $0).lastPathComponent == name }
+                HStack {
+                    Text(duplicate ? folder : name).font(Fonts.bodyStrong).lineLimit(1).truncationMode(.middle).help(folder)
+                    Spacer()
+                    Button("Reset project…") {
+                        project.value = folder
+                        confirm.value = true
+                    }.buttonStyle(QuietActionStyle())
+                }
+                SettingsCard {
+                    VStack(spacing: 0) {
+                        let items = grouped[folder] ?? []
+                        ForEach(items) { rule in
+                            HStack(spacing: 12) {
+                                Avatar(provider: .of(rule.model), size: 24)
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(rule.label).font(Fonts.panel).lineLimit(1).truncationMode(.middle).help(rule.label)
+                                    Text(ModelChoice.short(rule.model) + "  ·  Always allowed")
+                                        .font(Fonts.small).foregroundStyle(Palette.text2)
+                                }
+                                Spacer()
+                                Button("Revoke") {
+                                    PermissionRule.saved.removeAll { $0 == rule }
+                                    rules.value = PermissionRule.saved
+                                }.buttonStyle(QuietActionStyle()).accessibilityLabel("Revoke \(rule.label)")
+                            }.padding(.horizontal, 12).frame(height: 60)
+                            if rule.id != items.last?.id { Rectangle().fill(Palette.border).frame(height: 1) }
+                        }
+                    }.padding(5)
+                }
+            }
+            if !grouped.isEmpty {
+                Text("Revoking a project rule leaves chat permissions in place.").font(Fonts.small).foregroundStyle(Palette.text2)
+            }
+            if !chats.isEmpty {
+                SectionLabel(text: "Chat permissions")
+                SettingsCard {
+                    ForEach(chats) { s in
+                        HStack {
+                            Text(s.title).font(Fonts.panel).lineLimit(1)
+                            Spacer()
+                            Button("Reset") { model.clearGrants(s) }
+                                .buttonStyle(QuietActionStyle()).accessibilityLabel("Reset permissions for \(s.title)")
+                        }.padding(.horizontal, 16).frame(height: 44)
+                        if s.id != chats.last?.id { Rectangle().fill(Palette.border).frame(height: 1) }
+                    }
+                }
+            }
+            if !grouped.isEmpty || !chats.isEmpty {
+                Button("Reset all saved permissions…") {
+                    project.value = nil
+                    confirm.value = true
+                }.buttonStyle(QuietActionStyle())
+            }
+        }
+        .alert(project.value == nil ? "Reset all saved permissions?" : "Reset project rules?", isPresented: $confirm.value) {
             Button("Cancel", role: .cancel) {}
             Button("Reset", role: .destructive) {
-                rules.value = []
-                PermissionRule.saved = []
-                for s in model.sessions + model.trashed { model.clearGrants(s) }
+                if let folder = project.value {
+                    PermissionRule.saved.removeAll { $0.project == folder }
+                } else {
+                    PermissionRule.saved = []
+                    for s in chats { model.clearGrants(s) }
+                }
+                rules.value = PermissionRule.saved
             }
+        } message: {
+            if let folder = project.value { Text("Remove saved rules for \(folder). Individual chat permissions stay in place.") }
+            else { Text("Remove saved rules for every project and chat.") }
         }
     }
 }
@@ -166,7 +304,6 @@ struct SavedRulesView: View {
 extension AppModel {
     func clearGrants(_ s: Session) {
         s.allowedThisSession = []
-        if s.inTrash { Store.shared.save(s.record, to: dir.appendingPathComponent(s.id.uuidString + ".json")) }
-        else { save(s) }
+        save(s)
     }
 }
