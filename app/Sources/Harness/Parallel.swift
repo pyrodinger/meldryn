@@ -16,6 +16,7 @@ import SwiftUI
     var approvals: [Approval] = []
     var questions: [Question] = []
     var tokens: TokenUse?
+    var meter = Meter(ready: false)
     var stopped = false
     @ObservationIgnored var engine: (any ModelEngine)?
     @ObservationIgnored var seenAt = 0
@@ -82,15 +83,17 @@ extension AppModel {
         // Its idle engine has the thread open: close it, so only this one uses it.
         s.engines[m.id]?.shutdown(); s.engines[m.id] = nil
         let report: ([EngineEvent]) -> Void = { [weak self, weak s, weak run] events in
-            guard let self, let s, let run, !run.finished else { return }
-            self.sideEvents(events, run: run, in: s)
+            guard let self, let s, !s.deleted else { return }
+            for event in events where !self.correctedUsage(event, in: s) {
+                guard let run, !run.finished else { continue }
+                self.sideEvents([event], run: run, in: s)
+            }
         }
         let e: any ProviderEngine = switch m.provider {
         case .openai: CodexEngine(sessionId: m.nativeId, model: m.model, effort: m.effort, folder: s.folder, onEvents: report)
         case .grok: GrokEngine(sessionId: m.nativeId, model: m.model, effort: m.effort, folder: s.folder, onEvents: report)
         case .claude: ClaudeEngine(sessionId: m.nativeId, model: m.model, effort: m.effort, folder: s.folder, onEvents: report)
         }
-        e.recap = Self.teamRecovery(for: m, in: s)
         e.chatId = UUID()
         (e as? ClaudeEngine)?.tools = s.tools
         e.access = m.role == .reviewer ? .plan : m.access
@@ -98,13 +101,37 @@ extension AppModel {
         run.engine = e
         run.seenAt = s.messages.count
         s.sideRuns.append(run)
-        do { try e.send(prompt(for: m, in: s), attachments: []) }
+        do {
+            let prompt = teamPrompt(for: m, in: s, meter: run.meter, caller: e, side: true)
+            let message = Self.withContinuation(prompt, for: m, in: s)
+            run.meter.receipt.handoffBytes = (run.meter.receipt.handoffBytes ?? 0) + message.utf8.count - prompt.utf8.count
+            e.recap = Self.teamRecovery(for: m, in: s, meter: run.meter)
+            run.meter.receipt.retry = step.takeoverFrom != nil
+            run.meter.dispatch = Date()
+            run.meter.handoffPrep = Date().timeIntervalSince(run.meter.start)
+            try e.send(message, attachments: [])
+            run.meter.handed = Date()
+        }
         catch { endSide(run, in: s, error: error.localizedDescription) }
     }
 
     func sideEvents(_ events: [EngineEvent], run: SideRun, in s: Session) {
+        run.meter.saw(events)
         for ev in events {
             switch ev {
+            case let .started(id, _):
+                run.engine?.sessionId = id
+            case .lostThread:
+                run.meter.evidence.invalidate()
+                if let i = s.members.firstIndex(where: { $0.id == run.member }) {
+                    s.members[i].nativeId = nil
+                    s.members[i].forgetDelivery()
+                }
+            case .notice(_, _, "compact"):
+                run.meter.compacted = true
+                run.meter.evidence.invalidate()
+                run.engine?.contextBriefing?.compacted(run.engine?.sessionId, rewrites: run.engine?.keepsNoteWhenCompacting == true)
+                if let i = s.members.firstIndex(where: { $0.id == run.member }) { s.members[i].forgetDelivery() }
             case let .activity(a): run.activity = a
             case let .text(t):
                 if run.afterStep, !run.text.isEmpty, !run.text.hasSuffix("\n") { run.text += "\n\n" }
@@ -129,9 +156,12 @@ extension AppModel {
                 else { run.approvals.append(a); waiting(s, "\(ModelChoice.short(run.model)) needs your OK", "It wants to \(a.plain)") }
             case let .approvalCancelled(id): run.approvals.removeAll { $0.id == id }
             case let .question(q): run.questions.append(q); waiting(s, "\(ModelChoice.short(run.model)) has a question for you", q.items.first?.question ?? "")
-            // A step beside another doesn't hand plans back: it reports instead.
-            case let .plan(p): run.engine?.answer(p, approve: false, then: nil, note: "This step doesn't change files. Report what you found instead.")
-            case let .turnTokens(t): run.tokens = t
+            case let .plan(p):
+                // Grok sends rejection notes as separate model prompts. Decline
+                // this automatic request inline and let the assigned step finish.
+                let note = run.engine is GrokEngine ? nil : "This step doesn't change files. Report what you found instead."
+                run.engine?.answer(p, approve: false, then: nil, note: note)
+            case let .turnTokens(t): run.tokens = run.tokens.map { $0 + t } ?? t
             case let .turnDone(error): endSide(run, in: s, error: run.stopped ? nil : error)
             case .exited: endSide(run, in: s, error: run.stopped ? nil : "\(ModelChoice.short(run.model)) stopped before it finished.")
             default: break
@@ -180,6 +210,15 @@ extension AppModel {
     func endSide(_ run: SideRun, in s: Session, error: String?) {
         guard !run.finished else { return }
         run.finished = true
+        let effort = run.engine?.effort ?? member(run.member, in: s)?.effort
+        func account(_ msg: inout ChatMessage) {
+            msg.tokens = run.tokens
+            msg.receipt = run.meter.receipt
+            Readings.add(run.meter.reading(s, msg, outcome: run.stopped ? "stopped" : error == nil ? "done" : "failed",
+                                           model: run.model, effort: effort))
+        }
+        if error != nil || run.stopped { run.engine?.contextBriefing?.invalidate() }
+        else { run.engine?.contextBriefing?.confirm() }
         let sid = run.engine?.sessionId
         let access = run.engine?.access
         run.engine?.shutdown(); run.engine = nil
@@ -190,22 +229,30 @@ extension AppModel {
                 save(s)
             }
         }
-        guard var p = s.plan, let k = p.steps.firstIndex(where: { $0.id == run.step }) else { return }
+        guard var p = s.plan, let k = p.steps.firstIndex(where: { $0.id == run.step }) else {
+            // The plan was replaced while this step was stopping. What it used still counts.
+            var msg = ChatMessage(author: .claude, text: "", modelName: ModelChoice.displayName(nil, fallback: run.model),
+                                  stopped: run.stopped, speaker: run.model)
+            account(&msg)
+            s.retainUsage(msg)
+            save(s)
+            return
+        }
         let m = member(run.member, in: s)
         if let i = s.members.firstIndex(where: { $0.id == run.member }) {
             if let sid { s.members[i].nativeId = sid }
-            if error == nil, sid != nil { s.members[i].seen = run.seenAt }
+            if error == nil, !run.stopped, sid != nil { s.members[i].acknowledge(run.seenAt, in: s, meter: run.meter) }
         }
         let (text, block) = TeamPlan.takeSummary(run.text.trimmingCharacters(in: .whitespacesAndNewlines))
         if run.stopped || error != nil {
             p.steps[k].state = .todo; p.steps[k].started = nil
             var partial: ChatMessage?
-            if !text.isEmpty || !run.steps.isEmpty || error != nil {
+            if !text.isEmpty || !run.steps.isEmpty || error != nil || run.stopped {
                 var msg = ChatMessage(author: .claude, text: text, modelName: ModelChoice.displayName(nil, fallback: run.model),
                                       stopped: run.stopped, error: error, steps: run.steps.isEmpty ? nil : run.steps,
                                       speaker: run.model, role: m?.role.name)
                 msg.retryAccess = access ?? p.steps[k].takeoverAccess
-                msg.tokens = run.tokens
+                account(&msg)
                 s.messages.append(msg)
                 noteLimit(msg.id, in: s)
                 partial = msg
@@ -220,7 +267,7 @@ extension AppModel {
         }
         var msg = ChatMessage(author: .claude, text: text, modelName: ModelChoice.displayName(nil, fallback: run.model),
                               steps: run.steps.isEmpty ? nil : run.steps, speaker: run.model, role: m?.role.name)
-        msg.tokens = run.tokens
+        account(&msg)
         msg.step = run.step
         s.messages.append(msg)
         let (done, decided) = block.map(TeamPlan.summary) ?? (nil, [])

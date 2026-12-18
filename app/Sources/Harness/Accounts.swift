@@ -82,7 +82,7 @@ final class Accounts {
                     model.took(read, for: p, accounts: self)
                 }
             } else {
-                if byProvider[p] != current { model.resetUsage(for: p) }
+                if byProvider[p] != current { model.resetUsage(for: p, firstLook: byProvider[p] == nil) }
                 byProvider[p] = current
             }
         }

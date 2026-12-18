@@ -21,6 +21,8 @@ struct ChatMessage: Codable, Identifiable, Equatable {
     var quoteWho: String? = nil       // who said it ("GPT"), and what they said, for the quote line
     var quote: String? = nil
     var memories: [String]? = nil     // what it saved to shared memory in this reply
+    var inherited: Bool? = nil
+    var receipt: TurnReceipt? = nil
     var tokens: TokenUse? = nil       // what this reply used, as its tool reported it
     var handoff: Handoff? = nil       // what this reply's model was handed from others before it answered
     var mark: String? = nil           // the model's own place in its thread after this reply, to rewind or branch from
@@ -43,8 +45,13 @@ struct ChatMessage: Codable, Identifiable, Equatable {
     var cutShort: Bool {
         let steps = (steps ?? []).filter { ![.plan, .ask, .skill].contains($0.kind) }
         return steps.count > 12 || steps.contains { st in
-            let rows = (st.output ?? "").split(separator: "\n").filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
-            return st.kind == .command && (rows.count > 3 || rows.contains { $0.count > 160 })
+            guard st.kind == .command else { return false }
+            var count = 0
+            for row in (st.output ?? "").split(separator: "\n") where !row.trimmingCharacters(in: .whitespaces).isEmpty {
+                count += 1
+                if count > 3 || row.count > 160 { return true }
+            }
+            return false
         }
     }
 
@@ -53,16 +60,47 @@ struct ChatMessage: Codable, Identifiable, Equatable {
     var toolWork: String? { toolWork(full: false) }
 
     /// `full`: every step, with as much of each output as the chat has, for when the short version isn't enough.
-    func toolWork(full: Bool) -> String? {
+    /// `brief`: only what changed and what failed. `ends`: a long failure keeps its first and last lines.
+    func toolWork(full: Bool, compact: Bool = false, brief: Bool = false, ends: Bool = false) -> String? {
         let steps = (steps ?? []).filter { ![.plan, .ask, .skill].contains($0.kind) }
         guard !steps.isEmpty else { return nil }
         func clip(_ s: String, _ n: Int) -> String { s.count > n ? String(s.prefix(n)) + "…" : s }
+        func bothEnds(_ s: String) -> String {
+            let rows = s.split(separator: "\n", omittingEmptySubsequences: false)
+            guard s.utf8.count > 1200, rows.count > 12 else { return s.count > 1200 ? s.prefix(600) + " […] " + s.suffix(600) : s }
+            return (rows.prefix(5) + ["[… \(rows.count - 11) lines left out]"] + rows.suffix(6)).map { clip(String($0), 200) }.joined(separator: "\n")
+        }
         var lines: [String] = []
-        for st in steps.prefix(full ? 80 : 12) {
+        var outputs: [Data: Int] = [:]
+        var skipped = 0
+        for (index, st) in steps.enumerated() where !brief || st.failed || st.kind == .edit {
+            if !full && index >= 12 && !(compact && (st.failed || st.kind == .edit)) {
+                skipped += 1
+                continue
+            }
             switch st.kind {
             case .command:
-                let out = full ? "\n" + (st.output ?? "") : (st.output ?? "").split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }.prefix(3)
-                    .map { clip($0, 160) }.joined(separator: " / ")
+                let command = st.detail ?? st.title
+                if compact, !full, st.done, !st.failed, let raw = st.output, raw.utf8.count > 120 {
+                    let key = Data(raw.utf8)
+                    if let prior = outputs[key] {
+                        lines.append("- Ran `\(clip(command, 120))` → same output as step \(prior)")
+                        if let pic = st.image { lines.append("  picture: " + pic) }
+                        continue
+                    }
+                    outputs[key] = index + 1
+                }
+                let raw = st.output ?? ""
+                let out: String
+                if full {
+                    out = "\n" + raw
+                } else if compact && st.failed && !brief {
+                    out = TeamEvidence.sensitive(raw) ? "[sensitive output withheld]" : ends ? bothEnds(raw) : raw
+                } else {
+                    let preview = raw.split(separator: "\n").lazy.map { $0.trimmingCharacters(in: .whitespaces) }
+                        .filter { !$0.isEmpty }.prefix(3).map { clip($0, 160) }.joined(separator: " / ")
+                    out = compact && TeamEvidence.sensitive(preview) ? "[sensitive output withheld]" : preview
+                }
                 lines.append("- Ran `\(clip(st.detail ?? st.title, 120))`" + (st.failed ? " (failed)" : "") + (out.isEmpty ? "" : " → " + out))
             case .read: lines.append("- Read " + (st.detail ?? st.title))
             case .edit: lines.append("- " + st.title + (st.added != nil ? " (+\(st.added ?? 0) −\(st.removed ?? 0))" : ""))
@@ -73,12 +111,14 @@ struct ChatMessage: Codable, Identifiable, Equatable {
             // A picture is kept on this Mac, so whoever reads this can open it.
             if let pic = st.image { lines.append("  picture: " + pic) }
         }
-        if steps.count > (full ? 80 : 12) { lines.append("- …and \(steps.count - (full ? 80 : 12)) more steps") }
+        if skipped > 0 { lines.append("- …and \(skipped) more steps") }
+        if lines.isEmpty { return nil }
         return "[What \(agent)’s tools did:\n" + lines.joined(separator: "\n") + "]"
     }
 
     /// The company behind it.
     var provider: Provider {
+        if let id = receipt?.provider, let provider = Provider(rawValue: id) { return provider }
         if let speaker { return Provider.of(speaker) }
         let n = (modelName ?? "").lowercased()
         return n.contains("gpt") || n.contains("codex") ? .openai : n.contains("grok") ? .grok : .claude
@@ -92,7 +132,7 @@ struct ChatMessage: Codable, Identifiable, Equatable {
     /// What the model reads: the quoted message first, the way a reply reads in any chat.
     var forModel: String {
         guard let quote else { return text }
-        let lines = quote.prefix(1500).split(separator: "\n", omittingEmptySubsequences: false).map { "> " + $0 }.joined(separator: "\n")
+        let lines = quote.prefix(1500).split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).map { "> " + $0 }.joined(separator: "\n")
         return "Replying to \(quoteWho ?? "your") message:\n\(lines)\n\n\(text)"
     }
 }
@@ -111,7 +151,13 @@ struct ToolChoice: Codable, Equatable {
 
     /// A server's tools are named mcp__<server>__<tool>, with anything but letters, digits, - and _ made _.
     static func prefix(_ server: String) -> String {
-        "mcp__" + String(server.map { $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" ? $0 : "_" })
+        var name = server.replacingOccurrences(of: "[^A-Za-z0-9_-]", with: "_", options: .regularExpression)
+        // Claude Code also closes up the gaps in its own connectors' names.
+        if server.hasPrefix("claude.ai ") {
+            name = name.replacingOccurrences(of: "_+", with: "_", options: .regularExpression)
+                .trimmingCharacters(in: CharacterSet(charactersIn: "_"))
+        }
+        return "mcp__" + name
     }
     var disallowed: [String] { (extras ? [] : Self.extraTools) + offConnections.map(Self.prefix) }
     var settings: String {
@@ -143,6 +189,7 @@ struct ToolChoice: Codable, Equatable {
 /// Tokens one reply used, from the tool's own report. Read includes cached: input the tool had read
 /// before, which most plans count for less.
 struct TokenUse: Codable, Equatable {
+    var partial: Bool? = nil
     var read = 0            // everything read, cached or not
     var cached = 0          // of that, read from the cache
     private var cacheReported: Bool?
@@ -155,7 +202,8 @@ struct TokenUse: Codable, Equatable {
         return cached
     }
 
-    init(read: Int = 0, cached: Int? = nil, written: Int = 0, made: Int? = nil, thought: Int? = nil) {
+    init(read: Int = 0, cached: Int? = nil, written: Int = 0, made: Int? = nil, thought: Int? = nil, partial: Bool? = nil) {
+        self.partial = partial
         self.read = read
         self.cached = cached ?? 0
         cacheReported = cached != nil
@@ -168,7 +216,7 @@ struct TokenUse: Codable, Equatable {
         func sum(_ x: Int?, _ y: Int?) -> Int? { x == nil && y == nil ? nil : (x ?? 0) + (y ?? 0) }
         let complete = (a.read == 0 || a.reportedCache != nil) && (b.read == 0 || b.reportedCache != nil)
         let cache = complete ? sum(a.reportedCache, b.reportedCache) : nil
-        return TokenUse(read: a.read + b.read, cached: cache, written: a.written + b.written, made: sum(a.made, b.made), thought: sum(a.thought, b.thought))
+        return TokenUse(read: a.read + b.read, cached: cache, written: a.written + b.written, made: sum(a.made, b.made), thought: sum(a.thought, b.thought), partial: a.partial == true || b.partial == true ? true : nil)
     }
 }
 extension TokenUse {
@@ -190,6 +238,7 @@ struct Handoff: Codable, Equatable {
     var work: [String]? = nil   // the tool work it got as a summary ("3 commands with the start of their output")
     var sent: String         // exactly what was put before the message
     var about: [UUID]? = nil // the messages whose tool results were cut short, to send in full if you want
+    var recipient: String? = nil
     var sentRest: Bool? = nil
 }
 
@@ -214,6 +263,7 @@ struct Member: Codable, Identifiable, Equatable {
     var access: Access = .ask
     var nativeId: String?
     var seen = 0
+    var delivery: TeamCursor?
     var once = false          // asked once: answers one message, then leaves
     var contextUsed: Int?     // its own context, kept while another member speaks
     var contextWindow: Int?
@@ -240,6 +290,16 @@ struct Step: Codable, Equatable, Identifiable {
     var diff: String?          // for edits: lines starting "+", "-" or " "
     var uses: String?          // the skill or helper it used ("figma:figma-use"), for which plugins a folder needs
     var at: Int?               // where in the reply's text it happened, so text and steps show in order
+
+    /// What the chat keeps of an output: all of it when short, else its start and more of its end, where a check
+    /// says what failed. Teammates, the reviewer and evidence read this, never the original.
+    static func kept(_ output: String) -> String {
+        guard let end = output.index(output.startIndex, offsetBy: 6000, limitedBy: output.endIndex), end < output.endIndex else { return output }
+        // Search results open with their links, which the chat lists.
+        if output.hasPrefix("Web search results for query") { return String(output[..<end]) }
+        let head = output.prefix(2000), tail = output.suffix(4000)
+        return head + "\n[Meldryn: \(output.utf8.count - head.utf8.count - tail.utf8.count) bytes left out]\n" + tail
+    }
 }
 
 /// Where a session is right now. Only one thing at a time.
@@ -268,6 +328,7 @@ struct SessionRecord: Codable {
     var members: [Member]?
     var speaker: UUID?
     var summary: Summary?
+    var hiddenUsage: [ChatMessage]? = nil
     var background: TokenUse? = nil   // what the app's own titles and summaries used
     var leadSeen: Int? = nil       // the model you talk to missed messages from index on (a guest asked once)
     var reviews: [Review]? = nil
@@ -398,6 +459,9 @@ final class Session: Identifiable {
     var queued: [QueuedMessage] = []
     var tools = ToolChoice.last
     var summary: Summary?
+    var hiddenUsage: [ChatMessage] = []
+    @ObservationIgnored var retrying = false
+    @ObservationIgnored var lastProviderEnd: Date?
     var background: TokenUse?      // see SessionRecord.background
     var leadSeen: Int?             // see SessionRecord.leadSeen
     var reviews: [Review] = []     // read-only reviews of this chat's changes
@@ -451,7 +515,7 @@ final class Session: Identifiable {
         contextUsed = r.contextUsed; contextWindow = r.contextWindow
         access = r.access ?? .ask; titled = r.titled ?? false
         pinned = r.pinned ?? false; archived = r.archived ?? false
-        members = r.members ?? []; speaker = r.speaker; summary = r.summary; background = r.background; leadSeen = r.leadSeen
+        members = r.members ?? []; speaker = r.speaker; summary = r.summary; hiddenUsage = r.hiddenUsage ?? []; background = r.background; leadSeen = r.leadSeen
         for i in members.indices where members[i].role == .reviewer { members[i].access = .plan }
         if current?.role == .reviewer { access = .plan }
         // A review that was running when Harness closed can be retried.
@@ -486,7 +550,7 @@ final class Session: Identifiable {
         SessionRecord(id: id, title: title, updated: updated, messages: messages, claudeSessionId: claudeSessionId,
                       model: model, effort: effort, folder: folder.path, unread: unread,
                       contextUsed: contextUsed, contextWindow: contextWindow, access: access, titled: titled,
-                      pinned: pinned, archived: archived, members: members.isEmpty ? nil : synced, speaker: speaker, summary: summary, background: background, leadSeen: leadSeen, reviews: reviews.isEmpty ? nil : reviews,
+                      pinned: pinned, archived: archived, members: members.isEmpty ? nil : synced, speaker: speaker, summary: summary, hiddenUsage: hiddenUsage.isEmpty ? nil : hiddenUsage, background: background, leadSeen: leadSeen, reviews: reviews.isEmpty ? nil : reviews,
                       checkpoints: checkpoints.isEmpty ? nil : checkpoints, worktree: worktree,
                       queued: queued.isEmpty ? nil : queued, attachments: attachments.isEmpty ? nil : attachments.map(\.path),
                       tools: tools == ToolChoice() ? nil : tools, allowed: allowedThisSession.isEmpty ? nil : allowedThisSession.sorted(),

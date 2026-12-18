@@ -25,6 +25,65 @@ import Foundation
           progress?.text == "All checks passed." && progress?.done == ["Fixed checkout", "Edited Cart.swift"],
           "Keep the outcome without passing along tool output, thoughts, or linked replies")
 
+    let villages = ChatMessage(author: .you, text: "List 100 fictional village names.")
+    let names = (1...100).map { "\($0). Village \($0)" }.joined(separator: "\n")
+    let list = ChatMessage(author: .claude, text: names)
+    let summaryList = BackgroundWork.extract([villages, list])?.text ?? ""
+    check("background: counts delivered names, not punctuation", summaryList == "Generated 100 fictional village names.", summaryList)
+    var partial = ChatMessage(author: .claude, text: "1. First\n2. Second\n3. Third\n4.")
+    let incomplete = BackgroundWork.extract([villages, partial])?.text ?? ""
+    check("background: a partial list isn't a complete one", incomplete.contains("3 of 100"), incomplete)
+    let irregular = ChatMessage(author: .claude, text: "1. First\n1. First again\n3. Third")
+    check("background: skipped and duplicated ordinals cannot imply completion",
+          BackgroundWork.extract([villages, irregular])?.text.contains("irregular") == true, "")
+    partial.stopped = true
+    check("background: an interrupted list stays interrupted", BackgroundWork.extract([villages, partial])?.text.contains("stopped") == true, "")
+    let question = ChatMessage(author: .you, text: "No tools. Reply with only the result of 37 times 19.")
+    let number = ChatMessage(author: .claude, text: "703")
+    let addRequest = ChatMessage(author: .you, text: "Add 41 to the previous result.")
+    let result = ChatMessage(author: .claude, text: "744")
+    let numeric = BackgroundWork.extract([question, number, addRequest, result])?.text ?? ""
+    check("background: retain the objective and verify arithmetic", numeric.contains("37 times 19") &&
+          numeric.contains("Added 41 to the previous result of 703, producing 744."), numeric)
+    let formatted = ChatMessage(author: .claude, text: "37 × 19 = **703**")
+    check("background: read a formatted arithmetic answer", BackgroundWork.extract([question, formatted, addRequest, result])?.text == numeric, numeric)
+    let mismatch = BackgroundWork.extract([question, number, addRequest, ChatMessage(author: .claude, text: "745")])?.text ?? ""
+    check("background: no invented operation for an incorrect answer", !mismatch.contains("Added") && mismatch.contains("745"), mismatch)
+    let review = ChatMessage(author: .you, text: "Review this code.")
+    let finding = #"{"findings":[{"issue":"Authorization allows either permission","fix":"Replace OR with AND"}]}"#
+    let ticks = String(repeating: "\u{60}", count: 3)
+    let fenced = ticks + "json\n" + finding + "\n" + ticks
+    for answer in [finding, fenced, "Review:\n\n" + fenced] {
+        let response = ChatMessage(author: .claude, text: answer)
+        let report = BackgroundWork.extract([review, response])
+        let line = report?.text ?? ""
+        check("background: structured review presents a proposal", line.contains("Authorization") &&
+              line.contains("Suggested fix") && line.contains("Replace OR with AND") && !line.contains("{") && report?.done.isEmpty == true, line)
+    }
+    for (answer, expected) in [(ticks + "swift\nlet x = 1\n" + ticks, "code sample"),
+                               ("| Key | Value |\n|---|---|\n| a | b |\n| b | c |", "table with 2 rows"),
+                               ("**Done.** All good.", "Done."), ("...", "No clear"), ("Yes", "Review this code.")] {
+        let line = BackgroundWork.extract([review, ChatMessage(author: .claude, text: answer)])?.text ?? ""
+        check("background: \(expected)", line.contains(expected) && !line.contains(ticks) && !line.contains("|"), line)
+    }
+    let transfer = ChatMessage(author: .notice, text: "", pass: PlanPass(from: "opus", to: "grok-4.7", step: "Review the plan"))
+    let pending = ChatMessage(author: .claude, text: "Ready.", planned: true)
+    check("background: delegation and proposed work aren't completion",
+          BackgroundWork.extract([review, transfer])?.text.contains("Delegated") == true &&
+          BackgroundWork.extract([review, pending])?.text.contains("awaiting approval") == true, "")
+    let restored = Session(record: SessionRecord(id: UUID(), title: "New session", updated: Date(),
+        messages: [ChatMessage(author: .notice, text: "Joined"), villages, list],
+        model: "opus", effort: "high", folder: "/tmp", unread: false))
+    restored.summary = Summary(text: "1.", done: [], at: Date(), messages: 3)
+    BackgroundWork.refresh(restored, restoring: true)
+    check("background: repair placeholders with an initial notice", restored.title == villages.text && restored.summary?.text == summaryList, restored.title)
+    restored.title = "My notes"
+    restored.titled = true
+    restored.messages[2] = partial
+    BackgroundWork.refresh(restored)
+    check("background: same-length history refresh preserves custom title",
+          restored.title == "My notes" && restored.summary?.text.contains("stopped") == true, "")
+
     let app = AppModel.shared
     for model in ["opus", "gpt-6.3-astra", "grok-4.7"] {
         let s = Session(record: SessionRecord(id: UUID(), title: "Fixture", updated: Date(), messages: [],

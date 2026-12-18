@@ -4,7 +4,10 @@ import Foundation
 /// Build offers to editors and apps. One process per open session; resumed by session id.
 final class GrokEngine: ProviderEngine {
     var sessionId: String? { didSet { briefing.named(sessionId, was: oldValue) } }
-    let briefing = Briefing()
+    static let desktopNote = """
+    Honor scope, format, read-only and no tools. Use named workspace paths directly. Reuse fresh reads unless tools require otherwise. Batch safe independent reads, expand as needed, wait over polling. Keep detail, checks, approvals and safeguards.
+    """ + "\n" + Told.formats
+    let briefing = Briefing(app: GrokEngine.desktopNote)
     // Model and thinking switch live, the way Grok's own picker does.
     var model: String { didSet { if model != oldValue { setOption("model", model) } } }
     var effort: String { didSet { if effort != oldValue { setOption("reasoning_effort", Self.effortId(effort)) } } }
@@ -27,13 +30,15 @@ final class GrokEngine: ProviderEngine {
     private let onEvents: ([EngineEvent]) -> Void
     private var process: Process?
     private var input: FileHandle?
-    private var pending = Data()
-    private let queue = DispatchQueue(label: "grok.read")
+    private var usage: GrokStreamUsage?
     private var nextId = 1
     private var replies: [Int: ([String: Any]) -> Void] = [:]
     private var waiting: [() -> Void] = []
     private var ready = false
     private var idleClose: DispatchWorkItem?
+    private var opened: Access = .ask            // what the running session was opened with: see Access.grokFlags
+    private var reopen = false                   // the access changed mid-turn; applied before the next message
+    private var lowered = false                  // that turn was stopped because its access was lowered
     private var loading = false                  // a resumed session replays its history: not shown again
     private var steps: [String: Step] = [:]      // tool calls in this turn, by id
     private var window: Int?                     // the model's context window
@@ -66,7 +71,10 @@ final class GrokEngine: ProviderEngine {
     // MARK: Talking to Grok
 
     func prewarm() {
-        guard process?.isRunning != true else { return }
+        guard process?.isRunning != true else {
+            if idleClose?.isCancelled == false { scheduleIdleClose() }   // you're back: don't close while you type
+            return
+        }
         try? start()
         scheduleIdleClose()
     }
@@ -75,6 +83,7 @@ final class GrokEngine: ProviderEngine {
 
     private func send(_ text: String, attachments: [URL], again: Bool) throws {
         idleClose?.cancel()
+        if reopen { shutdown() }
         if process?.isRunning != true { try start() }
         var blocks: [[String: Any]] = []
         var files: [String] = []
@@ -89,18 +98,27 @@ final class GrokEngine: ProviderEngine {
         whenReady { [self] in
             guard let sid = sessionId else { return }
             var blocks = blocks
-            if lost, let recap = recap?(), !recap.isEmpty {
+            var extra = 0
+            if lost {
                 lost = false
-                blocks.insert(["type": "text", "text": recap], at: 0)
+                if let recap = recap?(), !recap.isEmpty {
+                    extra += recap.utf8.count
+                    blocks.insert(["type": "text", "text": recap], at: 0)
+                }
             }
-            if let news = briefing.news(for: sid) { blocks.append(["type": "text", "text": news]) }
-            if ClaudeEngine.wantsTime(text) { blocks.append(["type": "text", "text": ClaudeEngine.timeNote]) }
-            if ClaudeEngine.wantsPicture(text) { blocks.append(["type": "text", "text": ClaudeEngine.pictureReminder]) }
+            let reminder = ClaudeEngine.reminder(for: text, includeChart: false)
+            for note in [briefing.news(for: sid), reminder].compactMap({ $0 }) {
+                extra += note.utf8.count
+                blocks.append(["type": "text", "text": note])
+            }
             onEvents([.activity("Working it out")])
             steps = [:]
             // The reply to session/prompt is the end of the turn.
+            usage = GrokStreamUsage()
+            onEvents(briefing.submitted(extra: extra))
             request("session/prompt", ["sessionId": sid, "prompt": blocks], failed: { [weak self] err in
                 guard let self else { return }
+                self.recordUsage(err)
                 let why = Self.reason(err)
                 // It no longer has this thread: a new one, with the chat so far, answers instead of an error.
                 if !again, why?.contains("unknown session id") == true {
@@ -110,31 +128,48 @@ final class GrokEngine: ProviderEngine {
                     do { try self.send(text, attachments: attachments, again: true) } catch { self.onEvents([.turnDone(error: error.localizedDescription)]) }
                     return
                 }
-                self.onEvents([.turnDone(error: why ?? "Grok couldn't answer")])
+                let stopped = self.closeIfAccessChanged()
+                self.onEvents([.turnDone(error: stopped ?? why ?? "Grok couldn't answer")])
             }) { [weak self] r in
                 guard let self else { return }
                 self.scheduleIdleClose()
                 let reason = r["stopReason"] as? String ?? "end_turn"
-                if let m = r["_meta"] as? [String: Any], let read = m["inputTokens"] as? Int {
-                    self.onEvents([.turnTokens(TokenUse(read: read, cached: m["cachedReadTokens"] as? Int, written: m["outputTokens"] as? Int ?? 0, thought: m["reasoningTokens"] as? Int))])
-                }
+                self.recordUsage(r)
+                if let stopped = self.closeIfAccessChanged() { return self.onEvents([.turnDone(error: stopped)]) }
                 self.onEvents([.turnDone(error: ["refusal": "Grok declined to answer this one.", "max_tokens": "The reply hit Grok's length limit."][reason])])
             }
         }
     }
 
+    private func recordUsage(_ result: [String: Any] = [:]) {
+        let final = usage?.finish(result)
+        usage = nil
+        if let final { onEvents([.turnTokens(final)]) }
+    }
+
     /// Stop the way Grok's editors do: cancel the turn, keep the session.
     func stop() {
-        guard let sid = sessionId else { process?.interrupt(); return }
+        guard ready, let sid = sessionId else {
+            shutdown()
+            onEvents([.exited])
+            return
+        }
+        usage?.cancelled = true
         write(["method": "session/cancel", "params": ["sessionId": sid]])
     }
 
     func shutdown() {
+        briefing.sessionToolsReady = false
         idleClose?.cancel()
         process?.terminate()
         process = nil
         input = nil
         ready = false
+        loading = false
+        reopen = false
+        lowered = false
+        notes = 0
+        usage = nil
         waiting = []
         replies = [:]
     }
@@ -143,9 +178,22 @@ final class GrokEngine: ProviderEngine {
         respond(a.id, ["outcome": ["outcome": "selected", "optionId": allow ? "allow-once" : "reject-once"]])
         // A note goes in as the next message; Grok queues it behind the turn in progress.
         if let note, !allow, let sid = sessionId {
-            request("session/prompt", ["sessionId": sid, "prompt": [["type": "text", "text": note]]])
+            sendNote(note, to: sid)
         }
     }
+
+    /// Its reply isn't one the chat started, but it is still work a change of access mustn't cut off unseen.
+    private func sendNote(_ note: String, to sid: String) {
+        notes += 1
+        let over: ([String: Any]) -> Void = { [weak self] _ in
+            guard let self else { return }
+            self.notes -= 1
+            guard self.notes == 0, self.usage == nil, let stopped = self.closeIfAccessChanged() else { return }
+            self.onEvents([.turnDone(error: stopped)])
+        }
+        request("session/prompt", ["sessionId": sid, "prompt": [["type": "text", "text": note]]], failed: over, over)
+    }
+    private var notes = 0
 
     /// Allowing for the rest of the session uses Grok's own "allow always" choice.
     func allowForSession(_ a: Approval) {
@@ -161,26 +209,66 @@ final class GrokEngine: ProviderEngine {
         respond(plan.id, ["outcome": approve ? "approved" : "rejected"])
         if approve, let mode { access = mode }
         if !approve, let note, let sid = sessionId {
-            request("session/prompt", ["sessionId": sid, "prompt": [["type": "text", "text": note]]])
+            sendNote(note, to: sid)
         }
     }
 
     private func setOption(_ id: String, _ value: String) {
         guard ready, let sid = sessionId else { return }
-        request("session/set_config_option", ["sessionId": sid, "configId": id, "value": ["value": value]])
+        request("session/set_config_option", ["sessionId": sid, "configId": id, "value": value])
     }
 
-    /// Harness's access levels onto Grok's modes: Ask, Accept edits, Plan, Auto and Always-approve.
+    /// Grok takes only Plan and its default mode live. Full and Auto are fixed when a session opens, and lowering
+    /// them with set_mode is accepted but ignored, so those changes reopen the same session.
     private func applyAccess() {
-        guard !readOnly, ready, let sid = sessionId else { return }
-        let mode: String = switch access {
-        case .ask: "default"
-        case .acceptEdits: "acceptEdits"
-        case .plan: "plan"
-        case .auto: "auto"
-        case .full: "bypassPermissions"
+        guard !readOnly, process?.isRunning == true else { return }
+        if access.grokFlags == opened.grokFlags {
+            reopen = false
+            return setMode()
         }
-        request("session/set_mode", ["sessionId": sid, "modeId": mode])
+        guard usage != nil || notes > 0 else {
+            let held = waiting
+            shutdown()
+            guard !held.isEmpty else { return }
+            waiting = held
+            do { try start() } catch {
+                waiting = []
+                onEvents([.turnDone(error: error.localizedDescription)])
+            }
+            return
+        }
+        // A higher level can wait for the next message. A lower one can't: this turn would keep acting without asking.
+        reopen = true
+        setMode()
+        if opened == .full || (opened == .auto && access != .full) {
+            lowered = true
+            stop()
+            // It must not go on with the higher access if it never answers the cancel.
+            let p = process
+            DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in
+                guard let self, self.process === p, self.lowered else { return }
+                self.recordUsage()
+                self.shutdown()
+                self.onEvents([.turnDone(error: Self.accessStop)])
+            }
+        }
+    }
+
+    private func setMode() {
+        guard ready, let sid = sessionId else { return }
+        request("session/set_mode", ["sessionId": sid, "modeId": access == .plan ? "plan" : "default"])
+    }
+
+    private static let accessStop = "Stopped so Grok's new access applies. Send a message to carry on."
+
+    /// The turn is over: close a session whose access no longer matches. The next message reopens it.
+    private func closeIfAccessChanged() -> String? {
+        // A higher level can wait for a note it's still answering.
+        guard lowered || reopen && notes == 0 else { return nil }
+        let stopped = lowered
+        lowered = false
+        if reopen { shutdown() }
+        return stopped ? Self.accessStop : nil
     }
 
     // MARK: Process
@@ -188,6 +276,7 @@ final class GrokEngine: ProviderEngine {
     private var catalogGeneration = 0
 
     private func start() throws {
+        briefing.sessionToolsReady = false
         catalogGeneration = ModelPreferences.generation(.grok)
         guard let exe = Self.executable else { throw GrokMissing() }
         let p = Process()
@@ -195,23 +284,31 @@ final class GrokEngine: ProviderEngine {
         p.arguments = (readOnly ? GrokSessions.readOptions : []) + ["agent", "stdio"]
         p.currentDirectoryURL = folder
         var env = ProcessInfo.processInfo.environment
+        // A shell-launched app can inherit the launcher's directory. Keep tools
+        // resolving relative paths in the same workspace as the ACP session.
+        env["PWD"] = folder.path
         env["PATH"] = "\(Self.home)/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:" + (env["PATH"] ?? "")
         p.environment = env
         let inPipe = Pipe(), outPipe = Pipe()
         p.standardInput = inPipe
         p.standardOutput = outPipe
         p.standardError = FileHandle.nullDevice
-        outPipe.fileHandleForReading.follow { [weak self] data in self?.queue.async { self?.consume(data) } }
-        p.terminationHandler = { [weak self] proc in
+        ProviderOutput().follow(outPipe, process: p) { [weak self, weak p] rows, ended in
             DispatchQueue.main.async {
-                guard let self, self.process === proc else { return }
+                guard let self, let p else { return }
+                for row in rows {
+                    guard self.process === p else { return }
+                    self.handle(row)
+                }
+                guard ended, self.process === p else { return }
                 self.process = nil
+                self.input = nil
                 self.ready = false; self.loading = false
-                self.waiting = []; self.replies = [:]   // a message you stopped isn't sent with the next one
+                self.waiting = []; self.replies = [:]
+                self.recordUsage()
                 self.onEvents([.exited])
             }
         }
-        pending.removeAll()
         try p.run()
         process = p
         input = inPipe.fileHandleForWriting
@@ -221,7 +318,11 @@ final class GrokEngine: ProviderEngine {
 
     /// Opens the saved session, or a new one. A resumed session replays its history first; that is skipped.
     private func open() {
-        let meta: [String: Any] = ["rules": ClaudeEngine.systemNote, "yoloMode": access == .full, "autoMode": access == .auto]
+        // ACP keeps the original system prompt on load. Only fresh sessions
+        // consume rules. On resume, Briefing.news delivers changed sections.
+        opened = access
+        let resuming = sessionId != nil
+        let meta: [String: Any] = access.grokFlags
         let opened: ([String: Any]) -> Void = { [weak self] r in
             guard let self else { return }
             self.loading = false
@@ -230,15 +331,28 @@ final class GrokEngine: ProviderEngine {
             self.readModels(r["models"] as? [String: Any])
             self.ready = true
             self.onEvents([.started(sessionId: self.sessionId ?? "", model: self.model)])
-            self.setOption("model", self.model)
-            self.setOption("reasoning_effort", Self.effortId(self.effort))
-            if self.access != .ask { self.applyAccess() }
+            // A model switch can rewrite the system prompt. Retain the exact
+            // active model only when the server confirms it unambiguously.
+            let modelMatches = Self.confirmed("model", self.model, in: r)
+            if !modelMatches { self.setOption("model", self.model) }
+            let effort = Self.effortId(self.effort)
+            if !modelMatches || !Self.confirmed("reasoning_effort", effort, in: r) {
+                self.setOption("reasoning_effort", effort)
+            }
+            // A saved session keeps Plan when it reopens, so leaving Plan has to be said too.
+            if resuming || self.access == .plan { self.setMode() }
             let held = self.waiting
             self.waiting = []
             held.forEach { $0() }
         }
-        let fresh = { [weak self] in
+        let fresh = { [weak self] (opened: @escaping ([String: Any]) -> Void) in
             guard let self else { return }
+            // Select the right agent before it builds its initial context.
+            // Older servers can ignore these hints and use the setters above.
+            var meta = meta
+            meta["rules"] = self.briefing.launchNote()
+            meta["modelId"] = self.model
+            meta["reasoningEffort"] = Self.effortId(self.effort)
             self.request("session/new", ["cwd": self.folder.path, "mcpServers": self.mcp, "_meta": meta], failed: { [weak self] err in
                 self?.shutdown()   // the next message starts it again, instead of waiting for a session that never opened
                 self?.onEvents([.turnDone(error: Self.reason(err) ?? "Grok couldn't start")])
@@ -248,13 +362,31 @@ final class GrokEngine: ProviderEngine {
             loading = true
             request("session/load", ["sessionId": id, "cwd": folder.path, "mcpServers": mcp, "_meta": meta], failed: { [weak self] _ in
                 self?.loading = false
-                self?.lost = true
-                self?.onEvents([.lostThread])
-                fresh()   // the saved session is gone: start a new one that gets the chat so far
+                // The saved session is gone: start a new one that gets the chat so far. If that can't start
+                // either, the trouble is elsewhere, and the saved one is still there once it's fixed.
+                fresh { r in
+                    self?.lost = true
+                    self?.onEvents([.lostThread])
+                    opened(r)
+                }
             }) { r in var r = r; r["sessionId"] = id; opened(r) }
         } else {
-            fresh()
+            fresh(opened)
         }
+    }
+
+    static func confirmed(_ key: String, _ value: String, in session: [String: Any]) -> Bool {
+        var matched = false
+        if key == "model", let current = (session["models"] as? [String: Any])?["currentModelId"] as? String {
+            guard current == value else { return false }
+            matched = true
+        }
+        let options = session["configOptions"] as? [[String: Any]] ?? []
+        for option in options where option["id"] as? String == key {
+            guard option["currentValue"] as? String == value else { return false }
+            matched = true
+        }
+        return matched && !value.isEmpty
     }
 
     /// Grok's models and their thinking levels, kept for the model menu.
@@ -274,7 +406,7 @@ final class GrokEngine: ProviderEngine {
     private func write(_ obj: [String: Any]) {
         var obj = obj
         obj["jsonrpc"] = "2.0"
-        guard var line = try? JSONSerialization.data(withJSONObject: obj) else { return }
+        guard var line = try? JSONSerialization.data(withJSONObject: obj, options: .sortedKeys) else { return }
         line.append(0x0A)
         if Self.debug { FileHandle.standardError.write("→ ".data(using: .utf8)! + line) }
         try? input?.write(contentsOf: line)
@@ -307,17 +439,6 @@ final class GrokEngine: ProviderEngine {
         DispatchQueue.main.asyncAfter(deadline: .now() + 600, execute: w)
     }
 
-    private func consume(_ data: Data) {
-        pending.append(data)
-        while let nl = pending.firstIndex(of: 0x0A) {
-            let line = pending[pending.startIndex..<nl]
-            pending.removeSubrange(pending.startIndex...nl)
-            if Self.debug { FileHandle.standardError.write("← ".data(using: .utf8)! + line.prefix(400) + Data([0x0A])) }
-            guard let d = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any] else { continue }
-            DispatchQueue.main.async { [weak self] in self?.handle(d) }
-        }
-    }
-
     // MARK: Grok → events
 
     private func handle(_ d: [String: Any]) {
@@ -344,7 +465,7 @@ final class GrokEngine: ProviderEngine {
             let kind = call["kind"] as? String ?? ""
             var tool = kind == "execute" ? "Bash" : kind == "edit" ? ((raw["variant"] as? String) == "Write" ? "Write" : "Edit")
                 : kind == "fetch" ? "WebFetch" : (call["title"] as? String ?? "a tool")
-            if let real = raw["tool_name"] as? String { tool = real; raw = raw["tool_input"] as? [String: Any] ?? [:] }   // through use_tool
+            if kind != "execute", kind != "edit", let real = raw["tool_name"] as? String { tool = real; raw = raw["tool_input"] as? [String: Any] ?? [:] }   // through use_tool
             var summary = raw["command"] as? String ?? (raw["file_path"] as? String).map { ($0 as NSString).lastPathComponent }
                 ?? (call["title"] as? String ?? "")
             // A connection's tool ("server__tool"): said like Claude's, "Clicked: OK", "Looked at the screen".
@@ -370,15 +491,17 @@ final class GrokEngine: ProviderEngine {
     }
 
     private func notification(_ method: String, _ p: [String: Any]) -> [EngineEvent] {
+        if let id = p["sessionId"] as? String, id != sessionId { return [] }
         switch method {
         case "session/update":
             guard !loading, let u = p["update"] as? [String: Any] else { return [] }
             return update(u)
         case "_x.ai/session_notification":
-            guard let u = p["update"] as? [String: Any] else { return [] }
+            guard !loading, let u = p["update"] as? [String: Any] else { return [] }
             switch u["sessionUpdate"] as? String {
             case "response_completed":
                 // How full the context is: what the last model call read.
+                usage?.observe(u)
                 let use = u["usage"] as? [String: Any] ?? [:]
                 let used = (use["input_tokens"] as? Int ?? 0) + (use["cache_read_input_tokens"] as? Int ?? 0)
                 return used > 0 ? [.context(used: used, window: window)] : []
@@ -419,7 +542,7 @@ final class GrokEngine: ProviderEngine {
             steps[id] = s
             let status = u["status"] as? String
             guard status == "completed" || status == "failed" else { return [.step(s)] }
-            return [.step(s), .stepResult(id: id, output: String(Self.output(u).prefix(6000)), failed: status == "failed", image: Self.image(u))]
+            return [.step(s), .stepResult(id: id, output: Step.kept(Self.output(u)), failed: status == "failed", image: Self.image(u))]
         case "plan":
             let entries = (u["entries"] as? [[String: Any]] ?? []).compactMap { $0["content"] as? String }
             var s = Step(id: "plan-\(UUID().uuidString)", kind: .plan, tool: "plan", title: "Updated the plan")
@@ -513,4 +636,74 @@ final class GrokEngine: ProviderEngine {
 
 struct GrokMissing: LocalizedError {
     var errorDescription: String? { "Grok Build isn't installed. Install it, sign in once with `grok login`, then try again." }
+}
+
+/// Grok 1.0.112 reports each inference in response_completed. After tools,
+/// session/prompt repeats only the last call. Other versions may provide a sum.
+struct GrokStreamUsage {
+    private var calls: [TokenUse] = []
+    private var indices: [String: Int] = [:]
+    private var lastWasUnkeyed = false
+    private var ambiguous = false
+    var cancelled = false
+
+    mutating func observe(_ update: [String: Any]) {
+        guard let raw = update["usage"] as? [String: Any], raw["input_tokens"] is Int || raw["output_tokens"] is Int else { return }
+        var use = TokenUse(claude: raw)
+        use.thought = raw["reasoning_tokens"] as? Int
+        if let id = (update["responseId"] ?? update["response_id"] ?? update["id"]) as? String, !id.isEmpty {
+            if let index = indices[id] {
+                calls[index] = use
+                return
+            }
+            indices[id] = calls.count
+            lastWasUnkeyed = false
+        } else {
+            // Identical adjacent counters without an ID could be a replay.
+            if lastWasUnkeyed && calls.last == use {
+                ambiguous = true
+                return
+            }
+            lastWasUnkeyed = true
+        }
+        calls.append(use)
+    }
+
+    func finish(_ result: [String: Any]) -> TokenUse? {
+        let interrupted = cancelled || result["stopReason"] as? String == "cancelled"
+        // The turn's own total. It includes helpers, whose calls come under another session.
+        let seen = calls.reduce(TokenUse(), +)
+        if let raw = (result["_meta"] as? [String: Any])?["usage"] as? [String: Any],
+           (raw["modelCalls"] as? Int ?? 0) >= max(1, calls.count),
+           let read = raw["inputTokens"] as? Int, let output = raw["outputTokens"] as? Int,
+           read + output > 0, read >= seen.read, output >= seen.written {
+            return TokenUse(read: read, cached: raw["cachedReadTokens"] as? Int, written: output,
+                            made: raw["cacheCreationTokens"] as? Int ?? seen.made,
+                            thought: raw["reasoningTokens"] as? Int, partial: interrupted ? true : nil)
+        }
+        if let raw = result["_meta"] as? [String: Any],
+           let last = calls.last, last.total > 0,
+           raw["inputTokens"] as? Int == last.read, raw["outputTokens"] as? Int == last.written {
+            let tail = TokenUse(read: last.read, cached: last.reportedCache ?? (raw["cachedReadTokens"] as? Int),
+                                written: last.written, made: last.made,
+                                thought: raw["reasoningTokens"] as? Int ?? last.thought,
+                                partial: interrupted || ambiguous ? true : nil)
+            return calls.dropLast().reduce(tail, +)
+        }
+        var measured = calls.reduce(TokenUse(), +)
+        if let raw = result["_meta"] as? [String: Any],
+           let read = raw["inputTokens"] as? Int, let output = raw["outputTokens"] as? Int {
+            if read >= measured.read, output >= measured.written, read + output > 0 || !interrupted {
+                return TokenUse(read: read, cached: raw["cachedReadTokens"] as? Int, written: output,
+                                thought: raw["reasoningTokens"] as? Int, partial: interrupted ? true : nil)
+            }
+        }
+        guard measured.total > 0 else { return nil }
+        measured.partial = true
+        return measured
+    }
+}
+
+private extension Access {
+    var grokFlags: [String: Bool] { ["yoloMode": self == .full, "autoMode": self == .auto] }
 }

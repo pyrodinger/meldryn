@@ -14,6 +14,11 @@ enum EngineEvent {
     case turnDone(error: String?)
     case exited
     case lostThread             // the saved thread couldn't be resumed; a new one started with a recap
+    case submitted
+    case connectorStartup(deferred: Bool, stable: Bool?)
+    case contextBytes(instructions: Int, memory: Int, extra: Int)
+    case usageIdentity(thread: String, turn: String)
+    case lateUsage(thread: String, turn: String, use: TokenUse)
     case turnTokens(TokenUse)   // what the turn used, as the tool reported it
     case approval(Approval)     // the model wants to use a tool and is waiting for an answer
     case approvalCancelled(String)
@@ -155,6 +160,7 @@ struct Usage: Codable, Equatable {
 struct SetupInfo: Equatable {
     struct Connection: Equatable { var name: String; var status: String; var id = "" }   // id: the server's full name, for signing in
     var connections: [Connection] = []
+    var toolCount: Int?
     var skills = 0, plugins = 0, agents = 0
     var pluginIds: [String] = []   // "name@source", for turning one off in a chat
     var memoryFolder: URL?
@@ -164,13 +170,32 @@ struct SetupInfo: Equatable {
 /// Drives Claude Code (`claude -p`) over its streaming JSON protocol.
 /// One process per open session; it stays up between turns and is closed after a quiet spell.
 final class ClaudeEngine {
-    var sessionId: String? { didSet { briefing.named(sessionId, was: oldValue) } }
+    var sessionId: String? {
+        didSet {
+            briefing.named(sessionId, was: oldValue)
+            if connectorsDeferred && oldValue == nil { deferredThread = sessionId }
+            if sessionId != oldValue { resumeAt = nil }   // the rewound copy has its own id from here
+        }
+    }
     let briefing = Briefing()
-    // Model and access switch live, the way Claude Code does. Thinking level needs a fresh start,
-    // which waits for the next message so a reply in progress is never cut off.
+    // Model and access switch live, the way Claude Code does. What needs a fresh start waits for the
+    // next message, so a reply in progress is never cut off.
     var model: String { didSet { if model != oldValue { control(["subtype": "set_model", "model": model]) } } }
-    var effort: String { didSet { if effort != oldValue, process != nil { restartBeforeNextMessage = true } } }
-    var access: Access = .ask { didSet { if !readOnly, access != oldValue { control(["subtype": "set_permission_mode", "mode": access.rawValue]) } } }
+    // Thinking changes live too. Until Claude Code confirms it, the next message would restart it instead.
+    var effort: String { didSet {
+        guard effort != oldValue, process != nil else { return }
+        efforts += 1
+        effortWaiting = true
+        control(["subtype": "apply_flag_settings", "settings": ["effortLevel": effort]], id: "effort-\(efforts)")
+    } }
+    private var efforts = 0, effortWaiting = false
+    var access: Access = .ask { didSet {
+        guard !readOnly, access != oldValue else { return }
+        control(["subtype": "set_permission_mode", "mode": access.rawValue])
+        // Claude Code refuses Full access in a process that began without it.
+        if access == .full, process != nil, !openedFull { restartBeforeNextMessage = true }
+    } }
+    private var openedFull = false
     var restartBeforeNextMessage = false
     var folder: URL
     var recap: (() -> String)?
@@ -178,17 +203,40 @@ final class ClaudeEngine {
     var readOnly = false
     var chatId: UUID?
     /// What Claude sees in this chat; a change takes effect from the next message, in the same conversation.
-    var tools = ToolChoice() { didSet { if tools != oldValue, process != nil { restartBeforeNextMessage = true } } }
+    /// One you turn off goes at once, so a message still waiting, or a tool arriving late, can't use it.
+    var tools = ToolChoice() { didSet {
+        guard tools != oldValue, process != nil else { return }
+        restartBeforeNextMessage = true
+        // mcp_toggle would also save the choice for every other Claude session. This stays in the process.
+        if !Set(tools.offConnections).subtracting(oldValue.offConnections).isEmpty {
+            control(["subtype": "apply_flag_settings", "settings": ["permissions": ["deny": tools.offConnections.map(ToolChoice.prefix)]]])
+        }
+    } }
     static var extraArgs: [String] = []          // test kits only: extra tools to connect
     var program = ClaudeEngine.executable        // test kits only: a stand-in for Claude Code
+    private var request: [[String: Any]] = []    // what this turn was asked, for a reply that has to start over
     private var lastMessage: [String: Any]?   // sent again in a new thread if the saved one is gone
 
     private let onEvents: ([EngineEvent]) -> Void
     private var process: Process?
+    // Keep the scope across an idle process exit, but never inherit it on another thread.
+    private var connectorsDeferred = false
+    private var hinted = false
+    private var deferredThread: String? {
+        didSet {
+            guard deferredThread != oldValue else { return }
+            Self.deferredThreads = (Self.deferredThreads.filter { $0 != oldValue } + [deferredThread].compactMap { $0 }).suffix(100)
+        }
+    }
+    /// Kept between launches: reopening the app shouldn't load every tool into a chat that never had them.
+    private static var deferredThreads: [String] {
+        get { UserDefaults.standard.stringArray(forKey: "deferredThreads") ?? [] }
+        set { UserDefaults.standard.set(newValue, forKey: "deferredThreads") }
+    }
+    private var recovering = false   // a tool it looked for isn't loaded: connecting them, then carrying on
     private var input: FileHandle?
-    private var pending = Data()
+    private var extraBytes = 0
     private var idleClose: DispatchWorkItem?
-    private let queue = DispatchQueue(label: "claude.read")
 
     init(sessionId: String?, model: String, effort: String, folder: URL, onEvents: @escaping ([EngineEvent]) -> Void) {
         self.sessionId = sessionId
@@ -196,6 +244,7 @@ final class ClaudeEngine {
         self.effort = effort
         self.folder = folder
         self.onEvents = onEvents
+        if let sessionId, Self.deferredThreads.contains(sessionId) { deferredThread = sessionId }
     }
 
     nonisolated(unsafe) static var executable: URL? = {
@@ -216,9 +265,16 @@ final class ClaudeEngine {
     }()
 
     func prewarm() {
+        prewarm(connectors: deferredThread != nil && deferredThread == sessionId ? .deferDiscovery : .standard)
+    }
+
+    func prewarm(connectors: ClaudeConnectors) {
         if restartBeforeNextMessage { shutdown(); restartBeforeNextMessage = false }
-        guard process?.isRunning != true else { return }
-        try? start()
+        guard process?.isRunning != true else {
+            if idleClose?.isCancelled == false { scheduleIdleClose() }   // you're back: don't close while you type
+            return
+        }
+        try? start(deferConnectors: canDefer(connectors, attachments: []))
         scheduleIdleClose()
     }
 
@@ -231,11 +287,20 @@ final class ClaudeEngine {
     private var turnOpen = false
     private var waitForRead: DispatchWorkItem?
 
-    var canSteer: Bool { turnOpen && !interrupting && !restartBeforeNextMessage && process?.isRunning == true }
+    var canSteer: Bool { turnOpen && !interrupting && !recovering && !restartBeforeNextMessage && process?.isRunning == true }
+
+    private func canDefer(_ scope: ClaudeConnectors, attachments: [URL]) -> Bool {
+        scope == .deferDiscovery && !readOnly && attachments.isEmpty && unread.isEmpty &&
+            resumeAt == nil && (sessionId == nil || sessionId == deferredThread)
+    }
+
+    func requiresConnectorResume(_ text: String, attachments: [URL]) -> Bool {
+        connectorsDeferred && !canDefer(ClaudeConnectors(request: text, folder: folder), attachments: attachments)
+    }
 
     /// Claude Code takes a message typed mid-turn and reads it between steps, as in its own app.
     func steer(_ text: String, attachments: [URL], heard: @escaping (Bool) -> Void) {
-        guard canSteer else { return heard(false) }
+        guard canSteer, !requiresConnectorResume(text, attachments: attachments) else { return heard(false) }
         let id = UUID().uuidString.lowercased(), content = Self.content(text, attachments)
         steers.append((id, content, heard))
         do { try write(["type": "user", "uuid": id, "message": ["role": "user", "content": content]]) }
@@ -280,36 +345,90 @@ final class ClaudeEngine {
         return content
     }
 
+    /// Assembled text can quote anyone, so it never decides which tools to load.
     func send(_ text: String, attachments: [URL] = []) throws {
+        try sendRequest(text, attachments: attachments, connectors: .standard)
+    }
+
+    func sendRequest(_ text: String, attachments: [URL], connectors: ClaudeConnectors) throws {
         idleClose?.cancel()
-        if restartBeforeNextMessage { shutdown(); restartBeforeNextMessage = false }
-        if process?.isRunning != true { try start() }
+        var recapBytes = 0
+        let startWithLocalTools = connectors == .discoverInBackground && sessionId == nil &&
+            !readOnly && attachments.isEmpty && unread.isEmpty && resumeAt == nil
+        let postpone = canDefer(connectors, attachments: attachments)
+        if restartBeforeNextMessage || effortWaiting || connectorsDeferred != postpone {
+            shutdown()
+            restartBeforeNextMessage = false
+        }
+        if process?.isRunning != true { try start(deferConnectors: postpone) }
         var content = unread + Self.content(text, attachments)
+        returning = unread
         unread = []
-        if let news = briefing.news(for: sessionId) { content.append(["type": "text", "text": news]) }
-        if Self.wantsPicture(text) { content.append(["type": "text", "text": Self.pictureReminder]) }
-        if Self.wantsTime(text) { content.append(["type": "text", "text": Self.timeNote]) }
-        if Self.wantsChart(text) { content.append(["type": "text", "text": Self.chartReminder]) }
+        if lostEarly {
+            lostEarly = false
+            if let recap = recap?(), !recap.isEmpty {
+                content.insert(["type": "text", "text": recap], at: 0)
+                recapBytes = recap.utf8.count
+            }
+        }
+        let reminder = Self.reminder(for: text, workspace: attachments.isEmpty && !readOnly ? folder : nil,
+                                     sourceTask: startWithLocalTools)
+        extraBytes = recapBytes + (reminder?.utf8.count ?? 0)
+        if let reminder { content.append(["type": "text", "text": reminder]) }
+        if postpone, !hinted {
+            hinted = true
+            content.append(["type": "text", "text": MissedTool.hint])
+            extraBytes += MissedTool.hint.utf8.count
+        }
         let message: [String: Any] = ["type": "user", "message": ["role": "user", "content": content]]
         lastMessage = sessionId == nil ? nil : message
-        if settling { held = message; onEvents([.activity("Connecting your tools")]); return }
+        request = content
+        if settling {
+            startup?.localStart = startWithLocalTools
+            hold(message)
+            onEvents([.activity("Connecting your tools")])
+            return
+        }
+        try submit(message)
+    }
+
+    private func submit(_ message: [String: Any]) throws {
+        // Connections may still be opening when the user stops the turn.
+        // Only mark memory as delivered when we're ready to send it.
+        var message = message
+        var extra = extraBytes
+        if let news = briefing.news(for: sessionId),
+           var body = message["message"] as? [String: Any], var content = body["content"] as? [[String: Any]] {
+            content.append(["type": "text", "text": news])
+            body["content"] = content
+            message["message"] = body
+            extra += news.utf8.count
+        }
+        let startupEvent = EngineEvent.connectorStartup(deferred: connectorsDeferred, stable: catalogStable)
+        onEvents([startupEvent] + briefing.submitted(extra: extra))
+        asked = true
+        returning = []
         try write(message)
         turnOpen = true
     }
 
-    // MARK: Connections, before a reopened chat carries on
+    private func hold(_ message: [String: Any]) { asked = true; held = message }
+    private var asked = false                    // whether this process was given anything to answer yet
+    private var lostEarly = false                // the saved thread turned out to be gone before anything was sent
+    private var returning: [[String: Any]] = []  // messages of yours inside the held one: a Stop puts them back
 
-    /// A new chat sent before the connections are up starts without them, and reads most of itself again when they arrive.
-    /// A chat that's reopened has a list of tools in it already. Sent before the connections are back, the message
-    /// would tell Claude they're all gone, then back again, and it would read the whole chat anew each time. So it
-    /// waits for the ones that were up last time, 6 seconds at most; opening the chat has usually covered it.
-    private var settling = false
+    // MARK: First send after launch
+
+    private var startup: ClaudeToolStartup?
+    private var catalogStable: Bool?
+    private var settling: Bool { startup != nil }
     private var held: [String: Any]?
-    static let settleAtMost: TimeInterval = 6, settleNew: TimeInterval = 3
-    private var longest = settleAtMost
     /// By folder, since a project can have its own.
+    static func usuallyUp(_ folder: URL) -> Set<String>? {
+        (UserDefaults.standard.dictionary(forKey: "connectionsUp")?[folder.path] as? [String]).map { Set($0) }
+    }
     private var usuallyUp: Set<String>? {
-        get { (UserDefaults.standard.dictionary(forKey: "connectionsUp")?[folder.path] as? [String]).map { Set($0) } }
+        get { Self.usuallyUp(folder) }
         set {
             var all = UserDefaults.standard.dictionary(forKey: "connectionsUp") ?? [:]
             all[folder.path] = newValue?.sorted()
@@ -317,30 +436,51 @@ final class ClaudeEngine {
         }
     }
 
-    private func settle(_ p: Process, since: Date) {
-        guard settling, process === p else { return }
-        startedAt = since
-        if Date().timeIntervalSince(since) > longest { return settled() }
-        try? write(["type": "control_request", "request_id": "settle", "request": ["subtype": "mcp_status"]])
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in self?.settle(p, since: since) }
+    private var missingBefore: Set<String> {
+        get { Set((UserDefaults.standard.dictionary(forKey: "connectionsMissing")?[folder.path] as? [String]) ?? []) }
+        set {
+            var all = UserDefaults.standard.dictionary(forKey: "connectionsMissing") ?? [:]
+            all[folder.path] = newValue.isEmpty ? nil : newValue.sorted()
+            UserDefaults.standard.set(all, forKey: "connectionsMissing")
+        }
     }
-    private var up: Set<String> = [], coming: Set<String> = []
-    private var startedAt = Date()
-    private func connections(_ list: [[String: Any]]) {
-        guard settling else { return }
-        func names(_ keep: (String) -> Bool) -> Set<String> { Set(list.filter { keep($0["status"] as? String ?? "") }.compactMap { $0["name"] as? String }) }
-        up = names { $0 == "connected" }; coming = names { $0 == "pending" }
-        // The list itself fills in over the first second, so a missing name isn't an answer yet.
-        if let usual = usuallyUp?.subtracting(tools.offConnections) { if usual.isSubset(of: names { $0 != "pending" }) { settled() } }
-        else if Date().timeIntervalSince(startedAt) > 1.5, names({ $0 == "pending" }).isEmpty { settled() }
+
+    private func settle(_ p: Process) {
+        guard process === p, let began = startup?.start,
+              let limit = startup?.deadline(resuming: sessionId != nil) else { return }
+        let remaining = limit - (ProcessInfo.processInfo.systemUptime - began)
+        guard remaining > 0 else {
+            // One you removed would hold every later start for the full wait.
+            // Missing once can be a slow or offline start, so it goes only when the next one misses it too.
+            let gone = startup?.gone ?? []
+            let twice = gone.intersection(missingBefore)
+            if !twice.isEmpty { usuallyUp = usuallyUp?.subtracting(twice) }
+            missingBefore = gone.subtracting(twice)
+            return settled(stable: false)
+        }
+        guard let id = startup?.nextPoll() else { return }
+        try? write(["type": "control_request", "request_id": id, "request": ["subtype": "mcp_status"]])
+        DispatchQueue.main.asyncAfter(deadline: .now() + min(0.3, remaining)) { [weak self] in self?.settle(p) }
     }
-    private func settled() {
-        settling = false
-        // Kept: ones you turned off here, and ones a new chat's shorter wait didn't give time to connect.
-        usuallyUp = up.union(usuallyUp?.intersection(Set(tools.offConnections).union(sessionId == nil ? coming : [])) ?? [])
+
+    private func connections(_ list: [[String: Any]], poll: Int) {
+        guard let began = startup?.start,
+              let connected = startup?.observe(list, poll: poll, elapsed: ProcessInfo.processInfo.systemUptime - began)
+        else { return }
+        if !connected.isEmpty {
+            let disabled = usuallyUp?.intersection(tools.offConnections) ?? []
+            usuallyUp = connected.union(disabled)
+        }
+        if !missingBefore.isEmpty { missingBefore = [] }
+        settled(stable: true)
+    }
+
+    private func settled(stable: Bool) {
+        catalogStable = stable
+        startup = nil
         guard let m = held else { return }
         held = nil
-        do { try write(m); turnOpen = true } catch { onEvents([.turnDone(error: error.localizedDescription)]) }
+        do { try submit(m) } catch { onEvents([.turnDone(error: error.localizedDescription)]) }
     }
 
     /// Answers a tool request. Allowing passes the input back unchanged.
@@ -364,31 +504,69 @@ final class ClaudeEngine {
         ToolServer.handle(message, session: chatId, kind: server.replacingOccurrences(of: "harness-", with: ""), reply: respond)
     }
 
-    private func write(_ obj: [String: Any]) throws {
-        var line = try JSONSerialization.data(withJSONObject: obj)
+    static func wireLine(_ obj: [String: Any]) throws -> Data {
+        // Claude receives MCP tool schemas via control responses. Use stable key
+        // order across launches, including each nested JSON Schema object.
+        let options: JSONSerialization.WritingOptions = obj["type"] as? String == "control_response" ? [.sortedKeys] : []
+        var line = try JSONSerialization.data(withJSONObject: obj, options: options)
         line.append(0x0A)
-        try input?.write(contentsOf: line)
+        return line
+    }
+
+    private func write(_ obj: [String: Any]) throws {
+        try input?.write(contentsOf: Self.wireLine(obj))
     }
 
     /// Stops the current turn the way Claude Code does: an interrupt request, so what was written stays
     /// and the session stays open. If Claude doesn't answer it, fall back to stopping the process.
     func stop() {
+        recovering = false
         guard let p = process else { return }
         // Not sent yet, so there's nothing to interrupt.
-        if held != nil { held = nil; return onEvents([.turnDone(error: nil)]) }
+        if held != nil { held = nil; unread = returning; returning = []; return onEvents([.turnDone(error: nil)]) }
+        interrupt(p)
+        interrupting = true
+    }
+
+    private func interrupt(_ p: Process) {
         control(["subtype": "interrupt"])
         DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in
-            guard let self, self.process === p, self.interrupting else { return }
+            guard let self, self.process === p, self.interrupting || self.recovering else { return }
             p.interrupt()
         }
-        interrupting = true
+    }
+
+    /// The reply needs a tool this chat opened without. End it quietly and carry on with everything connected.
+    private func connectMissedTool(_ p: Process) {
+        guard connectorsDeferred, turnOpen, !interrupting, !recovering, sessionId != nil else { return }
+        recovering = true
+        onEvents([.activity("Connecting your tools")])
+        interrupt(p)
+    }
+
+    private func recover() {
+        recovering = false
+        let left = steers; steers = []
+        shutdown()
+        returning = unread + left.flatMap(\.content)
+        do {
+            try start(deferConnectors: false)
+            let content: [[String: Any]] = [["type": "text", "text": MissedTool.resume]] + returning
+            unread = []
+            left.forEach { $0.heard(true) }
+            extraBytes = MissedTool.resume.utf8.count
+            let message: [String: Any] = ["type": "user", "message": ["role": "user", "content": content]]
+            // A new thread wouldn't know what it was carrying on with.
+            lastMessage = ["type": "user", "message": ["role": "user", "content": request + returning]]
+            if settling { hold(message) } else { try submit(message) }
+        } catch { unread = returning; returning = []; onEvents([.turnDone(error: error.localizedDescription)]) }
     }
     private(set) var interrupting = false
 
     /// A control request to the running process. Nothing to do when none is running: the next start uses the new values.
-    private func control(_ request: [String: Any]) {
+    private func control(_ request: [String: Any], id: String = UUID().uuidString) {
         guard process?.isRunning == true else { return }
-        try? write(["type": "control_request", "request_id": UUID().uuidString, "request": request])
+        try? write(["type": "control_request", "request_id": id, "request": request])
     }
 
     /// Your answers to Claude's multiple-choice question: question text → chosen labels.
@@ -411,28 +589,43 @@ final class ClaudeEngine {
     func rewind(to mark: String?) {
         shutdown()
         lastMessage = nil
+        deferredThread = nil
         briefing.rewound(sessionId)
         if mark == nil { sessionId = nil }
         resumeAt = mark
     }
 
     func shutdown() {
+        briefing.sessionToolsReady = false
         idleClose?.cancel()
         if process?.isRunning == true { process?.terminate() }
         process = nil
+        recovering = false
+        hinted = false
+        connectorsDeferred = false
         input = nil
         turnOpen = false
-        settling = false; held = nil
+        startup = nil; held = nil
         waitForRead?.cancel()
     }
 
-    private func start() throws {
+    static func launchEnvironment(_ inherited: [String: String], executable: URL, folder: URL) -> [String: String] {
+        var env = inherited
+        // Changing Process.currentDirectoryURL alone leaves Meldryn's PWD in
+        // the environment. Relative paths should always start in this chat.
+        env["PWD"] = folder.resolvingSymlinksInPath().path
+        env["PATH"] = "\(executable.deletingLastPathComponent().path):/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:" + (env["PATH"] ?? "")
+        return env
+    }
+
+    private func start(deferConnectors: Bool = false) throws {
+        briefing.sessionToolsReady = false
         guard let exe = program else { throw EngineError.notInstalled }
         if !readOnly { try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true) }
         var args = ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
                     "--include-partial-messages", "--replay-user-messages", "--model", model, "--effort", effort,
                     "--permission-mode", readOnly ? "dontAsk" : access.rawValue, "--permission-prompt-tool", "stdio",
-                    "--append-system-prompt", Self.systemNote, "--thinking-display", "summarized"]
+                    "--append-system-prompt", briefing.launchNote(), "--thinking-display", "summarized"]
         if readOnly {
             try ClaudeSessions().checkReadPolicy()
             args += ClaudeSessions.readOptions + ["--settings", #"{"disableAllHooks":true,"autoMemoryEnabled":false}"#]
@@ -443,76 +636,133 @@ final class ClaudeEngine {
         if let sessionId {
             args += ["--resume", sessionId]
             // Claude Code's own rewind: a copy of the conversation up to that reply.
-            if let at = resumeAt { args += ["--resume-session-at", at, "--fork-session"]; resumeAt = nil }
+            if let at = resumeAt { args += ["--resume-session-at", at, "--fork-session"] }
         }
         args += Self.extraArgs
-        if !readOnly, let chatId { args += ToolServer.claudeArgs(for: chatId) }
+        if deferConnectors {
+            args.append("--strict-mcp-config")
+        } else if !readOnly, let chatId {
+            args += ToolServer.claudeArgs(for: chatId)
+        }
         let p = Process()
         p.executableURL = exe
         p.arguments = args
         p.currentDirectoryURL = folder
-        var env = ProcessInfo.processInfo.environment
-        env["PATH"] = "\(exe.deletingLastPathComponent().path):/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:" + (env["PATH"] ?? "")
+        var env = Self.launchEnvironment(ProcessInfo.processInfo.environment, executable: exe, folder: folder)
+        if deferConnectors { env["ENABLE_CLAUDEAI_MCP_SERVERS"] = "false" }
         p.environment = env
         let stdin = Pipe(), stdout = Pipe()
         p.standardInput = stdin
         p.standardOutput = stdout
         p.standardError = FileHandle.nullDevice
-        stdout.fileHandleForReading.follow { [weak self] chunk in self?.queue.async { self?.consume(chunk) } }
-        p.terminationHandler = { [weak self] _ in
-            DispatchQueue.main.async {
-                guard let self, self.process === p else { return }
-                self.process = nil
-                self.input = nil
-                self.waitForRead?.cancel()
-                self.turnOpen = false
-                self.unread += self.steers.flatMap(\.content); self.steers = []
-                self.onEvents([.exited])
+        let usage = ClaudeStreamUsage()
+        var missed = MissedTool()
+        ProviderOutput().follow(stdout, process: p) { [weak self, weak p] rows, ended in
+            guard let self, let p else { return }
+            if deferConnectors {
+                rows.forEach { missed.observe($0) }
+                if missed.ready { DispatchQueue.main.async { if self.process === p { self.connectMissedTool(p) } } }
             }
+            self.consume(rows, from: p, usage: usage, ended: ended)
         }
-        pending.removeAll()
         briefing.opening(new: sessionId == nil)
         try p.run()
         process = p
+        asked = false
+        openedFull = access == .full
+        effortWaiting = false
+        connectorsDeferred = deferConnectors
+        deferredThread = deferConnectors ? sessionId : nil
         input = stdin.fileHandleForWriting
-        // A new chat waits less: long enough for most connections, as Claude Code's own command does. (Stand-ins have none.)
-        longest = sessionId == nil ? Self.settleNew : Self.settleAtMost
-        if sessionId != nil || program == Self.executable { settling = true; up = []; settle(p, since: Date()) }
+        // Safe mode uses strict MCP isolation and must never change
+        // the connection history of a regular chat in the same folder.
+        catalogStable = nil
+        startup = nil
+        if !readOnly && !deferConnectors && (sessionId != nil || program == Self.executable) {
+            startup = ClaudeToolStartup(expected: usuallyUp ?? [], disabled: tools.offConnections)
+            settle(p)
+        }
     }
 
-    private func consume(_ chunk: Data) {
-        pending.append(chunk)
+    private func consume(_ rows: [[String: Any]], from p: Process, usage: ClaudeStreamUsage, ended: Bool) {
         var events: [EngineEvent] = [], read: [String] = []
-        while let nl = pending.firstIndex(of: 0x0A) {
-            let line = pending[pending.startIndex..<nl]
-            pending.removeSubrange(pending.startIndex...nl)
-            if let obj = try? JSONSerialization.jsonObject(with: line) as? [String: Any] {
-                if obj["type"] as? String == "control_request", let r = obj["request"] as? [String: Any], r["subtype"] as? String == "mcp_message" {
-                    toolMessage(obj["request_id"] as? String ?? "", r)
-                    continue
+        for obj in rows {
+            if obj["type"] as? String == "control_request", let r = obj["request"] as? [String: Any], r["subtype"] as? String == "mcp_message" {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.process === p else { return }
+                    self.toolMessage(obj["request_id"] as? String ?? "", r)
                 }
-                if obj["type"] as? String == "control_response", let r = obj["response"] as? [String: Any], r["request_id"] as? String == "settle" {
-                    let list = (r["response"] as? [String: Any])?["mcpServers"] as? [[String: Any]] ?? []
-                    DispatchQueue.main.async { [weak self] in self?.connections(list) }
-                    continue
-                }
-                if obj["type"] as? String == "user", obj["isReplay"] as? Bool == true {
-                    if let id = obj["uuid"] as? String { read.append(id.lowercased()) }
-                    continue
-                }
-                events += Self.parse(obj, folder: folder)
+                continue
             }
+            if obj["type"] as? String == "control_response", let r = obj["response"] as? [String: Any],
+               let id = r["request_id"] as? String, id.hasPrefix("effort-") {
+                guard r["subtype"] as? String == "success" else { continue }
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.process === p, id == "effort-\(self.efforts)" else { return }
+                    self.effortWaiting = false
+                }
+                continue
+            }
+            if obj["type"] as? String == "control_response", let r = obj["response"] as? [String: Any],
+               let id = r["request_id"] as? String, id.hasPrefix("settle-"), let number = Int(id.dropFirst(7)) {
+                guard r["subtype"] as? String == "success",
+                      let list = (r["response"] as? [String: Any])?["mcpServers"] as? [[String: Any]] else { continue }
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.process === p else { return }
+                    self.connections(list, poll: number)
+                }
+                continue
+            }
+            if obj["type"] as? String == "user", obj["isReplay"] as? Bool == true {
+                if let id = obj["uuid"] as? String { read.append(id.lowercased()) }
+                continue
+            }
+            usage.observe(obj)
+            events += Self.parse(obj, folder: folder, stream: usage)
         }
-        guard !events.isEmpty || !read.isEmpty else { return }
+        if ended, let partial = usage.finish() { events.append(.turnTokens(partial)) }
+        guard ended || !events.isEmpty || !read.isEmpty else { return }
         DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
+            guard let self, self.process === p else { return }
+            var events = events
             for id in read {
                 guard let i = self.steers.firstIndex(where: { $0.id == id }) else { continue }
                 let s = self.steers.remove(at: i)
                 if self.steers.isEmpty { self.waitForRead?.cancel() }
                 s.heard(true)
             }
-            var events = events
+            // Opened ahead of your message and closed again: there is no reply to end, and the message still to come
+            // starts it afresh, in a new thread if the saved one is gone.
+            let lost = events.contains { if case .lostThread = $0 { true } else { false } }
+            if !self.asked, ended || lost {
+                self.shutdown()
+                if lost {
+                    self.sessionId = nil
+                    self.lostEarly = true
+                    self.onEvents([.lostThread])
+                }
+                return
+            }
+            let recover = self.recovering && (ended || events.contains { if case .turnDone = $0 { true } else { false } })
+            if recover {
+                events.removeAll { switch $0 { case .turnDone, .exited: true; case let .turnTokens(t): t.total == 0; default: false } }
+                if !events.isEmpty { self.onEvents(events) }
+                return self.recover()
+            }
+            if ended {
+                self.process = nil
+                self.startup = nil
+                if self.held != nil { self.held = nil; self.unread = self.returning; self.returning = [] }
+                self.input = nil
+                self.waitForRead?.cancel()
+                self.turnOpen = false
+                self.unread += self.steers.flatMap(\.content)
+                self.steers = []
+            }
+            if self.interrupting {
+                events.removeAll { if case let .turnTokens(t) = $0 { t.total == 0 } else { false } }
+            }
+            if ended && !events.contains(where: { if case .turnDone = $0 { true } else { false } }) { events.append(.exited) }
             if let i = events.firstIndex(where: { if case .turnDone = $0 { return true }; return false }) {
                 if self.holdEnd(events[i]) { events.remove(at: i) } else { self.turnOpen = false }
             }
@@ -524,15 +774,22 @@ final class ClaudeEngine {
             }
             // The saved thread is gone: start a new one that has the chat so far, and send the message again.
             if events.contains(where: { if case .lostThread = $0 { return true }; return false }), var message = self.lastMessage {
+                let deferred = self.connectorsDeferred
                 self.lastMessage = nil
                 self.sessionId = nil
                 self.shutdown()
-                if let recap = self.recap?(), !recap.isEmpty,
-                   var m = message["message"] as? [String: Any], var content = m["content"] as? [[String: Any]] {
-                    content.insert(["type": "text", "text": recap], at: 0)
+                if var m = message["message"] as? [String: Any], var content = m["content"] as? [[String: Any]] {
+                    if let recap = self.recap?(), !recap.isEmpty {
+                        content.insert(["type": "text", "text": recap], at: 0)
+                        self.extraBytes += recap.utf8.count
+                    }
                     m["content"] = content; message["message"] = m
                 }
-                do { try self.start(); try self.write(message); self.onEvents([.lostThread]) }
+                do {
+                    try self.start(deferConnectors: deferred && !self.readOnly)
+                    if self.settling { self.hold(message) } else { try self.submit(message) }
+                    self.onEvents([.lostThread])
+                }
                 catch { self.onEvents([.turnDone(error: error.localizedDescription)]) }
                 return
             }
@@ -553,7 +810,7 @@ final class ClaudeEngine {
         DispatchQueue.main.asyncAfter(deadline: .now() + (expectingReplies ? 3600 : 300), execute: work)
     }
 
-    static func parse(_ d: [String: Any], folder: URL? = nil) -> [EngineEvent] {
+    static func parse(_ d: [String: Any], folder: URL? = nil, stream: ClaudeStreamUsage? = nil) -> [EngineEvent] {
         switch d["type"] as? String {
         case "system":
             if d["subtype"] as? String == "init", let id = d["session_id"] as? String {
@@ -562,6 +819,7 @@ final class ClaudeEngine {
                     guard let n = $0["name"] as? String else { return nil }
                     return .init(name: (n.components(separatedBy: ":").last ?? n).replacingOccurrences(of: "claude.ai ", with: ""), status: $0["status"] as? String ?? "", id: n)
                 }
+                info.toolCount = (d["tools"] as? [Any])?.count
                 info.skills = (d["skills"] as? [Any])?.count ?? 0
                 info.plugins = (d["plugins"] as? [Any])?.count ?? 0
                 info.pluginIds = (d["plugins"] as? [[String: Any]] ?? []).compactMap { $0["source"] as? String }.filter { !$0.hasSuffix("@builtin") }
@@ -666,7 +924,7 @@ final class ClaudeEngine {
                         image = Data(base64Encoded: b64)
                     }
                 }
-                return .stepResult(id: id, output: String(text.prefix(6000)), failed: r["is_error"] as? Bool ?? false, image: image)
+                return .stepResult(id: id, output: Step.kept(text), failed: r["is_error"] as? Bool ?? false, image: image)
             }
         case "control_request":
             guard let id = d["request_id"] as? String, let r = d["request"] as? [String: Any],
@@ -712,9 +970,7 @@ final class ClaudeEngine {
             let failed = d["is_error"] as? Bool ?? false
             let window = (d["modelUsage"] as? [String: [String: Any]])?.values.compactMap { $0["contextWindow"] as? Int }.max()
             var spent: [EngineEvent] = []
-            if let u = d["usage"] as? [String: Any] {
-                spent = [.turnTokens(TokenUse(claude: u))]
-            }
+            if let use = (stream ?? ClaudeStreamUsage()).finish(d) { spent = [.turnTokens(use)] }
             // Claude Code's own words when it fails; its error list when it gives no message.
             let why = (d["result"] as? String).flatMap { $0.isEmpty ? nil : $0 }
                 ?? (d["errors"] as? [Any])?.map { "\($0)" }.joined(separator: " · ").nilIfEmpty
@@ -832,63 +1088,115 @@ final class ClaudeEngine {
     /// What this app can show, so replies use it. Markdown renders fully; charts come from a small JSON block.
     /// Everything Harness adds to a model's instructions: how this app shows things, how to schedule,
     /// and the user's own instructions from Settings.
-    static var systemNote: String {
-        var note = displayNote + "\n\n" + scheduleNote
+    static var systemNote: String { systemNote(app: Told.app) }
+
+    static func systemNote(app: String) -> String {
+        var note = app
         let mine = UserProfile.instructions()
         if !mine.isEmpty { note += "\n\nThe user's own instructions, for every chat:\n" + mine }
         return note + "\n\n" + SharedMemory.shared.note
     }
 
     static let scheduleNote = """
-    For reminders and timed or recurring tasks, offer a schedule block with a short sentence. The user confirms. No tools, scripts, cron or calendar entries.
+    Offer reminders and timed tasks in a sentence and user-confirmed schedule block. No tools, scripts, cron or calendar.
     ```schedule
-    {"title":"Call the bank","at":"2026-12-14T15:30","repeat":"once"}
+    {"title":"Call","at":"2026-12-14T15:30","repeat":"once"}
     ```
-    First "at" is local YYYY-MM-DDTHH:MM. Repeat once, hourly, daily, weekdays or weekly. Omit "prompt" for reminders. For tasks add a self-contained "prompt" for a fresh chat.
-    For monitoring, offer a check-in here with this chat and tools. Start now, omit "at", report only changes. Repeat every 15 minutes, every 30 minutes or hourly.
+    Local at. Repeat once/hourly/daily/weekdays/weekly. Omit prompt for reminders. Add self-contained prompt for fresh-chat tasks. Monitor here from now without at, every 15 minutes/every 30 minutes/hourly. Report changes only.
     ```schedule
-    {"title":"Build","prompt":"Check the build and report changes.","repeat":"every 15 minutes","here":true}
+    {"title":"Build","prompt":"Check build","repeat":"every 15 minutes","here":true}
     ```
     """
 
     static let displayNote = """
-    Desktop chat defaults. The user's request always comes first, including format, read-only and no tools. Use Markdown tables and labeled code fences.
-    Batch safe independent reads. Reuse current results. Read relevant ranges, expand as needed. Prefer waiting over polling. Avoid repetition. Keep necessary detail, verification, approvals and safeguards.
-    End with verified links to results and what to expect. Use absolute paths, inline ![alt](/absolute/path.png) for pictures, or a working page URL. Start and leave the dev server running if needed. Otherwise say how to try it.
-    Retina images: export at least 2x, verify pixels, never upscale. Use Figma download_assets defaultScale 2 (get_screenshot is preview only), web device scale factor 2. Split long pages.
-    Charts, graphs, plots or missing charts require this inline JSON fence. No tools, files, ASCII or publishing for charts. Use Artifact for interactive pages and dashboards.
+    User scope always comes first, including format, read-only and no tools. For file work, use named paths directly relative to the working directory. Reuse reads unless stale or a tool requires a fresh read. Batch safe independent reads, expand as needed, wait over polling. Keep detail, verification, approvals and safeguards.
+    Markdown tables, labeled fences, verified absolute links, expected results and how to try. Leave needed dev servers running. Inline ![alt](/absolute/path.png). Retina images: verify ≥2x pixels, never upscale. Figma download_assets defaultScale 2, web scale 2, split long pages.
+    Chart useful comparisons. Use this inline format for all charts, including missing ones. No chart tools, files, ASCII or publishing. Label examples, include key numbers. Artifact for interactive pages. Bar/line/area, ≤4 series.
     ```chart
-    {"type":"bar","title":"Sales","unit":"USD","x":["A","B"],"series":[{"name":"Total","values":[3,5]}]}
+    {"type":"bar","title":"Sales","unit":"USD","x":["A"],"series":[{"name":"Total","values":[3]}]}
     ```
-    Use bar, line or area with up to four series. Chart useful comparisons. Label illustrative data and include key numbers in text or tables.
     """
+
+    /// Historic context can mention charts, images, and dates. Only the current
+    /// request should trigger a reminder. The original payload still goes in full.
+    static func currentRequest(_ text: String) -> String {
+        var request = text[...]
+        for tag in ["full_outputs", "earlier_chat", "conversation_so_far", "missed"] {
+            if request.hasPrefix("<\(tag)>"), let end = request.range(of: "</\(tag)>", options: .backwards) {
+                request = request[end.upperBound...].drop(while: \.isWhitespace)
+            }
+        }
+        if request.hasPrefix("<collaboration>"), let user = request.range(of: "\nUser: ", options: .backwards),
+           let end = request.range(of: "\n</collaboration>", options: .backwards), user.upperBound <= end.lowerBound {
+            request = request[user.upperBound..<end.lowerBound]
+        }
+        // ChatMessage.forModel wraps a quoted reply before the new question.
+        if request.hasPrefix("Replying to "), let line = request.firstIndex(of: "\n"),
+           request[..<line].hasSuffix(" message:"), request[line...].hasPrefix("\n> "),
+           let end = request[line...].range(of: "\n\n"), end.upperBound < request.endIndex {
+            request = request[end.upperBound...]
+        }
+        return String(request)
+    }
+
+    // Claude's Read tool takes an absolute path. Resolve a direct request
+    // lexically, without probing the file, attaching its contents or granting access.
+    private static func readHint(_ request: String, in workspace: URL) -> String? {
+        let fileRequest = #/
+            ^\s* (?i: (?:please\s+)? (?:read|inspect|review) \s+ (?:only\s+)? (?:the\s+file\s+)? )
+            \x60? (?:\./)? ( (?:[\w-]+/)* [\w-]+ (?:\.[\w-]+)+ ) \x60? (?=[.,:;]?(?:\s|$))
+            /#
+        guard let match = request.firstMatch(of: fileRequest),
+              workspace.path.range(of: #"^[\p{L}\p{N} _./-]+\z"#, options: .regularExpression) != nil else { return nil }
+        let path = workspace.appendingPathComponent(String(match.1)).path
+        guard path.utf8.count <= 384 else { return nil }
+        return "If authorized, try Read directly on \"\(path)\" before searching. Location unverified."
+    }
+
+    static func reminder(for text: String, includeChart: Bool = true, workspace: URL? = nil,
+                         sourceTask: Bool = false) -> String? {
+        let request = currentRequest(text)
+        var notes: [String] = []
+        if let workspace,
+           request.range(of: #"(?i)\b(no tools?|without tools?|do not use tools?|don['’]t use tools?)\b"#, options: .regularExpression) == nil {
+            if let hint = readHint(request, in: workspace) {
+                notes.append(hint)
+            } else if sourceTask {
+                notes.append("If permitted, prefer parallel Read calls for named source files so Edit can reuse fresh reads. Follow the user's tool choices.")
+            }
+        }
+        if wantsPicture(request) { notes.append(pictureInstruction) }
+        if wantsTime(request) { notes.append(localTime) }
+        if includeChart && wantsChart(request) { notes.append(chartInstruction) }
+        return notes.isEmpty ? nil : "<system-reminder>\(notes.joined(separator: "\n"))</system-reminder>"
+    }
 
     /// The standing note loses to a long chat that made charts another way, so a message about a chart
     /// carries a short reminder too, the way Claude Code adds its own system reminders.
     static func wantsChart(_ text: String) -> Bool {
         text.range(of: #"chart|\bgraph(s|ing|ed)?\b|plot|visuali[sz]|can.?t see|don.?t see|not showing|doesn.?t show"#, options: [.regularExpression, .caseInsensitive]) != nil
     }
-    static let chartReminder = """
-    <system-reminder>Charts only: reply inline with a ```chart JSON fence (type, title, unit, x, series of name and values). No tools or files. Link other work as usual.</system-reminder>
-    """
+    private static let chartInstruction = "Use inline ```chart JSON (type,title,unit,x,series[{name,values}]). No chart tools or files. Link other work."
 
     /// Asked for pictures: said again with the message, because a long chat tends to repeat how it did it before.
     static func wantsPicture(_ text: String) -> Bool {
         text.range(of: #"screen ?shots?|\bpictures?\b|\bimages?\b|preview|mock-?ups?|\bre-?send\b|blurry|low quality|show me|let me see|what (it|they|that) looks? like"#, options: [.regularExpression, .caseInsensitive]) != nil
     }
-    static let pictureReminder = """
-    <system-reminder>Embed local ![alt](/absolute/path.png) images. Export fresh on resend. Verify 2x pixels. Figma download_assets defaultFormat "png" defaultScale 2, no preview or expiring links. Web device scale factor 2.</system-reminder>
+    private static let pictureInstruction = """
+    Embed ![alt](/absolute/path.png). Re-export on resend. Verify 2x pixels. Figma download_assets defaultFormat "png" defaultScale 2. No previews or expiring links. Web scale 2.
     """
+    static let pictureReminder = "<system-reminder>\(pictureInstruction)</system-reminder>"
 
     /// The time, with a message that's about time. In the standing instructions it would go stale while the app is
     /// open, and change them at every launch, which makes the model read the whole chat again at full price.
     static func wantsTime(_ text: String) -> Bool {
         text.range(of: #"\bremind|\bschedul|\btimer|\balarm|\btoday\b|\btonight\b|\btomorrow\b|\blater\b|what time|\bin (a|an|\d+) ?(min|hour|day|week)|\bevery (\d+ )?(min|hour|day|morning|evening|week|mon|tue|wed|thu|fri|sat|sun)|\bat \d{1,2}(:\d\d|\s?[ap]m)|\b(on|next|this) (mon|tue|wed|thu|fri|sat|sun|week|month)|\bcheck (back|again|in on)|\bwatch\b|keep an eye"#, options: [.regularExpression, .caseInsensitive]) != nil
     }
-    static var timeNote: String {
+    private static var localTime: String {
         let f = DateFormatter(); f.locale = Locale(identifier: "en_US_POSIX"); f.dateFormat = "EEEE yyyy-MM-dd'T'HH:mm"
-        return "<system-reminder>It's \(f.string(from: Date())) where the user is.</system-reminder>"
+        return "User time \(f.string(from: Date()))."
     }
+    static var timeNote: String { "<system-reminder>\(localTime)</system-reminder>" }
 
     /// About four characters to a token; good enough for a live counter.
     static func approxTokens(_ s: String) -> Int { max(1, (s.utf8.count + 3) / 4) }
@@ -951,4 +1259,83 @@ enum Diff {
 
 extension String {
     var nilIfEmpty: String? { isEmpty ? nil : self }
+}
+
+/// Claude sends cumulative snapshots per model message, then a result for the
+/// whole turn. Retain the snapshots only until a usable result supersedes them.
+final class ClaudeStreamUsage {
+    private var calls: [String: TokenUse] = [:]
+    private var active: [String: String] = [:]
+    private var seenText = false
+    private var compacted = false
+    private var lifetime: TokenUse?
+
+    func observe(_ row: [String: Any]) {
+        guard row["isReplay"] as? Bool != true else { return }
+        if row["subtype"] as? String == "compact_boundary" { compacted = true }
+        let parent = row["parent_tool_use_id"] as? String ?? ""
+        let stream = row["event"] as? [String: Any]
+        let event = stream?["type"] as? String
+        if event == "content_block_delta" { seenText = true }
+        if event == "message_delta", let usage = stream?["usage"] as? [String: Any],
+           let id = active[parent], var use = calls[id] {
+            // output_tokens is cumulative. A delta may omit the original input.
+            if let output = usage["output_tokens"] as? Int { use.written = max(use.written, output) }
+            calls[id] = use
+            return
+        }
+        guard event == "message_start" || row["type"] as? String == "assistant",
+              let message = (stream ?? row)["message"] as? [String: Any], message["model"] as? String != "<synthetic>",
+              let u = message["usage"] as? [String: Any] else { return }
+        let id = message["id"] as? String ?? (event == "message_start" ? UUID().uuidString : active[parent] ?? UUID().uuidString)
+        active[parent] = id
+        var use = TokenUse(claude: u)
+        if let earlier = calls[id] {
+            let output = max(use.written, earlier.written)
+            if use.read < earlier.read { use = earlier }
+            use.written = output
+        }
+        if use.total > 0 { calls[id] = use }
+    }
+
+    /// A result leaves out the compaction's own call. The thread's running total has it, but
+    /// a resumed thread starts with its history, so only a difference can be charged.
+    func finish(_ row: [String: Any]? = nil) -> TokenUse? {
+        let now = (row?["modelUsage"] as? [String: [String: Any]])?.values.map {
+            TokenUse(claude: ["input_tokens": $0["inputTokens"] as Any, "output_tokens": $0["outputTokens"] as Any,
+                              "cache_read_input_tokens": $0["cacheReadInputTokens"] as Any,
+                              "cache_creation_input_tokens": $0["cacheCreationInputTokens"] as Any])
+        }.reduce(TokenUse(), +)
+        defer { lifetime = now ?? lifetime; compacted = false }
+        var use = measured(row)
+        guard compacted else { return use }
+        if let now, let lifetime, var spent = CodexUsage.delta(now, lifetime),
+           spent.read >= use?.read ?? 0, spent.written >= use?.written ?? 0, spent.total > 0 {
+            spent.partial = use?.partial
+            return spent
+        }
+        guard use?.total ?? 0 > 0 else { return nil }
+        use?.partial = true
+        return use
+    }
+
+    private func measured(_ row: [String: Any]?) -> TokenUse? {
+        defer { calls.removeAll(); active.removeAll(); seenText = false }
+        let streamed = calls.values.reduce(TokenUse(), +)
+        if let raw = row?["usage"] as? [String: Any], raw["input_tokens"] is Int, raw["output_tokens"] is Int {
+            let final = TokenUse(claude: raw)
+            if final.total > 0 && final.read >= streamed.read && final.written >= streamed.written { return final }
+            if final.total == 0 && streamed.total == 0 && !seenText && row?["is_error"] as? Bool == false { return final }
+            if final.total > 0 {
+                var best = final.read >= streamed.read ? final : streamed
+                best.written = max(final.written, streamed.written)
+                best.partial = true
+                return best
+            }
+        }
+        var fallback = streamed
+        guard fallback.total > 0 else { return nil }
+        fallback.partial = true
+        return fallback
+    }
 }

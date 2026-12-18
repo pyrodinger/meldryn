@@ -53,6 +53,12 @@ final class TermTab: Identifiable {
         return l
     }
 
+    /// Where `lines` and the screen start, counted from the first line the shell ever printed. The tab drops
+    /// its oldest lines once its history is full, so a place in `lines` doesn't stay put; a place counted this way does.
+    var origin: (lines: Int, screen: Int) {
+        view.terminalContentSnapshot(region: .rows(0..<0), buffer: .normal).map { ($0.capturedRange.lowerBound, $0.liveTopRow) } ?? (0, 0)
+    }
+
     private final class Delegate: LocalProcessTerminalViewDelegate {
         weak var tab: TermTab?
         func sizeChanged(source: LocalProcessTerminalView, newCols: Int, newRows: Int) {}
@@ -98,17 +104,16 @@ final class TerminalSet {
         if set.tabs.isEmpty { set.open = false }
     }
 
-    nonisolated static let instructions = "Persistent shells in chat folder, visible and editable by user. Use for live output or servers."
+    nonisolated static let instructions = "Persistent shells in chat folder. User can see and edit. Use for live output or servers."
 
     nonisolated static let tools: [[String: Any]] = [
-        Browser.tool("run_in_terminal", "Run and preview output. Reports if still running after wait. Repeated lines condensed.",
-                     ["command": ["type": "string"], "tab": ["type": "string", "description": "Name, 'new', or omit for current"],
-                      "wait_seconds": ["type": "number", "description": "1–120, default 20"]], ["command"]),
-        Browser.tool("read_terminal", "Read exact last lines.",
-                     ["tab": ["type": "string"], "lines": ["type": "number", "description": "Default 80"]], []),
-        Browser.tool("list_terminal_tabs", "List tabs and current tab.", [:], []),
-        Browser.tool("send_keys", "Type or send keys. Ctrl-c stops.",
-                     ["keys": ["type": "string", "description": "Text, or one of ctrl-c, ctrl-d, enter, tab, escape"], "tab": ["type": "string"]], ["keys"]),
+        Browser.tool("run_in_terminal", "Tab name, 'new' or omit for current. Wait 1–120s (default 20). Reports if still running. Preview condenses repeated lines.",
+                     ["command": ["type": "string"], "tab": ["type": "string"], "wait_seconds": ["type": "number"]], ["command"]),
+        Browser.tool("read_terminal", "Exact last lines (default 80).",
+                     ["tab": ["type": "string"], "lines": ["type": "number"]], []),
+        Browser.tool("list_terminal_tabs", "Tabs with current marked.", [:], []),
+        Browser.tool("send_keys", "Text or ctrl-c (stop), ctrl-d, enter, tab, escape.",
+                     ["keys": ["type": "string"], "tab": ["type": "string"]], ["keys"]),
     ]
 
     private static func pick(_ name: String?, in s: Session, agent: String, forCommand: Bool = false) -> TermTab {
@@ -123,22 +128,43 @@ final class TerminalSet {
 
     /// Compress consecutive duplicates only in previews. read_terminal returns exact lines.
     static func automaticOutput(_ text: String) -> String {
-        let lines = text.components(separatedBy: "\n")
-        var result = [String](), i = 0
+        condensed(text.components(separatedBy: "\n")).map(\.text).joined(separator: "\n")
+    }
+    /// Each line kept, with the place it starts at in `lines`.
+    private static func condensed(_ lines: [String]) -> [(text: String, at: Int)] {
+        var result: [(text: String, at: Int)] = [], i = 0
         while i < lines.count {
             var end = i + 1
             while end < lines.count, lines[i].utf8.elementsEqual(lines[end].utf8) { end += 1 }
             let count = end - i
             let marker = "[Meldryn: previous line repeated \(count - 1) more times]"
             if count > 1, (lines[i].utf8.count + 1) * (count - 1) > marker.utf8.count + 1 {
-                result.append(lines[i])
-                result.append(marker)
+                result.append((lines[i], i))
+                result.append((marker, i + 1))
             } else {
-                result.append(contentsOf: lines[i..<end])
+                for n in i..<end { result.append((lines[n], n)) }
             }
             i = end
         }
-        return result.joined(separator: "\n")
+        return result
+    }
+
+    /// What a command printed: all of it when short, else its start and its end, with how to get the rest.
+    /// `gone`: how many of its first lines the tab has already dropped.
+    static func preview(_ lines: [String], gone: Int = 0) -> String {
+        var kept = condensed(lines)
+        if kept.reduce(0, { $0 + $1.text.utf8.count + 1 }) > 8_000 {
+            func fit(_ rows: some Sequence<(text: String, at: Int)>, _ room: Int) -> Int {
+                var room = room, n = 0
+                for row in rows { room -= row.text.utf8.count + 1; if room < 0 { break }; n += 1 }
+                return n
+            }
+            let head = fit(kept, 2_000), tail = fit(kept.reversed(), 5_800)
+            let from = kept[head].at, to = tail > 0 ? kept[kept.count - tail].at : lines.count
+            kept.replaceSubrange(head..<(kept.count - tail), with: [("[Meldryn: \(to - from) lines left out. read_terminal with lines: \(lines.count - from) shows them.]", from)])
+        }
+        if gone > 0 { kept.insert(("[Meldryn: the first \(gone) lines are no longer in the tab. Send long output to a file to keep it all.]", 0), at: 0) }
+        return kept.map(\.text).joined(separator: "\n")
     }
 
     static func call(_ name: String, _ input: [String: Any], in s: Session, done: @escaping (ToolResult) -> Void) {
@@ -161,7 +187,7 @@ final class TerminalSet {
                 return done(.fail("“\(t.title)” is still running something. Use another tab (tab: \"new\"), read_terminal to see it, or send_keys ctrl-c to stop it."))
             }
             whenReady(50) {
-                let before = max(0, t.lines.count - 1)
+                let before = max(0, t.lines.count - 1) + t.origin.lines
                 t.view.send(txt: cmd + "\r")
                 let began = Date()
                 var promptSince: Date?
@@ -172,9 +198,12 @@ final class TerminalSet {
                     promptSince = t.atPrompt ? promptSince ?? Date() : nil
                     let done_ = promptSince.map { Date().timeIntervalSince($0) > 0.35 } ?? false
                     if (elapsed > 0.5 && done_ && quiet > 0.3) || elapsed > wait || t.exited {
-                        let out = t.lines.dropFirst(before).joined(separator: "\n")
+                        let all = t.lines, now = t.origin
+                        var from = before - now.lines
+                        if from >= all.count { from = now.screen - now.lines }   // it cleared the screen
+                        let out = Array(all.dropFirst(max(0, from)))
                         let still = !done_ && !t.exited
-                        done(ToolResult(text: "In tab “\(t.title)”:\n" + automaticOutput(String(out.suffix(8000))) + (still ? "\n\n(Still running after \(Int(wait))s. It keeps running in the tab; read_terminal shows more later.)" : "")))
+                        done(ToolResult(text: "In tab “\(t.title)”:\n" + preview(out, gone: max(0, -from)) + (still ? "\n\n(Still running after \(Int(wait))s. It keeps running in the tab; read_terminal shows more later.)" : "")))
                     } else {
                         later(0.1, check)
                     }

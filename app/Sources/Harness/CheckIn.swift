@@ -33,6 +33,7 @@ extension AppModel {
             saveSchedules()
         }
         if quiet {
+            for reply in s.messages[yi...] where reply.author == .claude { s.retainUsage(reply) }
             s.messages.removeSubrange(yi...)
             s.unread = s.checkInWasUnread
         } else if selectedId != s.id || !NSApp.isActive {

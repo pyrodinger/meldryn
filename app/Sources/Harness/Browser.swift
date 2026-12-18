@@ -92,23 +92,23 @@ enum Browser {
         holder.contentView?.addSubview(v)
     }
 
-    static let instructions = "Shared browser beside chat. Navigate returns text and refs. Reuse unchanged refs. For layout use screenshot."
+    static let instructions = "Shared chat browser. Reuse unchanged refs. Use screenshot for layout."
 
     static let tools: [[String: Any]] = [
-        tool("navigate", "Open and wait for page. Returns preview and refs.",
-             ["url": ["type": "string", "description": "URL, localhost, file://, back or forward"]], ["url"]),
-        tool("read_page", "Refresh title, URL, text and all visible control refs (up to 150).", [:], []),
-        tool("find", "Find control refs by label substring.",
+        tool("navigate", "Open URL, localhost, file://, back or forward. Wait for text preview and refs.",
+             ["url": ["type": "string"]], ["url"]),
+        tool("read_page", "Refresh title, URL, text and up to 150 visible control refs.", [:], []),
+        tool("find", "Control refs by label substring.",
              ["query": ["type": "string"]], ["query"]),
-        tool("click", "Click by ref or visible text.",
+        tool("click", "By ref or visible text.",
              ["ref": ["type": "string"], "text": ["type": "string"]], []),
         tool("type", "Replace field text by ref or label. Submit presses Enter.",
              ["ref": ["type": "string"], "text": ["type": "string"], "label": ["type": "string"], "submit": ["type": "boolean"]], ["text"]),
         tool("press_key", "Press Enter, Tab, Escape, ArrowDown, ArrowUp or Backspace in focus.",
              ["key": ["type": "string"]], ["key"]),
-        tool("scroll", "Scroll one screen.",
+        tool("scroll", "One screen.",
              ["direction": ["type": "string", "enum": ["up", "down"]]], ["direction"]),
-        tool("screenshot", "Capture visible page.", [:], []),
+        tool("screenshot", "Visible page.", [:], []),
     ]
 
     /// The page as it looks now, for the card in the chat. Kept on disk; never sent to the model.
@@ -128,7 +128,9 @@ enum Browser {
     }
 
     static func tool(_ name: String, _ about: String, _ props: [String: Any], _ required: [String]) -> [String: Any] {
-        ["name": name, "description": about, "inputSchema": ["type": "object", "properties": props, "required": required]]
+        var schema: [String: Any] = ["type": "object", "properties": props]
+        if !required.isEmpty { schema["required"] = required }
+        return ["name": name, "description": about, "inputSchema": schema]
     }
 
     private static let helper = #"""

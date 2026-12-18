@@ -65,11 +65,9 @@ final class SharedMemory {
 
     /// How models save and drop facts.
     static let howTo = """
-        Shared memory: facts the user wants every model in this app to know. When the user tells you something lasting \
-        worth knowing in other chats (a preference, a decision, how they work, a fact about a project), add it on its own \
-        line as <memory>the fact, in one short sentence</memory>. If it changes or cancels a saved fact, also add \
-        <forget>that fact, exactly as listed</forget>. The app does this and hides the tags. Don't save one-off details, \
-        secrets or things already listed.
+        Shared memory for all models and chats. Save lasting user preferences, decisions and project facts as <memory>one short sentence</memory>. \
+        To correct or remove, also emit <forget>exact saved fact</forget>. One tag per line. The app hides them. \
+        Never save secrets, duplicates or one-off details.
         """
     /// What every model reads, after the app's own note.
     var note: String { Self.howTo + (facts.isEmpty ? "" : "\nWhat's saved:\n" + facts.map { "- " + $0.text }.joined(separator: "\n")) }

@@ -242,6 +242,7 @@ struct UpdatesTab: View {
 
     private let releases = URL(string: "https://github.com/pyrodinger/meldryn/releases")!
     private let history = [
+        ("0.3.4", "Lowering Grok’s access applies straight away. “No tools” messages no longer restart Claude."),
         ("0.3.3", "Chat titles and progress summaries run on your Mac. Models receive less repeated text."),
         ("0.3.2", "Grok usage recovers automatically after a temporary sign-in error."),
         ("0.3.1", "One-click chat continuation, model roles and a smaller profile menu."),

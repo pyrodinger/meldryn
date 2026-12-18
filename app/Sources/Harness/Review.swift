@@ -114,6 +114,8 @@ enum ReviewInput {
 
 /// What a running review collects.
 private final class ReviewRun {
+    let meter = Meter(ready: false)
+    var tokens: TokenUse?
     var text = ""
     var finished = false
     weak var engine: CodexEngine?
@@ -145,7 +147,7 @@ extension AppModel {
 
     /// Runs (or re-runs) a review on its frozen copy.
     func runReview(_ id: UUID, in s: Session) {
-        guard !s.deleted, let i = s.reviews.firstIndex(where: { $0.id == id }) else { return }
+        guard !s.deleted, reviewers[id] == nil, let i = s.reviews.firstIndex(where: { $0.id == id }) else { return }
         let r = s.reviews[i]
         guard !r.diff.isEmpty else {
             s.reviews[i].state = .failed; s.reviews[i].error = "There's no change to review: the files match the last commit."
@@ -155,8 +157,9 @@ extension AppModel {
         let run = ReviewRun()
         let efforts = ModelChoice.efforts(for: r.reviewer).map(\.0)
         let e = CodexEngine(sessionId: nil, model: r.reviewer, effort: efforts.contains("high") ? "high" : (efforts.first ?? "medium"), folder: s.folder) { [weak self, weak s] events in
-            guard let self, let s, !run.finished else { return }
-            for ev in events {
+            guard let self, let s, !s.deleted else { return }
+            run.meter.saw(events)
+            for ev in events where !self.correctedUsage(ev, in: s) && !run.finished {
                 switch ev {
                 case let .text(t): run.text += t
                 case let .activity(a): self.updateReview(id, in: s) { $0.activity = a }
@@ -165,12 +168,15 @@ extension AppModel {
                 case let .approval(a): run.engine?.answer(a, allow: false, note: "This is a read-only review. Don't change anything; report it as a finding.")
                 case let .question(q): run.engine?.answer(q, answers: [:])
                 case let .plan(p): run.engine?.answer(p, approve: false, then: nil, note: "Review only.")
+                case let .turnTokens(t): run.tokens = run.tokens.map { $0 + t } ?? t
                 case let .turnDone(error):
                     run.finished = true
+                    self.recordReviewUsage(run, id: id, in: s, failed: error != nil)
                     self.finishReview(id, in: s, text: run.text, error: error)
                     run.engine?.shutdown(); self.reviewers[id] = nil
                 case .exited:
                     run.finished = true
+                    self.recordReviewUsage(run, id: id, in: s, failed: true)
                     self.finishReview(id, in: s, text: run.text, error: "Codex stopped before it finished.")
                     self.reviewers[id] = nil
                 default: break
@@ -181,14 +187,21 @@ extension AppModel {
         e.access = .plan
         run.engine = e
         reviewers[id] = e
-        do { try e.send(Self.reviewPrompt(r), attachments: []) }
-        catch { run.finished = true; finishReview(id, in: s, text: "", error: error.localizedDescription) }
+        run.meter.dispatch = Date()
+        do { try e.send(Self.reviewPrompt(r), attachments: []); run.meter.handed = Date() }
+        catch {
+            run.finished = true
+            reviewers[id] = nil
+            finishReview(id, in: s, text: "", error: error.localizedDescription)
+        }
         save(s)
     }
 
     func stopReview(_ id: UUID, in s: Session) {
-        reviewers[id]?.shutdown(); reviewers[id] = nil
-        updateReview(id, in: s) { $0.state = .failed; $0.error = "You stopped the review." }
+        guard let engine = reviewers[id] else { return }
+        // Let exec return any final usage before releasing the engine.
+        updateReview(id, in: s) { $0.state = .failed; $0.error = "You stopped the review."; $0.activity = nil }
+        engine.stop()
         save(s)
     }
 
@@ -197,8 +210,19 @@ extension AppModel {
         change(&s.reviews[i])
     }
 
+    private func recordReviewUsage(_ run: ReviewRun, id: UUID, in s: Session, failed: Bool) {
+        guard let engine = run.engine else { return }
+        var msg = ChatMessage(author: .claude, text: "", speaker: engine.model, role: "Reviewer")
+        msg.stopped = s.reviews.first { $0.id == id }?.state == .failed
+        msg.receipt = run.meter.receipt
+        msg.tokens = run.tokens
+        s.retainUsage(msg)
+        Readings.add(run.meter.reading(s, msg, outcome: msg.stopped ? "stopped" : failed ? "failed" : "done", model: engine.model, effort: engine.effort))
+    }
+
     private func finishReview(_ id: UUID, in s: Session, text: String, error: String?) {
         updateReview(id, in: s) { r in
+            guard r.state == .running else { return }
             r.activity = nil
             if let parsed = Self.findings(in: text) {
                 r.state = .done; r.summary = parsed.0; r.findings = parsed.1; r.error = nil

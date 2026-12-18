@@ -47,7 +47,7 @@ final class ToolServer {
         var open = true
         defer { out.withLock { open = false; close(fd) } }
         func reply(_ obj: [String: Any]) {
-            guard var d = try? JSONSerialization.data(withJSONObject: obj) else { return }
+            guard var d = try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys, .withoutEscapingSlashes]) else { return }
             d.append(0x0A)
             out.lock(); defer { out.unlock() }
             guard open else { return }
@@ -98,6 +98,11 @@ extension ToolServer {
                 "serverInfo": ["name": "harness-\(kind)", "version": "1"],
                 "instructions": kind == "browser" ? Browser.instructions : kind == "sessions" ? SessionTools.instructions : Terminals.instructions]])
         case "tools/list":
+            if kind == "sessions", let session {
+                DispatchQueue.main.async { MainActor.assumeIsolated {
+                    origin(session)?.1.contextBriefing?.sessionToolsReady = true
+                } }
+            }
             reply(["jsonrpc": "2.0", "id": id, "result": ["tools": kind == "browser" ? Browser.tools : kind == "sessions" ? SessionTools.tools : Terminals.tools]])
         case "tools/call":
             let name = params["name"] as? String ?? ""
@@ -146,7 +151,8 @@ extension ToolServer {
         // In-channel ("sdk") servers: Claude Code asks Harness over the same pipe as the chat. Unlike a
         // command it starts, these don't make it wait for every other connector before the first reply.
         let inChannel = Dictionary(uniqueKeysWithValues: list.map { ($0.name, ["type": "sdk", "name": $0.name] as [String: Any]) })
-        guard let data = try? JSONSerialization.data(withJSONObject: ["mcpServers": inChannel]), (try? data.write(to: URL(fileURLWithPath: file))) != nil else { return [] }
+        guard let data = try? JSONSerialization.data(withJSONObject: ["mcpServers": inChannel], options: .sortedKeys),
+              (try? data.write(to: URL(fileURLWithPath: file))) != nil else { return [] }
         return ["--mcp-config", file]
     }
 

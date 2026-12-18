@@ -2,13 +2,14 @@ import SwiftUI
 
 /// Why a reply didn't come, told apart so you know what to do about it. The tool's own words are always kept.
 enum Trouble: Equatable {
-    case limit, signIn, network, busy, model, long, declined, missing, crashed, closed, other
+    case limit, signIn, network, busy, model, long, declined, missing, crashed, closed, access, other
 
     static let closedWords = "Meldryn closed before this was finished."
 
     /// In order: the first that fits wins. A used-up plan often arrives as a web error too, so it goes first.
     private static let signs: [(Trouble, String)] = [
         (.closed, "^meldryn closed before"),
+        (.access, "^stopped so grok.s new access applies"),
         (.crashed, "closed unexpectedly"),
         (.missing, #"isn.t installed|not installed|command not found|no such file or directory.*(claude|codex|grok)"#),
         (.signIn, #"not logged in|please run /login|log ?in again|sign(ed)? ?(in|out)|unauthori[sz]ed|\b401\b|authentication|(invalid|expired|revoked)[\w ]*(token|api key|credentials)|token[\w ]* (expired|revoked|invalid)|refresh token|oauth"#),
@@ -36,6 +37,7 @@ enum Trouble: Equatable {
         case .missing: "\(who)’s tool isn’t installed"
         case .crashed: "\(who) closed unexpectedly"
         case .closed: "Meldryn closed before this was finished"
+        case .access: "\(who) stopped because its access changed"
         case .other: "\(who) couldn’t finish"
         }
     }
@@ -51,6 +53,7 @@ enum Trouble: Equatable {
         case .declined: "Try wording it differently, or ask another model."
         case .missing: "Install it and sign in once, then try again."
         case .crashed, .closed: "What it did so far is kept."
+        case .access: "Send a message to carry on."
         case .other: "Try again, or ask another model."
         }
     }
@@ -110,7 +113,8 @@ extension AppModel {
         let was = s.synced.first { $0.model == lost.speaker }
         guard lost.linked != true, request?.linked != true else { return }
         let ceiling = (limit ?? was?.access ?? (lost.speaker == nil ? s.access : .plan)).limited(to: lost.retryAccess)
-        if !kept { s.messages.remove(at: at) }
+        if !kept { s.retainUsage(lost); s.messages.remove(at: at) }
+        s.retrying = true
 
         let solo = s.members.isEmpty
         let stand: Member
@@ -195,6 +199,8 @@ extension AppModel {
                                 speaker: s.members.isEmpty ? nil : s.model, role: s.current.map { $0.once ? "Asked once" : $0.role.name })
             m.linked = s.linkedAsk == nil ? nil : true
             m.retryAccess = s.turnAccess
+            m.tokens = s.turnTokens
+            m.receipt = s.meter?.receipt
             m.after = s.messages.last?.id
             Store.shared.save(m, to: draftFile(s), backup: false)
         }

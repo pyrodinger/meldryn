@@ -56,8 +56,8 @@ func teamEfficiencyParity() {
     let pending = app.prompt(for: builder, in: chat)
     chat.messages.append(ChatMessage(author: .you, text: "later-message"))
     let restored = retry() + pending
-    check("team: restore shortened material without duplicating the recent tail",
-          !pending.contains("end-of-original") && restored.contains(original) && !restored.contains("later-message") &&
+    check("team: retain complete original instructions and restore without duplicating the recent tail",
+          pending.contains(original) && restored.components(separatedBy: original).count == 2 && !restored.contains("later-message") &&
           restored.components(separatedBy: "request-12.").count == 2, "")
 
     var returning = builder

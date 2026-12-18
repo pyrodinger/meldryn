@@ -29,7 +29,7 @@ struct ChatExport {
                     content.append((modelNames ? line.model + " · " : "") + text)
                 }
             }
-            if fileNames, let paths = m.files, !paths.isEmpty {
+            if fileNames, Self.userAttached(m), let paths = m.files, !paths.isEmpty {
                 content.append("Attachments · " + paths.map { URL(fileURLWithPath: $0).lastPathComponent }.joined(separator: ", "))
             }
             if steps {
@@ -63,22 +63,54 @@ struct ChatExport {
         return result.joined(separator: "\n")
     }
 
+    // A question sent by another session is also stored as .you. Its files
+    // weren't selected by the person exporting this chat.
+    private static func userAttached(_ message: ChatMessage) -> Bool {
+        message.author == .you && message.linked != true && message.checkIn == nil
+    }
+
     func attachments(_ messages: [ChatMessage], bookmarks: Set<UUID>) -> [URL] {
         guard images else { return [] }
         var seen = Set<String>()
         var result = [URL]()
-        for message in messages where message.author == .you && (!savedOnly || bookmarks.contains(message.id)) {
+        for message in messages where Self.userAttached(message) && (!savedOnly || bookmarks.contains(message.id)) {
             for path in message.files ?? [] where path.hasPrefix("/") && seen.insert(path).inserted {
                 let file = URL(fileURLWithPath: path, isDirectory: false)
-                guard let type = UTType(filenameExtension: file.pathExtension), type.conforms(to: .image) else { continue }
-                result.append(file)
+                if Self.imageSource(file) != nil { result.append(file) }
             }
         }
         return result
     }
 
+    // Launch Services can give ordinary extensions dynamic, unclassified UTIs
+    // in an isolated app. Require ImageIO to identify the same format by content.
+    private static let formats = [
+        "png": "public.png", "jpg": "public.jpeg", "jpeg": "public.jpeg", "jpe": "public.jpeg",
+        "gif": "com.compuserve.gif", "webp": "org.webmproject.webp", "bmp": "com.microsoft.bmp",
+        "tiff": "public.tiff", "tif": "public.tiff", "heic": "public.heic", "heif": "public.heif",
+        "avif": "public.avif"
+    ]
+
+    private static func imageSource(_ url: URL) -> CGImageSource? {
+        let ext = url.pathExtension.lowercased()
+        guard url.isFileURL, !ext.isEmpty else { return nil }
+        let expected: String
+        if let known = formats[ext] { expected = known }
+        else if let type = UTType(filenameExtension: ext), type.conforms(to: .image), !type.isDynamic {
+            expected = type.identifier
+        } else { return nil }
+        // URL resource values can remain cached after a file is replaced under the save panel.
+        var info = stat()
+        guard lstat(url.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
+              let source = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary),
+              CGImageSourceGetType(source) as String? == expected, CGImageSourceGetCount(source) > 0,
+              CGImageSourceCopyPropertiesAtIndex(source, 0, nil) != nil,
+              CGImageSourceGetStatusAtIndex(source, 0) == .statusComplete else { return nil }
+        return source
+    }
+
     private static func thumbnail(_ url: URL) throws -> CGImage {
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+        guard let source = imageSource(url),
               let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
                 kCGImageSourceCreateThumbnailFromImageAlways: true,
                 kCGImageSourceThumbnailMaxPixelSize: 1600,

@@ -173,9 +173,7 @@ extension TeamPlan {
 
     /// The first sentence of a reply.
     static func firstSentence(_ text: String) -> String {
-        let flat = text.replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespaces)
-        if let r = flat.range(of: #"[.!?](\s|$)"#, options: .regularExpression) { return String(flat[..<r.upperBound]).trimmingCharacters(in: .whitespaces) }
-        return flat.count > 160 ? String(flat.prefix(160)) + "…" : flat
+        Sentences.fit(Sentences.split(text.replacingOccurrences(of: "\n", with: " ")).first?.trimmingCharacters(in: .whitespaces) ?? "", 160)
     }
 }
 
@@ -971,9 +969,11 @@ struct ReportCard: View {
         let edits = msgs.flatMap { $0.steps ?? [] }.filter { $0.kind == .edit }
         let files = Set(edits.compactMap { $0.detail ?? $0.title })
         let added = edits.reduce(0) { $0 + ($1.added ?? 0) }, removed = edits.reduce(0) { $0 + ($1.removed ?? 0) }
-        let tokens = msgs.reduce(0) { $0 + ($1.tokens?.total ?? 0) }
-        let models = Set(msgs.compactMap(\.speaker)).count
-        if !files.isEmpty || tokens > 0 { VStack(alignment: .leading, spacing: 10) {
+        let ids = Set(report.stepIDs ?? msgs.compactMap(\.step))
+        let attempts = msgs + session.hiddenUsage.filter { $0.step.map(ids.contains) == true }
+        let tokens = UsageTotals(attempts).total
+        let models = Set(attempts.map(\.agent)).count
+        if !files.isEmpty || !attempts.isEmpty { VStack(alignment: .leading, spacing: 10) {
             if !files.isEmpty {
                 HStack(spacing: 8) {
                     Image(systemName: "doc").font(.system(size: 12)).foregroundStyle(Palette.text2)
@@ -988,8 +988,8 @@ struct ReportCard: View {
                 .padding(.horizontal, 12).padding(.vertical, 8)
                 .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Palette.border))
             }
-            if tokens > 0 {
-                Text("\(DetailsPanel.k(tokens)) tokens across \(models) \(models == 1 ? "model" : "models")").font(Fonts.small).foregroundStyle(Palette.text3)
+            if !attempts.isEmpty {
+                Text("\(tokens.exact) tokens across \(models) \(models == 1 ? "model" : "models")").font(Fonts.small).foregroundStyle(Palette.text3)
             }
         } }
     }

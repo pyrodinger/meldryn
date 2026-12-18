@@ -133,7 +133,7 @@ enum LongChat {
     static func edited(_ s: Session, before id: UUID, text: String) -> SessionRecord? {
         guard betweenTasks(s), let i = s.messages.firstIndex(where: { $0.id == id }),
               s.messages[i].author == .you, s.messages[i].linked != true else { return nil }
-        let prefix = s.messages[..<i].map { m in var copy = m; copy.mark = nil; return copy }
+        let prefix = s.messages[..<i].map { m in var copy = m.inheritedCopy; copy.mark = nil; return copy }
         var r = fresh(s, messages: prefix)
         r.title += " · Edit"
         r.attachments = s.messages[i].files

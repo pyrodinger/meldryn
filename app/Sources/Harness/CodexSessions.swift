@@ -225,6 +225,10 @@ struct CodexSessions: SessionSource {
 
     /// The connections Codex would use in a folder: the user's own and the project's. Only their names are taken.
     func connections(in folder: String) throws -> [String] {
+        try readSetup(in: folder, resuming: nil).connections
+    }
+
+    func readSetup(in folder: String, resuming id: String?) throws -> (connections: [String], baseline: TokenUse?) {
         let server = try Server(self)
         defer { server.close() }
         let policy = try server.request("configRequirements/read")["requirements"] as? [String: Any]
@@ -239,7 +243,19 @@ struct CodexSessions: SessionSource {
         guard let config = try server.request("config/read", ["cwd": folder])["config"] as? [String: Any] else {
             throw LinkProblem("Codex didn't say which tools are connected, so a read-only question can't be asked safely.")
         }
-        return (config["mcp_servers"] as? [String: Any]).map { Array($0.keys) } ?? []
+        let connections = (config["mcp_servers"] as? [String: Any]).map { Array($0.keys) } ?? []
+        // exec resume returns lifetime usage. Take the baseline before launching,
+        // including the first resume after a restart or a switch to reviewer.
+        var baseline: TokenUse?
+        if let id, let info = try? thread(id, server), info["id"] as? String == id,
+           let path = info["path"] as? String {
+            let file = URL(fileURLWithPath: path).resolvingSymlinksInPath()
+            if file.lastPathComponent.hasSuffix("-" + id + ".jsonl"),
+               file.path.hasPrefix(home.resolvingSymlinksInPath().path + "/sessions/") {
+                baseline = CodexUsage.baseline(file)
+            }
+        }
+        return (connections, baseline)
     }
 
     func ask(_ s: LinkedSession, _ text: String, files: [String], reach: LinkReach) throws -> LinkAsk {
@@ -259,7 +275,7 @@ struct CodexSessions: SessionSource {
     }
 
     func launch(_ ask: LinkAsk, _ text: String, files: [String], reach: LinkReach, connections: [String],
-                new: Bool = false, options: [String] = [], opened: ((String) -> Void)? = nil) throws {
+                new: Bool = false, options: [String] = [], opened: ((Execution) -> Void)? = nil) throws {
         guard let executable else { throw CodexMissing() }
         let now = ask.session
         guard Self.lock.withLock({ Self.asking.insert(now.id).inserted }) else {
@@ -291,13 +307,8 @@ struct CodexSessions: SessionSource {
                 let read = { (u: URL) in (try? Data(contentsOf: u)) ?? Data() }
                 let events = read(log)
                 if let opened {
-                    for line in events.split(separator: 0x0A) {
-                        guard let event = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
-                              event["type"] as? String == "thread.started", let id = event["thread_id"] as? String,
-                              UUID(uuidString: id) != nil else { continue }
-                        DispatchQueue.main.async { opened(id) }
-                        break
-                    }
+                    let result = Self.execution(events)
+                    DispatchQueue.main.async { opened(result) }
                 }
                 let answer = Self.answer(read(out), log: events, err: read(err), ok: p.terminationStatus == 0 && p.terminationReason == .exit)
                 tidy()
@@ -316,6 +327,32 @@ struct CodexSessions: SessionSource {
             DispatchQueue.global().asyncAfter(deadline: .now() + 3) { if p.isRunning { p.terminate() } }
             DispatchQueue.global().asyncAfter(deadline: .now() + 6) { if p.isRunning { kill(p.processIdentifier, SIGKILL) } }
         }
+    }
+
+    /// A single exec invocation owns one turn. Return the final usage snapshot
+    /// before LinkAsk delivers the answer, even if the command was interrupted.
+    struct Execution {
+        var thread: String?
+        var turn: String?
+        var use: TokenUse?
+    }
+
+    static func execution(_ events: Data) -> Execution {
+        var result = Execution()
+        for line in events.split(separator: 0x0A) {
+            guard let event = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else { continue }
+            switch event["type"] as? String {
+            case "thread.started":
+                if let id = event["thread_id"] as? String, UUID(uuidString: id) != nil { result.thread = id }
+            case "turn.started", "turn.completed", "turn.failed":
+                if let id = event["turn_id"] as? String { result.turn = id }
+                if let usage = event["usage"] as? [String: Any], let tokens = CodexUsage.breakdown(usage) {
+                    result.use = tokens
+                }
+            default: break
+            }
+        }
+        return result
     }
 
     /// The answer is the last message, in its own file. What went wrong is in the events, or else in the error output.

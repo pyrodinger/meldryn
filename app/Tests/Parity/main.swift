@@ -67,11 +67,31 @@ MainActor.assumeIsolated {
     if kit("workspace", paid: false) { workspaceParity() }
     if kit("settings", paid: false) { settingsParity() }
     if kit("report", paid: false) { reportParity() }
+    if kit("background", paid: false) { collaborationFixes() }
     if kit("background", paid: false) { backgroundParity() }
     if kit("efficiency", paid: false) {
+        reconciliationParity()
+        visibilityParity()
+        streamUsageParity()
+        discoveryUsageParity()
+        discoveryUsageGapParity()
+        noToolsIntentParity()
+        missedToolParity(work)
+        earlyStartParity(work)
+        lifecycleParity(work)
         engineEfficiencyParity()
+        codexStartupParity(work)
+        claudeOverheadParity()
+        claudeCacheParity()
+        claudeDiscoveryParity(work)
+        grokOverheadParity(work)
+        grokAccessParity(work)
         teamEfficiencyParity()
+        teamEvidenceParity()
+        briefingParity()
+        sharedContextParity()
         efficiencyParity()
+        resultParity(app)
     }
     if kit("catalog", paid: false) { catalogParity() }
     if kit("beta", paid: false) { betaParity(app, work: work) }
@@ -1159,7 +1179,8 @@ MainActor.assumeIsolated {
             says("@Sol go", s); wait(3) { e[1].got.count == 2 }
             says("@Sonnet done, 2178", s); wait(3) { e[0].got.count == 4 }
             says("PASS", s); idle(0.4)
-            check("sound: answering back with a tag doesn't loop, and PASS isn't shown", !s.isWorking && e.map(\.got.count) == [4, 2, 0] && s.messages.last?.text == "@Sonnet done, 2178", "\(e.map(\.got.count))")
+            check("sound: answering back with a tag doesn't loop, and PASS isn't shown", !s.isWorking && e.map(\.got.count) == [4, 2, 0] && s.messages.last { $0.author == .claude }?.text == "@Sonnet done, 2178" &&
+                  s.messages.last?.author == .notice, "\(e.map(\.got.count))")
             // Two at once: one turn back, after both.
             app.send("Both of you", in: s); wait(3) { e[0].got.count == 5 }
             says("@Sol do A. @Grok do B.", s); wait(3) { e[1].got.count == 3 }
@@ -1600,6 +1621,7 @@ for l in sys.stdin:
     }
 
     if kit("boundaries", paid: false) { boundaries(app, work: work) }
+    if kit("discovery", paid: false) { discoverySafety(app, work: work) }
     if kit("turns", paid: false) { turns(); codexRecovery(work) }
     if kit("takeover", paid: false) { takeoverChecks(app, work: work) }
 

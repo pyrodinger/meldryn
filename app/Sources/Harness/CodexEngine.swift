@@ -44,8 +44,24 @@ extension ClaudeEngine: ProviderEngine {}
 /// Drives GPT through `codex app-server`: Codex's own JSON-RPC protocol over stdio, the one its desktop app uses.
 /// One process per open session; a thread per conversation, resumed by id.
 final class CodexEngine: ProviderEngine {
-    var sessionId: String? { didSet { briefing.named(sessionId, was: oldValue) } }
-    let briefing = Briefing()
+    var sessionId: String? {
+        didSet {
+            if sessionId != oldValue { usage.opened(new: oldValue == nil || lost) }
+            briefing.named(sessionId, was: oldValue)
+        }
+    }
+    // Codex can await multiple native tools within a single model call. Keep the
+    // decision with the model so each tool retains its own checks and approvals.
+    static let desktopNote = """
+    Honor scope, format, read-only and no tools. Reuse results, batch safe reads, expand as needed, wait over polling. For known authorized edits prefer one exec if supported: await apply_patch, only on success await exec_command to verify. Split at decisions or approval. Preserve checks and safeguards. Use Git checks only in known worktrees, otherwise verify files directly.
+    """ + "\n" + Told.formats
+    let briefing = Briefing(app: CodexEngine.desktopNote)
+
+    static func reminders(_ text: String) -> [String] {
+        let request = ClaudeEngine.currentRequest(text)
+        return [ClaudeEngine.wantsPicture(request) ? ClaudeEngine.pictureReminder : nil,
+                ClaudeEngine.wantsTime(request) ? ClaudeEngine.timeNote : nil].compactMap { $0 }
+    }
     var model: String            // sent with each turn, so a change applies to the next message
     var effort: String
     var access: Access = .ask    // sent with each turn too
@@ -54,6 +70,9 @@ final class CodexEngine: ProviderEngine {
     var chatId: UUID?
     var readOnly = false
     private var reading: LinkAsk?
+    /// Compacting an open thread keeps the launch note. A read-only run is given none.
+    var keepsNote: Bool { !readOnly && reading == nil }
+    private var execUsage: (thread: String, total: TokenUse)?
     static var extraArgs: [String] = []          // test kits only: extra tools to connect
     private var lost = false     // the saved thread was gone; the next message brings the chat so far
     private var resumeAt: String?
@@ -77,9 +96,8 @@ final class CodexEngine: ProviderEngine {
     private var interrupting = false
     private var edits: [String: Step] = [:]                     // file-change items, for their approvals
     private var toolAsks: Set<String> = []
-    private var turnUse = TokenUse()                            // this turn's model calls, added up
+    private var usage = CodexUsage()
     private var openReply = ""        // what has streamed of the message being written
-    private var countedTotals: Set<Int> = []
 
     init(sessionId: String?, model: String, effort: String, folder: URL, onEvents: @escaping ([EngineEvent]) -> Void) {
         self.sessionId = sessionId
@@ -113,21 +131,38 @@ final class CodexEngine: ProviderEngine {
     private var skills: [String: SlashCommand] = [:]
     private var afterFirstTurn: (() -> Void)?
 
-    /// `[plugins."name@market"]` sections in ~/.codex/config.toml that aren't `enabled = false`.
-    static func enabledPlugins() -> Int {
-        let file = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".codex/config.toml")
+    // Codex may have a different home from the application (e.g. isolated profiles).
+    var pluginCount: () -> Int = { CodexEngine.enabledPlugins() }
+    static func enabledPlugins(home: URL? = nil) -> Int {
+        let configured = ProcessInfo.processInfo.environment["CODEX_HOME"]?.nilIfEmpty
+        let root = home ?? configured.map { URL(fileURLWithPath: $0) }
+            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".codex")
+        let file = root.appendingPathComponent("config.toml")
         guard let toml = try? String(contentsOf: file, encoding: .utf8) else { return 0 }
-        return toml.components(separatedBy: "\n[").filter { $0.hasPrefix("plugins.") }
-            .filter { !$0.replacingOccurrences(of: " ", with: "").contains("enabled=false") }.count
+        var active = false, count = 0
+        for raw in toml.split(whereSeparator: \.isNewline) {
+            let line = raw.trimmingCharacters(in: .whitespaces)
+            if line.hasPrefix("[") {
+                active = line.hasPrefix("[plugins.")
+                if active { count += 1 }
+            } else if active, line.firstMatch(of: #/^enabled\s*=\s*false\s*(?:#.*)?$/#) != nil {
+                count -= 1
+                active = false
+            }
+        }
+        return count
     }
     private func loadHarness() {
         loadSkills()
         loadSetup()
     }
 
-    private func loadSkills() {
-        request("skills/list", ["cwds": [folder.path]]) { [weak self] r in
-            guard let self else { return }
+    private var skillRevision = 0
+    private func loadSkills(refresh: Bool = false) {
+        skillRevision += 1
+        let revision = skillRevision
+        request("skills/list", ["cwds": [folder.path], "forceReload": refresh]) { [weak self] r in
+            guard let self, self.skillRevision == revision else { return }
             let all = (r["data"] as? [[String: Any]] ?? []).flatMap { $0["skills"] as? [[String: Any]] ?? [] }
             let list = all.filter { $0["enabled"] as? Bool ?? true }.compactMap { s -> SlashCommand? in
                 guard let name = s["name"] as? String else { return nil }
@@ -138,6 +173,7 @@ final class CodexEngine: ProviderEngine {
             self.skills = Dictionary(list.map { ($0.name, $0) }, uniquingKeysWith: { a, _ in a })
             self.info.skills = list.count
             self.onEvents([.commands(list.sorted { $0.name < $1.name }), .setup(self.info)])
+            if refresh { self.pluginsLoaded() }
         }
     }
     private var info = SetupInfo()
@@ -145,7 +181,7 @@ final class CodexEngine: ProviderEngine {
     private func loadSetup() {
         // Plugins come from Codex's settings file: asking the app server (plugin/list) fetches the remote
         // catalogue and holds up the first reply for minutes.
-        info.plugins = Self.enabledPlugins()
+        info.plugins = pluginCount()
         onEvents([.setup(info)])
         // Connections are asked for once the first reply is in, so they never hold it up either.
         afterFirstTurn = { [weak self] in
@@ -242,7 +278,11 @@ final class CodexEngine: ProviderEngine {
     }
 
     func prewarm() {
-        guard !readOnly, process?.isRunning != true else { return }
+        guard process?.isRunning != true else {
+            if idleClose?.isCancelled == false { scheduleIdleClose() }   // you're back: don't close while you type
+            return
+        }
+        guard !readOnly else { return }
         try? start()
         scheduleIdleClose()
     }
@@ -270,17 +310,8 @@ final class CodexEngine: ProviderEngine {
     func send(_ text: String, attachments: [URL] = []) throws {
         idleClose?.cancel()
         if readOnly { return try read(text, attachments) }
+        execUsage = nil
         if process?.isRunning != true { try start() }
-        var items: [[String: Any]] = []
-        // "/skill rest": the skill goes in as a skill, the way Codex's own app sends it.
-        var text = text
-        if text.hasPrefix("/"), let name = text.dropFirst().split(separator: " ", maxSplits: 1).first.map(String.init),
-           let skill = skills[name], let path = skill.path {
-            items.append(["type": "skill", "name": name, "path": path])
-            text = String(text.dropFirst(name.count + 1)).trimmingCharacters(in: .whitespaces)
-            if text.isEmpty { text = "Use the \(name) skill." }
-        }
-        items = Self.items(text, attachments) + items
         whenReady { [self] in
             guard let thread = sessionId else { return }
             // Codex compacts by request, not by a message.
@@ -290,20 +321,36 @@ final class CodexEngine: ProviderEngine {
                 }
                 return
             }
-            var items = items
-            if lost, let recap = recap?(), !recap.isEmpty {
-                lost = false
-                items.insert(["type": "text", "text": recap, "text_elements": []], at: 0)
+            var items: [[String: Any]] = []
+            // "/skill rest": the skill goes in as a skill, the way Codex's own app sends it.
+            var text = text
+            if text.hasPrefix("/"), let name = text.dropFirst().split(separator: " ", maxSplits: 1).first.map(String.init),
+               let skill = skills[name], let path = skill.path {
+                items.append(["type": "skill", "name": name, "path": path])
+                text = String(text.dropFirst(name.count + 1)).trimmingCharacters(in: .whitespaces)
+                if text.isEmpty { text = "Use the \(name) skill." }
             }
-            for note in [briefing.news(for: thread), ClaudeEngine.wantsPicture(text) ? ClaudeEngine.pictureReminder : nil,
-                         ClaudeEngine.wantsTime(text) ? ClaudeEngine.timeNote : nil].compactMap({ $0 }) {
+            items = Self.items(text, attachments) + items
+            var extra = 0
+            if lost {
+                lost = false
+                if let recap = recap?(), !recap.isEmpty {
+                    extra += recap.utf8.count
+                    items.insert(["type": "text", "text": recap, "text_elements": []], at: 0)
+                }
+            }
+            for note in [briefing.news(for: thread)].compactMap({ $0 }) + Self.reminders(text) {
+                extra += note.utf8.count
                 items.append(["type": "text", "text": note, "text_elements": []])
             }
             var params: [String: Any] = ["threadId": thread, "input": items, "model": model, "effort": effort,
                                          "summary": "auto", "cwd": folder.path]
             params.merge(policy) { $1 }
+            onEvents(briefing.submitted(extra: extra))
             request("turn/start", params, failed: rejected) { [weak self] r in
-                self?.turnId = (r["turn"] as? [String: Any])?["id"] as? String
+                guard let self, let id = (r["turn"] as? [String: Any])?["id"] as? String,
+                      !self.usage.completed(id) else { return }
+                self.turnId = id
             }
         }
     }
@@ -329,25 +376,47 @@ final class CodexEngine: ProviderEngine {
             }
         }
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let connections = Result { try source.connections(in: ask.session.folder) }
+            let setup = Result { try source.readSetup(in: ask.session.folder, resuming: thread) }
             DispatchQueue.main.async { [weak self, ask] in
                 guard let self, self.reading === ask else { return }
                 do {
-                    try source.launch(ask, prompt, files: files.map(\.path), reach: .read, connections: connections.get(),
-                                      new: thread == nil, options: options) { [weak self, weak ask] id in
+                    let (servers, baseline) = try setup.get()
+                    self.onEvents(self.briefing.submitted(extra: prompt.utf8.count - text.utf8.count))
+                    try source.launch(ask, prompt, files: files.map(\.path), reach: .read, connections: servers,
+                                      new: thread == nil, options: options) { [weak self, weak ask] result in
                         guard let self, let ask, self.reading === ask else { return }
-                        self.resumeAt = nil
-                        self.sessionId = id
-                        self.onEvents([.started(sessionId: id, model: self.model)])
+                        var events: [EngineEvent] = []
+                        if let id = result.thread {
+                            self.resumeAt = nil
+                            self.sessionId = id
+                            events.append(.started(sessionId: id, model: self.model))
+                        }
+                        if let id = result.thread ?? thread {
+                            events.append(.usageIdentity(thread: id, turn: result.turn ?? ask.id.uuidString))
+                        }
+                        if let total = result.use {
+                            let previous = baseline ?? (self.execUsage?.thread == thread ? self.execUsage?.total : nil)
+                            if let use = CodexUsage.execUse(total, resuming: thread, returned: result.thread, baseline: previous) {
+                                events.append(.turnTokens(use))
+                            }
+                            if let id = result.thread ?? thread { self.execUsage = (id, total) }
+                        }
+                        if !events.isEmpty { self.onEvents(events) }
                     }
                 } catch { ask.finish(.failure(error)) }
             }
         }
     }
 
+    private func incompleteUsage() -> [EngineEvent] {
+        guard let id = turnId, let thread = sessionId else { return [] }
+        return usage.finish(id, thread: thread, partial: true)
+    }
+
     private func rejected(_ error: [String: Any]) {
+        let spent = incompleteUsage()
         shutdown()
-        onEvents([.turnDone(error: error["message"] as? String ?? "Codex refused the request.")])
+        onEvents(spent + [.turnDone(error: error["message"] as? String ?? "Codex refused the request.")])
     }
 
     /// Stop the turn the way Codex does: an interrupt, so the thread stays open.
@@ -369,6 +438,7 @@ final class CodexEngine: ProviderEngine {
     }
 
     func shutdown() {
+        briefing.sessionToolsReady = false
         idleClose?.cancel()
         reading?.cancel?()
         reading = nil
@@ -385,8 +455,6 @@ final class CodexEngine: ProviderEngine {
         edits = [:]
         toolAsks = []
         openReply = ""
-        turnUse = TokenUse()
-        countedTotals.removeAll()
     }
 
     func answer(_ a: Approval, allow: Bool, note: String? = nil) {
@@ -462,6 +530,7 @@ final class CodexEngine: ProviderEngine {
     }
 
     private func start() throws {
+        briefing.sessionToolsReady = false
         if process != nil { shutdown() }
         guard let exe = Self.executable else { throw CodexMissing() }
         let p = Process()
@@ -491,7 +560,7 @@ final class CodexEngine: ProviderEngine {
             if self.catalogOnly { return }
             self.loadHarness()
             var params: [String: Any] = ["model": self.model, "cwd": self.folder.path,
-                                         "developerInstructions": ClaudeEngine.systemNote]
+                                         "developerInstructions": self.briefing.launchNote()]
             params["approvalPolicy"] = self.policy["approvalPolicy"]
             let opened: ([String: Any]) -> Void = { [weak self] r in
                 guard let self else { return }
@@ -505,8 +574,16 @@ final class CodexEngine: ProviderEngine {
                 self.waiting = []
                 held.forEach { $0() }
             }
-            // Plugins load in the first second, and a chat opened before they have keeps a short list of skills for
-            // its whole first reply. Codex's own command waits for them, so this does too.
+            // Only a working replacement gives up the saved thread. If that fails too, the trouble is
+            // elsewhere (settings, sign-in), and the thread is still there once it's fixed.
+            let replaced: ([String: Any]) -> Void = { [weak self] r in
+                guard let self else { return }
+                self.lost = true
+                self.onEvents([.lostThread])
+                opened(r)
+            }
+            // A changed notification invalidates the old list. Give the latest
+            // refresh a bounded chance to finish before recording a thread prefix.
             self.whenPluginsLoad { [weak self, weak p] in
             guard let self, let p, self.process === p else { return }
             if let id = self.sessionId, let at = self.resumeAt {
@@ -517,9 +594,10 @@ final class CodexEngine: ProviderEngine {
                 self.request("thread/fork", params, failed: { [weak self] _ in
                     guard let self else { return }
                     params.removeValue(forKey: "threadId"); params.removeValue(forKey: "lastTurnId")
-                    self.lost = true
-                    self.onEvents([.lostThread])
-                    self.request("thread/start", params, failed: self.rejected, opened)
+                    self.request("thread/start", params, failed: { [weak self] error in
+                        self?.resumeAt = at
+                        self?.rejected(error)
+                    }, replaced)
                 }, opened)
             } else if let id = self.sessionId {
                 params["threadId"] = id
@@ -527,9 +605,7 @@ final class CodexEngine: ProviderEngine {
                     // The saved thread is gone: start fresh rather than fail.
                     guard let self else { return }
                     params.removeValue(forKey: "threadId")
-                    self.lost = true
-                    self.onEvents([.lostThread])
-                    self.request("thread/start", params, failed: self.rejected, opened)
+                    self.request("thread/start", params, failed: self.rejected, replaced)
                 }, opened)
             } else {
                 self.request("thread/start", params, failed: self.rejected, opened)
@@ -541,7 +617,7 @@ final class CodexEngine: ProviderEngine {
     private var pluginsWait: (() -> Void)?
     static let pluginsAtMost: TimeInterval = 2.5
     private func whenPluginsLoad(_ go: @escaping () -> Void) {
-        guard Self.enabledPlugins() > 0, !pluginsIn else { return go() }
+        guard info.plugins > 0, !pluginsIn else { return go() }
         pluginsWait = go
         DispatchQueue.main.asyncAfter(deadline: .now() + Self.pluginsAtMost) { [weak self, weak p = process] in
             guard let self, let p, self.process === p else { return }
@@ -606,8 +682,9 @@ final class CodexEngine: ProviderEngine {
             }
             DispatchQueue.main.async {
                 guard let self, self.process === process else { return }
+                let spent = self.incompleteUsage()
                 self.shutdown()
-                self.onEvents([.exited])
+                self.onEvents(spent + [.exited])
             }
         }
     }
@@ -630,7 +707,7 @@ final class CodexEngine: ProviderEngine {
             return
         }
         let events = notification(method, params)
-        if method == "turn/completed" {
+        if method == "turn/completed", !events.isEmpty {
             interrupting = false; scheduleIdleClose()
             afterFirstTurn?()
             afterFirstTurn = nil
@@ -681,10 +758,13 @@ final class CodexEngine: ProviderEngine {
     }
 
     func notification(_ method: String, _ p: [String: Any]) -> [EngineEvent] {
+        if let thread = p["threadId"] as? String, thread != sessionId { return [] }
         switch method {
         case "turn/started":
+            guard let id = (p["turn"] as? [String: Any])?["id"] as? String,
+                  !usage.completed(id), turnId == nil || turnId == id else { return [] }
             openReply = ""
-            turnId = (p["turn"] as? [String: Any])?["id"] as? String ?? turnId
+            turnId = id
             return [.activity("Working it out")]
         case "item/autoApprovalReview/completed":
             // Auto: what Codex's own reviewer held back, so it's never blocked without you knowing.
@@ -717,21 +797,10 @@ final class CodexEngine: ProviderEngine {
             s.output = plan.joined(separator: "\n")
             return [.step(s), .stepResult(id: s.id, output: s.output ?? "", failed: false, image: nil)]
         case "thread/tokenUsage/updated":
-            if let thread = p["threadId"] as? String, thread != sessionId { return [] }
-            if let turn = p["turnId"] as? String, turn != turnId { return [] }
-            let u = p["tokenUsage"] as? [String: Any]
-            let last = u?["last"] as? [String: Any]
-            // A replay can arrive after other calls. Only count a cumulative total once per turn.
-            let total = (u?["total"] as? [String: Any])?["totalTokens"] as? Int
-            if turnId != nil, let last, let total {
-                guard countedTotals.insert(total).inserted else { return [] }
-                turnUse = turnUse + TokenUse(read: last["inputTokens"] as? Int ?? 0, cached: last["cachedInputTokens"] as? Int,
-                                             written: last["outputTokens"] as? Int ?? 0, thought: last["reasoningOutputTokens"] as? Int)
-            }
-            return [.context(used: last?["totalTokens"] as? Int, window: u?["modelContextWindow"] as? Int)]
+            guard let thread = sessionId else { return [] }
+            return usage.receive(p, thread: thread, active: turnId)
         case "skills/changed":
-            loadSkills()
-            pluginsLoaded()
+            loadSkills(refresh: true)
             return []
         case "account/rateLimits/updated":
             return Self.limitEvents(p)
@@ -750,13 +819,12 @@ final class CodexEngine: ProviderEngine {
             let turn = p["turn"] as? [String: Any]
             let status = turn?["status"] as? String
             let err = (turn?["error"] as? [String: Any])?["message"] as? String
-            let spent = turnUse
+            guard let id = turn?["id"] as? String ?? turnId, let thread = sessionId,
+                  turnId == nil || turnId == id, !usage.completed(id) else { return [] }
+            let spent = usage.finish(id, thread: thread, partial: interrupting || status == "interrupted" || status == "failed")
             turnId = nil
-            countedTotals.removeAll()
-            turnUse = TokenUse()
             openReply = ""
-            let mark: [EngineEvent] = (turn?["id"] as? String).map { [.mark($0)] } ?? []
-            return (spent.total > 0 ? [.turnTokens(spent)] : []) + mark + [.turnDone(error: status == "failed" ? (err ?? "Something went wrong.") : nil)]
+            return spent + [.mark(id), .turnDone(error: status == "failed" ? (err ?? "Something went wrong.") : nil)]
         default: break
         }
         return []
@@ -806,7 +874,7 @@ final class CodexEngine: ProviderEngine {
         switch item["type"] as? String {
         case "commandExecution":
             let failed = (item["exitCode"] as? Int).map { $0 != 0 } ?? (item["status"] as? String == "failed")
-            let out = String((item["aggregatedOutput"] as? String ?? "").prefix(6000))
+            let out = Step.kept(item["aggregatedOutput"] as? String ?? "")
             return [.step(command(id, item)), .stepResult(id: id, output: out, failed: failed || item["status"] as? String == "declined", image: nil)]
         case "fileChange":
             let s = fileChange(id, item)
@@ -819,7 +887,7 @@ final class CodexEngine: ProviderEngine {
             // A screenshot comes back as an image part: shown on the card like Claude's.
             let image = parts.first { $0["type"] as? String == "image" }.flatMap { $0["data"] as? String }.flatMap { Data(base64Encoded: $0) }
             let err = (item["error"] as? [String: Any])?["message"] as? String
-            return [.stepResult(id: id, output: String((err ?? text).prefix(6000)), failed: err != nil, image: image)]
+            return [.stepResult(id: id, output: Step.kept(err ?? text), failed: err != nil, image: image)]
         case "webSearch":
             var out: [EngineEvent] = []
             if let q = item["query"] as? String, !q.isEmpty {

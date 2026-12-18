@@ -156,7 +156,7 @@ import Foundation
         let prompt = app.prompt(for: reviewer, in: next)
         check("continuation: late teammate sees the complete handoff and link",
               prompt.contains(summary) && prompt.contains("Earlier Meldryn session: " + chat.id.uuidString) &&
-              !prompt.contains("ordinary tail") && prompt.contains("Reply 10"), "")
+              prompt.contains("ordinary tail") && prompt.contains("Reply 10"), "")
     }
     team { chat, lead, peer, original, other in
         let reply = ChatMessage(author: .claude, text: "First reply", speaker: original.model)
