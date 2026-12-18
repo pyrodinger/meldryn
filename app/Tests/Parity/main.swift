@@ -58,9 +58,10 @@ MainActor.assumeIsolated {
     }
 
     let app = AppModel.shared
-    if kit("scroll", paid: false) { chatScrollParity(app, work: work) }
+    if kit("scroll", paid: false) { composerInputParity(); chatScrollParity(app, work: work) }
     if kit("chat", paid: false) {
         usageNoticeParity(app)
+        replyRetentionParity(app, work: work)
         chatParity()
         continuationParity()
         briefParity()
@@ -2095,7 +2096,7 @@ for l in sys.stdin:
         app.delete(s)
     }
 
-    if kit("pictures", paid: false) { pictures(work: work, check: check) }
+    if kit("pictures", paid: false) { pictures(work: work, check: check); previewParity(work: work) }
     if kit("grokbots", paid: false) { grokBots(work: work, check: check) }
     if kit("link", paid: false) { link(app, work: work, check: check, block: block) }
 

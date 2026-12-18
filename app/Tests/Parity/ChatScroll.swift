@@ -3,6 +3,14 @@ import AppKit
 
 /// Exercise the actual SwiftUI layout with synthetic team turns, without a provider.
 @MainActor func chatScrollParity(_ app: AppModel, work: URL) {
+    // When the display sleeps, AppKit stops ticking both animated jumps and
+    // wheel events, even for a hidden window. Exercise the same positions and
+    // notifications synchronously in that case. Leave awake wheel tests intact.
+    let asleep = CGDisplayIsAsleep(CGMainDisplayID()) != 0
+    let preferences = UserDefaults.standard
+    let previousMotion = preferences.object(forKey: "reduceMotion")
+    if asleep { preferences.set(true, forKey: "reduceMotion") }
+    defer { if asleep { preferences.set(previousMotion, forKey: "reduceMotion") } }
     let lead = Member(model: "gpt-6.3-astra", effort: "medium", role: .lead)
     let reviewer = Member(model: "grok-4.7", effort: "medium", role: .reviewer)
     let history = (0..<24).map { ChatMessage(author: $0.isMultiple(of: 2) ? .you : .claude,
@@ -71,6 +79,14 @@ import AppKit
 
     // Deliver wheel events only to this fixture's transcript.
     func wheel(_ pixels: Int32) {
+        if asleep {
+            let visible = scroll.documentVisibleRect
+            let y = min(doc.bounds.maxY - visible.height, max(0, visible.minY - CGFloat(pixels)))
+            doc.scroll(NSPoint(x: visible.minX, y: y))
+            NotificationCenter.default.post(name: NSScrollView.didLiveScrollNotification, object: scroll)
+            settle(0.25)
+            return
+        }
         guard let cg = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1,
                                wheel1: pixels, wheel2: 0, wheel3: 0),
               let event = NSEvent(cgEvent: cg) else { return }
@@ -88,11 +104,16 @@ import AppKit
     s.live += String(repeating: line, count: 7)
     settle()
     atEnd("scrolling back down resumes following")
-    s.messages.append(ChatMessage(author: .claude, text: s.live, speaker: reviewer.model, role: "Reviewer"))
+    let streamingHeight = doc.bounds.height
+    s.draftText = "One more check"
+    s.messages.append(ChatMessage(author: .claude, text: s.live, speaker: reviewer.model, role: "Reviewer", step: UUID()))
     s.live = ""
     s.state = .idle
     settle()
     atEnd("final reply and composer settle together")
+    check("Scroll · finishing a visible team step keeps its body expanded while drafting",
+          doc.bounds.height > streamingHeight - 120 && s.draftText == "One more check",
+          "stream \(streamingHeight), completed \(doc.bounds.height)")
     check("Scroll · followed replies stay read", s.chatState.firstUnread == nil, "")
     s.jumpTarget = history[1].id
     settle()

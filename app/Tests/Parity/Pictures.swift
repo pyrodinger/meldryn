@@ -31,6 +31,46 @@ import AppKit
     var desktop = ChatMessage(author: .claude, text: "![Desktop](\(pay))"), mobile = show
     desktop.step = UUID(); mobile.step = UUID()
     check("pictures: separate steps keep their own finished work", Set(made([desktop, mobile])) == [pay, done], "")
+    var clip = ran("ffmpeg", "saved \(pay)")
+    clip.text = "[Movie](https://example.invalid/checkout.mp4)"
+    var site = clip
+    site.text = "Try http://localhost:4217/"
+    check("pictures: movies and web previews leave incidental frames out of the report",
+          made([clip, site]).isEmpty && made([show, clip]) == [done], "")
+
+    let viewer = PictureViewer()
+    let cartURL = URL(fileURLWithPath: cart), payURL = URL(fileURLWithPath: pay), doneURL = URL(fileURLWithPath: done)
+    let group = ReportCard.pictures([show, ran("node shots.js", "saved \(cart)\nsaved \(pay)")], since: began, folder: dir)
+        .map { URL(fileURLWithPath: $0.path) }
+    viewer.open(cartURL, alongside: group + [cartURL, dir.appendingPathComponent("lost.png"), dir.appendingPathComponent("clip.mp4")])
+    check("pictures: report opens at the selected image with the rest in display order",
+          viewer.current?.url == cartURL && viewer.items.map(\.url) == [doneURL, cartURL, payURL], "")
+    func press(_ keyCode: UInt16, modifiers: NSEvent.ModifierFlags = []) -> Bool {
+        guard let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: modifiers, timestamp: 0,
+                                          windowNumber: 0, context: nil, characters: "", charactersIgnoringModifiers: "",
+                                          isARepeat: false, keyCode: keyCode) else { return false }
+        return viewer.navigate(event)
+    }
+    viewer.zoomed = true
+    check("pictures: unmodified arrows change image in either direction and reset zoom",
+          press(124, modifiers: [.function, .numericPad]) && viewer.current?.url == payURL && !viewer.zoomed &&
+          press(124) && viewer.current?.url == doneURL && press(123) && viewer.current?.url == payURL, "")
+    check("pictures: leave shortcuts and unrelated keys alone",
+          !press(123, modifiers: .command) && !press(36) && viewer.current?.url == payURL, "")
+    viewer.open(payURL, alongside: [payURL, doneURL])
+    check("pictures: pending attachments replace the previous group",
+          press(123) && viewer.current?.url == doneURL && viewer.items.count == 2, "")
+    viewer.close()
+    check("pictures: closing the viewer releases arrow keys", !press(124) && viewer.current == nil, "")
+
+    let sent = ChatMessage(author: .you, text: "", files: [cart, pay])
+    let response = ChatMessage(author: .claude, text: "![Cart](\(cartURL.absoluteString))\n\n![Done](\(doneURL.absoluteString))")
+    let session = Session(record: SessionRecord(id: UUID(), title: "Attachments", updated: Date(),
+                                                messages: [sent, response], model: "opus", effort: "medium", folder: dir.path, unread: false))
+    let images = PictureViewer.pictures(in: session)
+    check("pictures: sent files and file URLs share one chat gallery without duplicates",
+          images.map(\.url) == [cartURL, payURL, doneURL] && images.first?.who == "You", "")
+
     let long = (0..<300).map { _ in ran("build", String(repeating: "wrote out/a.js 12 kB and a/b/c.png\n", count: 170)) }, t0 = Date()
     _ = made(long)
     check("pictures: a long plan is looked through quickly", Date().timeIntervalSince(t0) < 2, "\(Date().timeIntervalSince(t0)) s")

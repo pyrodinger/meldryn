@@ -1112,7 +1112,7 @@ final class ClaudeEngine {
 
     static let displayNote = """
     User scope always comes first, including format, read-only and no tools. For file work, use named paths directly relative to the working directory. Reuse reads unless stale or a tool requires a fresh read. Batch safe independent reads, expand as needed, wait over polling. Keep detail, verification, approvals and safeguards.
-    Markdown tables, labeled fences, verified absolute links, expected results and how to try. Leave needed dev servers running. Inline ![alt](/absolute/path.png). Retina images: verify ≥2x pixels, never upscale. Figma download_assets defaultScale 2, web scale 2, split long pages.
+    Markdown tables, labeled fences, verified absolute links, expected results and how to try. Match the result: link live localhost (keep running), pages or video files. Images only: ![alt](/absolute/path.png). Retina images: verify ≥2x pixels, never upscale. Figma download_assets defaultScale 2, web scale 2, split long pages.
     Chart useful comparisons. Use this inline format for all charts, including missing ones. No chart tools, files, ASCII or publishing. Label examples, include key numbers. Artifact for interactive pages. Bar/line/area, ≤4 series.
     ```chart
     {"type":"bar","title":"Sales","unit":"USD","x":["A"],"series":[{"name":"Total","values":[3]}]}
@@ -1167,7 +1167,7 @@ final class ClaudeEngine {
                 notes.append("If permitted, prefer parallel Read calls for named source files so Edit can reuse fresh reads. Follow the user's tool choices.")
             }
         }
-        if wantsPicture(request) { notes.append(pictureInstruction) }
+        if let picture = imageGuidance(request) { notes.append(picture) }
         if wantsTime(request) { notes.append(localTime) }
         if includeChart && wantsChart(request) { notes.append(chartInstruction) }
         return notes.isEmpty ? nil : "<system-reminder>\(notes.joined(separator: "\n"))</system-reminder>"
@@ -1184,10 +1184,16 @@ final class ClaudeEngine {
     static func wantsPicture(_ text: String) -> Bool {
         text.range(of: #"screen ?shots?|\bpictures?\b|\bimages?\b|preview|mock-?ups?|\bre-?send\b|blurry|low quality|show me|let me see|what (it|they|that) looks? like"#, options: [.regularExpression, .caseInsensitive]) != nil
     }
+    // "Show me", "preview" and "resend" alone don't specify a medium.
+    static func imageGuidance(_ request: String) -> String? {
+        guard wantsPicture(request),
+              request.range(of: #"(?i)\b(?:screen ?shots?|pictures?|images?|mock-?ups?|blurry)\b"#, options: .regularExpression) != nil,
+              request.range(of: #"(?i)\b(?:no|without|skip|instead of|not|don['’]t (?:send|use|show)) (?:an? |any )?(?:screen ?shots?|pictures?|images?)\b"#, options: .regularExpression) == nil else { return nil }
+        return pictureInstruction
+    }
     private static let pictureInstruction = """
-    Embed ![alt](/absolute/path.png). Re-export on resend. Verify 2x pixels. Figma download_assets defaultFormat "png" defaultScale 2. No previews or expiring links. Web scale 2.
+    For requested images only, embed ![alt](/absolute/path.png). Re-export on resend. Verify 2x pixels. Figma download_assets defaultFormat "png" defaultScale 2. No previews or expiring links. Web scale 2.
     """
-    static let pictureReminder = "<system-reminder>\(pictureInstruction)</system-reminder>"
 
     /// The time, with a message that's about time. In the standing instructions it would go stale while the app is
     /// open, and change them at every launch, which makes the model read the whole chat again at full price.

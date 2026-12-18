@@ -13,7 +13,7 @@ enum Told {
     // Keep examples available even when the user doesn't explicitly name a
     // chart or schedule. Native execution guidance stays with each engine.
     static let formats = """
-    Markdown tables, labeled fences, verified absolute links, results and how to try. Keep needed servers running. Inline ![alt](/path.png), verify ≥2x, never upscale. Figma download_assets defaultScale 2, web scale 2, split long pages.
+    Markdown tables, labeled fences, verified absolute links, results and how to try. Match the result: link live localhost (keep running), pages or video files. Images only: ![alt](/path.png), verify ≥2x, never upscale. Figma download_assets defaultScale 2, web scale 2, split long pages.
     Chart comparisons inline only (no tools/files/ASCII/publishing). Label examples, give key numbers. Interactive pages use Artifact. Bar/line/area, ≤4 series:
     ```chart
     {"type":"bar","title":"Sales","unit":"USD","x":["A"],"series":[{"name":"Total","values":[3]}]}

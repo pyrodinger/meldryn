@@ -17,6 +17,7 @@ struct ChatView: View {
 
     @AppStorage("confirmStop") private var confirmStop = true
     @StateObject private var stopAlert = Box(false)
+    @StateObject private var video = Box<URL?>(nil)
     @StateObject private var canGoBack = Box(false)
 
     var body: some View {
@@ -43,11 +44,19 @@ struct ChatView: View {
             }
         }
         .frame(maxWidth: .infinity)
+        .disabled(video.value != nil)
+        .overlay {
+            if let url = video.value { VideoLayer(url: url) { video.value = nil }.id(url) }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: VideoPreview.requested)) { event in
+            if model.selected === session, let url = event.object as? URL { video.value = url }
+        }
         .onReceive(NotificationCenter.default.publisher(for: .stopCurrentReply)) { n in
             guard n.object as? UUID == session.id, session.isWorking else { return }
             if confirmStop { stopAlert.value = true } else { model.stop(session) }
         }
         .onKeyPress(.escape) {
+            if video.value != nil { video.value = nil; return .handled }
             guard !PictureViewer.shared.isOpen, !session.stopping,
                   NSApp.keyWindow?.sheetParent == nil, NSApp.keyWindow?.attachedSheet == nil,
                   !model.showSetup, !model.showSettings, !model.showReport,
@@ -68,9 +77,19 @@ struct ChatView: View {
             Button("Keep working", role: .cancel) {}
             Button("Stop", role: .destructive) { if session.isWorking { model.stop(session) } }
         }
-        .onChange(of: session.isWorking) { if !session.isWorking { stopAlert.value = false } }
+        .onChange(of: session.isWorking) {
+            guard !session.isWorking else { return }
+            stopAlert.value = false
+            guard video.value == nil, !PictureViewer.shared.isOpen else { return }
+            LocalPreview.revealResult(in: session, model: model)
+        }
         // File paths in replies open in your editor, at the line when there is one.
         .environment(\.openURL, OpenURLAction { url in
+            if VideoPreview.supports(url) { VideoPreview.show(url); return .handled }
+            if let page = LocalPreview.page(url) {
+                LocalPreview.open(page, in: session, model: model)
+                return .handled
+            }
             guard url.scheme == PathLink.scheme else { return .systemAction }
             PathLink.open(url, in: session.folder)
             return .handled
@@ -226,6 +245,8 @@ private struct Conversation: View {
     @Binding var canGoBack: Bool
     /// Follow the reply as it streams, but only while you're at the bottom; scrolling up to read stops the follow.
     @StateObject private var following = Box(true)
+    // Keep steps that streamed while this conversation was open readable after completion.
+    @StateObject private var readingSince = Box(Date())
     @AppStorage("showKeyboardFocus") private var showKeyboardFocus = false
     @StateObject private var overflows = Box(false)
     @StateObject private var room = Box<CGFloat>(0)   // how tall the visible part is
@@ -407,7 +428,12 @@ private struct Conversation: View {
         if m.author == .claude {
             Button("Reply") { session.replying = m.id; NotificationCenter.default.post(name: .focusComposer, object: nil) }
         }
-        if m.step != nil { Button(expanded.value ? "Collapse all steps" : "Expand all steps") { expanded.value.toggle() } }
+        if m.step != nil {
+            Button(expanded.value ? "Collapse all steps" : "Expand all steps") {
+                if expanded.value { readingSince.value = Date() }
+                expanded.value.toggle()
+            }
+        }
     }
 
     private func divider(_ title: String, accent: Bool = false) -> some View {
@@ -431,7 +457,7 @@ private struct Conversation: View {
                     UsageNoticeLine(message: m) { model.dismissUsageNotice(m, in: session) }
                 } else {
                     teamRow(m, proxy) {
-                        MessageRow(message: m, named: named,
+                        MessageRow(message: m, folder: session.folder, named: named,
                                    isLast: m.id == session.lastNonAdvisory?.id && !session.isWorking,
                                    canRetry: session.chatState.handoff == nil || m.error != nil || m.stopped ||
                                        (m.id == session.lastNonAdvisory?.id && session.messages.contains { $0.author == .you }),
@@ -603,7 +629,8 @@ private struct Conversation: View {
         } else if let r = m.report {
             ReportCard(session: session, message: m, report: r)
         } else if let id = m.step, !expanded.value && m.id != revealedStep.value {
-            FoldedStep(message: m, step: session.plan?.steps.first { $0.id == id }, full: row)
+            FoldedStep(message: m, step: session.plan?.steps.first { $0.id == id },
+                       initiallyOpen: m.date >= readingSince.value && !m.text.isEmpty, full: row)
         } else if m.planned == true, session.plan?.proposedIn == m.id, session.plan?.phase == .proposed {
             VStack(alignment: .leading, spacing: 12) {
                 row()
@@ -619,6 +646,7 @@ private struct Conversation: View {
 /// The time sits quietly under every message; Copy and Retry show on hover.
 struct MessageRow: View, Equatable {
     let message: ChatMessage
+    let folder: URL
     var named = false         // say who it is above each reply
     let isLast: Bool
     let canRetry: Bool
@@ -636,7 +664,7 @@ struct MessageRow: View, Equatable {
     @StateObject private var expanded = Box(false)
 
     static func == (a: MessageRow, b: MessageRow) -> Bool {
-        a.message == b.message && a.named == b.named && a.isLast == b.isLast && a.canRetry == b.canRetry && a.found == b.found && (a.edit == nil) == (b.edit == nil) && (a.branch == nil) == (b.branch == nil) && a.bookmarked == b.bookmarked
+        a.message == b.message && a.folder == b.folder && a.named == b.named && a.isLast == b.isLast && a.canRetry == b.canRetry && a.found == b.found && (a.edit == nil) == (b.edit == nil) && (a.branch == nil) == (b.branch == nil) && a.bookmarked == b.bookmarked
     }
 
     /// "/pstack:bro make it short" → ("pstack:bro", "make it short")
@@ -757,7 +785,9 @@ struct MessageRow: View, Equatable {
     private var said: some View {
             VStack(alignment: .leading, spacing: 8) {
                 let steps = message.steps ?? []
-                ReplyBody(text: Mention.versioned(message.text), steps: [], live: false).id(chatTextScale)
+                let results = VideoResults(message.text, folder: folder)
+                if !results.text.isEmpty { ReplyBody(text: Mention.versioned(results.text), steps: [], live: false).id(chatTextScale) }
+                ForEach(results.urls, id: \.self) { VideoPreview(url: $0) }
                 if !steps.isEmpty || message.handoff != nil || message.tokens != nil || message.thoughtSeconds != nil {
                     HStack(spacing: 5) {
                         Button { expanded.value.toggle() } label: {
@@ -792,7 +822,7 @@ struct MessageRow: View, Equatable {
                 }
                 // Cut off by your message: the rest, with its buttons, is in the next part.
                 if message.part != true {
-                    SeeIt(text: message.text, steps: steps, latest: isLast)
+                    SeeIt(text: message.text, steps: steps, folder: folder, latest: isLast, shown: Set(results.urls.map(\.path)))
                     if !named {
                         HStack(spacing: 6) {
                             Avatar(provider: message.provider, size: 16)
@@ -836,7 +866,13 @@ private struct LiveReply: View {
     var named = false
 
     @StateObject private var details = Box(false)
-    static func started(_ s: Session) -> Bool { !s.live.isEmpty || !s.liveSteps.isEmpty || !s.liveThinking.isEmpty }
+    static func started(_ s: Session) -> Bool {
+        guard s.liveSteps.isEmpty && s.liveThinking.isEmpty else { return true }
+        guard !s.live.isEmpty else { return false }
+        // A teammate's bare PASS is a coordination signal, not a reply.
+        return !s.isCollab || s.plan?.phase == .running || s.live.utf8.count > 32 ||
+            !AppModel.isPassText(s.live)
+    }
 
     var body: some View {
         if named {
@@ -954,6 +990,7 @@ struct ActivityLine: View {
 
 /// A picture waiting to be sent: the picture itself, with × on hover to take it out.
 private struct PictureTile: View {
+    @Environment(\.pictureGroup) private var group
     let url: URL
     let remove: () -> Void
     @StateObject private var hover = Box(false)
@@ -977,8 +1014,21 @@ private struct PictureTile: View {
             }
         }
         .onHover { hover.value = $0 }
-        .onTapGesture { PictureViewer.show(url) }
+        .onTapGesture { PictureViewer.show(url, alongside: group) }
         .help(url.lastPathComponent)
+    }
+}
+
+enum ComposerInput {
+    /// An ignored Return can end field editing. Insert at the actual selection
+    /// so the text system retains caret position, undo and input method state.
+    @MainActor static func insertLineBreak(_ event: NSEvent, in editor: (any NSTextInputClient)?) -> Bool {
+        guard event.type == .keyDown,
+              event.keyCode == 36 || event.keyCode == 76, // Return or keypad Enter
+              event.modifierFlags.intersection([.shift, .command, .option, .control]) == .shift,
+              let editor, !editor.hasMarkedText() else { return false }
+        editor.insertText("\n", replacementRange: editor.selectedRange())
+        return true
     }
 }
 
@@ -996,7 +1046,7 @@ private struct Composer: View {
     @StateObject private var mentionClosed = Box(false)
     private let dictation = Dictation.shared   // one microphone for the app
     @FocusState private var focused: Bool
-    @StateObject private var pasteWatch = Box<Any?>(nil)
+    @StateObject private var keyWatch = Box<Any?>(nil)
     @StateObject private var dropping = Box(false)
     @StateObject private var writing = Box(false)
     @StateObject private var compact = Box(false)
@@ -1080,6 +1130,7 @@ private struct Composer: View {
                                 PictureTile(url: url) { remove(url) }
                             }
                         }
+                        .environment(\.pictureGroup, pictures)
                         .padding(.top, 4)
                     }
                 }
@@ -1122,10 +1173,11 @@ private struct Composer: View {
                     .overlay(alignment: .topLeading) { if scale == 1 { TagOverlay(text: text.value, typing: true) } }
                     .focused($focused)
                     .onKeyPress(.return, phases: .down) { press in
-                        if !mentionItems.isEmpty {
-                            pickMention(mentionItems[min(mentionPick.value, mentionItems.count - 1)], stay: press.modifiers.contains(.shift)); return .handled
-                        }
                         if press.modifiers.contains(.shift) || press.modifiers.contains(.option) { return .ignored }
+                        if !mentionItems.isEmpty {
+                            pickMention(mentionItems[min(mentionPick.value, mentionItems.count - 1)], stay: press.modifiers.contains(.control)); return .handled
+                        }
+                        if press.modifiers.contains(.control) { return .ignored }
                         if !slashItems.isEmpty, !text.value.hasSuffix(" ") { pickSlash(slashItems[min(slashPick.value, slashItems.count - 1)]); return .handled }
                         submit()
                         return .handled
@@ -1210,10 +1262,12 @@ private struct Composer: View {
             mention.value = session.chatState.mention
             inline.value = session.chatState.inline ?? []
             focused = true
-            // ⌘V with a picture or files on the clipboard attaches them, as in Claude and ChatGPT.
-            // Text pastes as before.
-            pasteWatch.value = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { e in
-                guard focused, !model.showSetup, !model.showSettings, Workspace.shared.sheet == nil, e.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command,
+            keyWatch.value = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { e in
+                guard focused, !writing.value, !PictureViewer.shared.isOpen, !model.showSetup, !model.showSettings, !model.showReport,
+                      Workspace.shared.sheet == nil, let window = e.window, window === NSApp.keyWindow,
+                      window.attachedSheet == nil else { return e }
+                if ComposerInput.insertLineBreak(e, in: window.firstResponder as? any NSTextInputClient) { return nil }
+                guard e.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command,
                       e.charactersIgnoringModifiers == "v", pasteAttachments() else { return e }
                 return nil
             }
@@ -1221,7 +1275,7 @@ private struct Composer: View {
         .onChange(of: model.showSettings || model.showSetup || writing.value || Workspace.shared.sheet != nil) { _, covered in
             if covered { dictation.stop() }
         }
-        .onDisappear { dictation.stop(); rememberDraft(flush: true); if let m = pasteWatch.value { NSEvent.removeMonitor(m) }; pasteWatch.value = nil }
+        .onDisappear { dictation.stop(); rememberDraft(flush: true); if let m = keyWatch.value { NSEvent.removeMonitor(m) }; keyWatch.value = nil }
         .background {
             // Keyboard shortcuts from Claude: ⌘⇧M permissions, ⌘⇧I model, ⌘U attach.
             Group {
@@ -1427,7 +1481,7 @@ private struct Composer: View {
     /// "…@gp" at the end of what you're typing: the @ menu, filtered.
     private var mentionQuery: String? {
         guard !mentionClosed.value,
-              let r = text.value.range(of: #"(^|\s)@[A-Za-z]*$"#, options: .regularExpression) else { return nil }
+              let r = text.value.range(of: #"(^|\s)@[A-Za-z]*\z"#, options: .regularExpression) else { return nil }
         return String(text.value[r]).trimmingCharacters(in: .whitespaces).dropFirst().description
     }
     private var mentionItems: [Mention] {
@@ -1840,7 +1894,7 @@ private struct QueuedList: View {
         let q = entry.message
         let i = entry.index
         return VStack(alignment: .leading, spacing: 6) {
-            if let files = q.files { Attached(files: files) }
+            if let files = q.files { Attached(files: files, queued: true) }
             if !q.text.isEmpty {
                 Text(q.text).font(Fonts.body).foregroundStyle(Palette.text).lineLimit(3).textSelection(.enabled)
             }
@@ -1902,7 +1956,7 @@ private struct QueueEditor: View {
                     Button("Clear recipients") { clearPicks.value = true; target.value = nil }.buttonStyle(QuietActionStyle())
                 }
             }
-            if let files = entry.message.files { Attached(files: files) }
+            if let files = entry.message.files { Attached(files: files, queued: true) }
             HStack {
                 if (clearPicks.value || entry.message.recipient == nil) && (session.isCollab || entry.message.target != nil) {
                     let targets = session.synced.filter { !$0.once }.map { ($0.name, Optional($0.id)) }
@@ -1946,16 +2000,19 @@ private struct QueueEditor: View {
     }
 }
 
-/// Files you attached: pictures as thumbnails, everything else as a named chip.
+/// Files you attached: pictures and videos as previews, everything else as a named chip.
 private struct Attached: View {
     let files: [String]
-    private static let pictures: Set<String> = ["png", "jpg", "jpeg", "gif", "heic", "webp", "tiff", "bmp"]
+    var queued = false
 
     var body: some View {
         VStack(alignment: .trailing, spacing: 8) {
             ForEach(files, id: \.self) { f in
-                if Self.pictures.contains((f as NSString).pathExtension.lowercased()) {
+                let url = URL(fileURLWithPath: f)
+                if PictureViewer.shows(url) {
                     ImageBlock(path: f, maxWidth: 240)
+                } else if VideoPreview.supports(url) {
+                    VideoPreview(url: url).frame(maxWidth: 240)
                 } else {
                     HStack(spacing: 8) {
                         Image(systemName: "doc").font(.system(size: 11)).foregroundStyle(Palette.text2)
@@ -1963,10 +2020,11 @@ private struct Attached: View {
                     }
                     .padding(.horizontal, 12).frame(height: 28)
                     .background(Palette.surface2, in: RoundedRectangle(cornerRadius: 8))
-                    .onTapGesture { PictureViewer.show(URL(fileURLWithPath: f)) }
+                    .onTapGesture { PictureViewer.show(url) }
                 }
             }
         }
+        .environment(\.pictureGroup, queued ? files.map { URL(fileURLWithPath: $0) } : [])
         .frame(maxWidth: .infinity, alignment: .trailing)
     }
 }

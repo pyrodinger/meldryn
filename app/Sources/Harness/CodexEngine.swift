@@ -41,12 +41,85 @@ protocol ProviderEngine: ModelEngine {
 
 extension ClaudeEngine: ProviderEngine {}
 
+/// One turn can contain several progress messages followed by an answer. A
+/// retry can also replay a partial message. Keep the visible text until there
+/// are actual replacement words, even when the retry fails or is stopped.
+private struct CodexReply {
+    private var id: String?
+    private var text = ""
+    private var previous = ""
+    private var closed = Set<String>()
+    private var identified = false
+    var retrying = false
+
+    mutating func start(_ next: String?, identified nextIdentified: Bool) -> [EngineEvent] {
+        if let next, closed.contains(next) { return [] }
+        if let next, next == id, !retrying { return [] }
+        // Older streams omit both phase and delta item IDs. A second start
+        // before completion was their only indication of a retry.
+        let restart = retrying || (!identified && !nextIdentified)
+        if let id, id != next { closed.insert(id) }
+        if !restart { previous = "" }
+        else if previous.isEmpty { previous = text }
+        id = next
+        identified = nextIdentified
+        text = ""
+        retrying = false
+        return [.blockStarted(thinking: false), .activity("Writing the reply")]
+    }
+
+    mutating func append(_ delta: String, item: String?) -> [EngineEvent] {
+        guard !delta.isEmpty else { return [] }
+        var result: [EngineEvent] = []
+        if let item {
+            guard !closed.contains(item) else { return [] }
+            if id != nil && item != id { result = start(item, identified: true) }
+            id = item
+            identified = true
+        }
+        let first = text.isEmpty
+        text += delta
+        let tokens = EngineEvent.tokens(max(1, delta.count / 4))
+        if !previous.isEmpty {
+            if previous.hasPrefix(text) { return result + [tokens] }
+            defer { previous = "" }
+            if text.hasPrefix(previous) {
+                return result + [.text(String(text.dropFirst(previous.count))), tokens]
+            }
+            return result + [.dropText(previous), .textBlock, .text(text), tokens]
+        }
+        if first { result.append(.textBlock) }
+        return result + [.text(delta), tokens]
+    }
+
+    mutating func complete(_ item: String?, full: String?) -> [EngineEvent] {
+        if let item, closed.contains(item) || (id != nil && item != id) { return [] }
+        var result: [EngineEvent] = []
+        // A completion can be the only text event, or supply the last delta.
+        // Never resend the prefix already saved ahead of a mid-turn message.
+        if let full, full.hasPrefix(text) {
+            let suffix = String(full.dropFirst(text.count))
+            result = append(suffix, item: item)
+        }
+        if let done = item ?? id { closed.insert(done) }
+        id = nil
+        text = ""
+        previous = ""
+        identified = false
+        retrying = false
+        return result
+    }
+}
+
 /// Drives GPT through `codex app-server`: Codex's own JSON-RPC protocol over stdio, the one its desktop app uses.
 /// One process per open session; a thread per conversation, resumed by id.
 final class CodexEngine: ProviderEngine {
     var sessionId: String? {
         didSet {
-            if sessionId != oldValue { usage.opened(new: oldValue == nil || lost) }
+            if sessionId != oldValue {
+                usage.opened(new: oldValue == nil || lost)
+                reply = CodexReply()
+            }
             briefing.named(sessionId, was: oldValue)
         }
     }
@@ -59,7 +132,7 @@ final class CodexEngine: ProviderEngine {
 
     static func reminders(_ text: String) -> [String] {
         let request = ClaudeEngine.currentRequest(text)
-        return [ClaudeEngine.wantsPicture(request) ? ClaudeEngine.pictureReminder : nil,
+        return [ClaudeEngine.imageGuidance(request).map { "<system-reminder>\($0)</system-reminder>" },
                 ClaudeEngine.wantsTime(request) ? ClaudeEngine.timeNote : nil].compactMap { $0 }
     }
     var model: String            // sent with each turn, so a change applies to the next message
@@ -97,7 +170,7 @@ final class CodexEngine: ProviderEngine {
     private var edits: [String: Step] = [:]                     // file-change items, for their approvals
     private var toolAsks: Set<String> = []
     private var usage = CodexUsage()
-    private var openReply = ""        // what has streamed of the message being written
+    private var reply = CodexReply()
 
     init(sessionId: String?, model: String, effort: String, folder: URL, onEvents: @escaping ([EngineEvent]) -> Void) {
         self.sessionId = sessionId
@@ -452,7 +525,7 @@ final class CodexEngine: ProviderEngine {
         afterFirstTurn = nil
         edits = [:]
         toolAsks = []
-        openReply = ""
+        reply = CodexReply()
     }
 
     func answer(_ a: Approval, allow: Bool, note: String? = nil) {
@@ -757,11 +830,15 @@ final class CodexEngine: ProviderEngine {
 
     func notification(_ method: String, _ p: [String: Any]) -> [EngineEvent] {
         if let thread = p["threadId"] as? String, thread != sessionId { return [] }
+        if let turn = p["turnId"] as? String, usage.completed(turn) || (turnId != nil && turn != turnId) {
+            let item = p["item"] as? [String: Any]
+            if method == "item/agentMessage/delta" || item?["type"] as? String == "agentMessage" || method == "error" { return [] }
+        }
         switch method {
         case "turn/started":
             guard let id = (p["turn"] as? [String: Any])?["id"] as? String,
                   !usage.completed(id), turnId == nil || turnId == id else { return [] }
-            openReply = ""
+            if turnId != id { reply = CodexReply() }
             turnId = id
             return [.activity("Working it out")]
         case "item/autoApprovalReview/completed":
@@ -773,9 +850,7 @@ final class CodexEngine: ProviderEngine {
             let why = (review["rationale"] as? String).map { " · " + $0 } ?? ""
             return [.notice("Held back as risky: it wanted to \(what)\(why) · say “go ahead” if you want it", warn: true, key: "held-\(p["reviewId"] as? String ?? UUID().uuidString)")]
         case "item/agentMessage/delta":
-            let t = p["delta"] as? String ?? ""
-            openReply += t
-            return [.text(t), .tokens(max(1, t.count / 4))]
+            return reply.append(p["delta"] as? String ?? "", item: p["itemId"] as? String)
         case "item/reasoning/summaryTextDelta", "item/reasoning/textDelta":
             return [.thinking(p["delta"] as? String ?? "")]
         case "item/reasoning/summaryPartAdded":
@@ -806,6 +881,7 @@ final class CodexEngine: ProviderEngine {
             let e = p["error"] as? [String: Any]
             let msg = e?["message"] as? String ?? "Something went wrong."
             if p["willRetry"] as? Bool == true {
+                reply.retrying = true
                 return [.notice("OpenAI’s servers are busy · retrying", warn: true, key: "retry"), .activity("Trying again")]
             }
             return [.notice(msg, warn: true, key: "error-\(msg.hashValue)")]
@@ -821,7 +897,7 @@ final class CodexEngine: ProviderEngine {
                   turnId == nil || turnId == id, !usage.completed(id) else { return [] }
             let spent = usage.finish(id, thread: thread, partial: interrupting || status == "interrupted" || status == "failed")
             turnId = nil
-            openReply = ""
+            reply = CodexReply()
             return spent + [.mark(id), .turnDone(error: status == "failed" ? (err ?? "Something went wrong.") : nil)]
         default: break
         }
@@ -840,10 +916,7 @@ final class CodexEngine: ProviderEngine {
                 }
                 return [.question(Question(id: "async:" + id, items: items, input: Data())), .activity("Waiting for your answer")]
             }
-            // A message that never finished: the connection dropped, and this is the same one from the top.
-            let half = openReply
-            openReply = ""
-            return (half.isEmpty ? [] : [.dropText(half)]) + [.blockStarted(thinking: false), .textBlock, .activity("Writing the reply")]
+            return reply.start(item["id"] as? String, identified: item["phase"] is String)
         case "sleep": return [.activity("Waiting for your answer")]
         case "reasoning": return [.blockStarted(thinking: true), .activity("Working it out")]
         case "commandExecution": return [.step(command(id, item)), .activity("Running a command")]
@@ -895,8 +968,8 @@ final class CodexEngine: ProviderEngine {
         case "collabAgentToolCall", "imageView":
             return [.stepResult(id: id, output: "", failed: false, image: nil)]
         case "agentMessage":
-            openReply = ""
-            return []
+            guard item["delivery"] as? String != "async" else { return [] }
+            return reply.complete(item["id"] as? String, full: item["text"] as? String)
         case "contextCompaction":
             return [.notice("Conversation compacted · earlier messages summarised to free up space", warn: false, key: "compact")]
         default: return []

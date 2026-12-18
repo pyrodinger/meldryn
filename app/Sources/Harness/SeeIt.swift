@@ -8,76 +8,79 @@ struct SeeIt: View {
     @Environment(AppModel.self) private var model
     let text: String
     let steps: [Step]
+    let folder: URL
     var latest = true
     var shown: Set<String> = []   // pictures already on screen beside this
     var above: CGFloat = 0        // space over it, only when there's something to show
     @StateObject private var up = Box(false)
 
-    private static let local = try! NSRegularExpression(pattern: #"https?://(?:localhost|127\.0\.0\.1|0\.0\.0\.0)(?::\d+)?[^\s"'<>()\[\]`,\\]*"#)
-
-    /// The last page on this Mac the reply mentions, opened or started: its words first, then what it did.
     static func page(_ text: String, _ steps: [Step]) -> URL? {
-        for t in [text] + steps.reversed().flatMap({ [$0.detail, $0.output, $0.title] }).compactMap({ $0 }) where t.contains("://") {
-            let ns = t as NSString
-            guard let m = local.matches(in: t, range: NSRange(location: 0, length: ns.length)).last else { continue }
-            let s = ns.substring(with: m.range).trimmingCharacters(in: CharacterSet(charactersIn: ".;:!*")).replacingOccurrences(of: "0.0.0.0", with: "localhost")
-            if let u = URL(string: s) { return u }
+        if let url = LocalPreview.last(in: text) { return url }
+        for step in steps.reversed() where !step.failed {
+            for source in [step.output, step.detail, step.title].compactMap({ $0 }) {
+                if let url = LocalPreview.last(in: source) { return url }
+            }
         }
         return nil
     }
 
-    /// Pictures and pages the reply made that it didn't already show or link.
-    static func files(_ text: String, _ steps: [Step]) -> [URL] {
+    /// Finished exports, separate from files a tool merely read or listed.
+    static func files(_ text: String, _ steps: [Step], folder: URL) -> [URL] {
         var out: [URL] = []
-        for s in steps where s.kind == .edit && !s.failed {
-            guard let p = s.detail, ["png", "jpg", "jpeg", "gif", "webp", "svg", "pdf", "html"].contains((p as NSString).pathExtension.lowercased()),
-                  !text.contains((p as NSString).lastPathComponent), FileManager.default.fileExists(atPath: p) else { continue }
-            let u = URL(fileURLWithPath: p)
+        for s in steps where !s.failed {
+            if s.kind == .command, s.done, let output = s.output {
+                for file in VideoResults.exports(output, folder: folder) where !out.contains(file) { out.append(file) }
+            }
+            guard s.kind == .edit, let p = s.detail else { continue }
+            let u = (p.hasPrefix("/") ? URL(fileURLWithPath: p) : folder.appendingPathComponent(p)).standardizedFileURL
+            guard VideoPreview.supports(u) || ((PictureViewer.shows(u) || ["pdf", "html", "htm"].contains(u.pathExtension.lowercased())) &&
+                !text.contains(u.lastPathComponent)), FileManager.default.fileExists(atPath: u.path) else { continue }
             if !out.contains(u) { out.append(u) }
         }
-        return Array(out.suffix(3))
+        return out
     }
-
-    private var worked: Bool { steps.contains { [.edit, .command, .browser].contains($0.kind) } }
 
     var body: some View {
-        let page = latest && worked ? Self.page(text, steps) : nil
-        let files = Self.files(text, steps).filter { !shown.contains($0.path) }
+        let linked = latest ? LocalPreview.last(in: text) : nil
+        let page = linked ?? (latest ? Self.page("", steps) : nil)
+        let showPage = linked != nil || up.value
+        let files = Self.files(text, steps, folder: folder).filter { !shown.contains($0.path) }
         VStack(alignment: .leading, spacing: 6) {
-            if let page, up.value {
-                row(shot, title: "See it", detail: (page.host() ?? "") + (page.port.map { ":\($0)" } ?? "") + (page.path() == "/" ? "" : page.path())) {
+            if let page, showPage {
+                row(title: "Open in browser", detail: (page.host() ?? "") + (page.port.map { ":\($0)" } ?? "") + (page.path() == "/" ? "" : page.path())) {
                     guard let s = model.selected else { return }
-                    Browser.tab(for: s).open(page.absoluteString); model.openPanel(.browser)
+                    LocalPreview.open(page, in: s, model: model)
                 }
             }
-            ForEach(files, id: \.self) { f in
-                row(nil, title: "See it", detail: f.lastPathComponent) { NSWorkspace.shared.open(f) }
+            ForEach(files.suffix(3), id: \.self) { f in
+                if VideoPreview.supports(f) {
+                    VideoPreview(url: f)
+                } else if PictureViewer.shows(f) {
+                    ImageBlock(path: f.path, alt: f.lastPathComponent).environment(\.pictureGroup, files)
+                } else {
+                    row(title: "View file", detail: f.lastPathComponent) { NSWorkspace.shared.open(f) }
+                }
             }
         }
-        // Only offered while something answers there.
-        .padding(.top, page != nil && up.value || !files.isEmpty ? above : 0)
-        .task(id: page) { up.value = false; if let page { up.value = await Self.answers(page) } }
+        // Don't probe a server merely because a reply contains a link.
+        .padding(.top, page != nil && showPage || !files.isEmpty ? above : 0)
+        .task(id: linked == nil ? page : nil) {
+            up.value = false
+            if linked == nil, let page, await Self.answers(page), !Task.isCancelled { up.value = true }
+        }
     }
 
-    /// The last picture taken of the page while working on it.
-    private var shot: NSImage? { steps.last { $0.kind == .browser && $0.image != nil }?.image.flatMap(NSImage.init(contentsOfFile:)) }
-
-    private func row(_ image: NSImage?, title: String, detail: String, _ open: @escaping () -> Void) -> some View {
+    private func row(title: String, detail: String, _ open: @escaping () -> Void) -> some View {
         Button(action: open) {
             HStack(spacing: 10) {
-                if let image {
-                    Image(nsImage: image).resizable().aspectRatio(contentMode: .fill).frame(width: 72, height: 44)
-                        .clipShape(RoundedRectangle(cornerRadius: 4)).overlay(RoundedRectangle(cornerRadius: 4).strokeBorder(Palette.border))
-                } else {
-                    Image(systemName: "globe").font(.system(size: 13, weight: .medium)).foregroundStyle(Palette.text2).frame(width: 16)
-                }
+                Image(systemName: title == "View file" ? "doc" : "globe")
+                    .font(.system(size: 13, weight: .medium)).foregroundStyle(Palette.text2).frame(width: 16)
                 Text(title).font(Fonts.panel.weight(.medium)).foregroundStyle(Palette.text)
                 Text(detail).font(Fonts.small).foregroundStyle(Palette.text3).lineLimit(1).truncationMode(.middle)
                 Spacer(minLength: 8)
-                Text("Open").font(Fonts.smallStrong).foregroundStyle(Palette.text2)
                 Image(systemName: "arrow.up.right").font(.system(size: 9, weight: .semibold)).foregroundStyle(Palette.text3)
             }
-            .padding(.leading, image == nil ? 12 : 6).padding(.trailing, 12).frame(minHeight: image == nil ? 36 : 56)
+            .padding(.leading, 12).padding(.trailing, 12).frame(minHeight: 36)
             .background(Palette.surface, in: RoundedRectangle(cornerRadius: 8))
             .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Palette.border))
             .contentShape(Rectangle())
@@ -87,8 +90,9 @@ struct SeeIt: View {
 
     /// Whether something is listening there. One quick knock; nothing is loaded.
     static func answers(_ u: URL) async -> Bool {
-        guard let port = NWEndpoint.Port(rawValue: UInt16(clamping: u.port ?? (u.scheme == "https" ? 443 : 80))) else { return false }
-        let c = NWConnection(host: NWEndpoint.Host(u.host() ?? "localhost"), port: port, using: .tcp)
+        guard let u = LocalPreview.page(u), let port = NWEndpoint.Port(rawValue: UInt16(u.port ?? (u.scheme == "https" ? 443 : 80))) else { return false }
+        let host = (u.host() ?? "localhost").trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+        let c = NWConnection(host: NWEndpoint.Host(host), port: port, using: .tcp)
         let found: Bool = await withCheckedContinuation { k in
             var over = false
             let end = { (ok: Bool) in if !over { over = true; k.resume(returning: ok) } }
@@ -141,10 +145,16 @@ struct MadePicture: Equatable {
         for m in replies.reversed() where since != nil {
             let names = labels(m.text)
             for p in paths(in: m.text, from: [folder]) { add(p, names[(p as NSString).lastPathComponent]) }
+            // A server or movie can generate many screenshots and frames. Keep
+            // explicitly shared images above, without treating captures as results.
+            let linkedResult = LocalPreview.last(in: m.text) != nil ||
+                folder.map { !VideoResults(m.text, folder: $0).urls.isEmpty } == true
             for s in (m.steps ?? []).reversed() where !s.failed {
                 var found: [String] = []
                 if s.kind == .edit, let d = s.detail { found = paths(in: "\"" + d + "\"", from: [folder]) }
                 if s.kind == .command {
+                    if linkedResult { continue }
+                    if let folder, let output = s.output, !VideoResults.exports(output, folder: folder).isEmpty { continue }
                     let cmd = s.detail ?? ""
                     if cmd.hasPrefix("git ") { continue }   // lists files it moved, not ones it made
                     let from = [folder] + into(cmd, folder)
@@ -258,11 +268,12 @@ struct MadePicture: Equatable {
 
 /// A small picture on a folded row. Click to see it whole.
 struct Thumb: View {
+    @Environment(\.pictureGroup) private var group
     let picture: MadePicture
     @StateObject private var image = Box<NSImage?>(nil)
 
     var body: some View {
-        Button { PictureViewer.show(URL(fileURLWithPath: picture.path)) } label: {
+        Button { PictureViewer.show(URL(fileURLWithPath: picture.path), alongside: group) } label: {
             ZStack {
                 Palette.surface2
                 if let i = image.value { Image(nsImage: i).resizable().interpolation(.high).aspectRatio(contentMode: .fill).frame(width: 72, height: 44, alignment: .top) }

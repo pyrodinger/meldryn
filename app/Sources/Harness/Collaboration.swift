@@ -476,7 +476,11 @@ extension AppModel {
 
     /// The whole reply is PASS. "PASS: 161" and "Passport" are answers.
     static func isPass(_ m: ChatMessage) -> Bool {
-        (m.steps ?? []).isEmpty && m.text.range(of: #"^[\s*_`"]*PASS[\s*_`".!]*$"#, options: [.regularExpression, .caseInsensitive]) != nil
+        (m.steps ?? []).isEmpty && isPassText(m.text)
+    }
+
+    static func isPassText(_ text: String) -> Bool {
+        text.range(of: #"^[\s*_`"]*PASS[\s*_`".!]*$"#, options: [.regularExpression, .caseInsensitive]) != nil
     }
 
     /// A reply with what it said before you stepped in, as one.
@@ -964,7 +968,7 @@ struct Mention: Codable, Hashable, Identifiable {
     var detail: String
     var member: UUID?         // already in the chat
     var here = false          // the model you're already talking to one-on-one
-    var stay = false          // ⇧Return: invited to stay, not asked once
+    var stay = false          // Control-Return invites the model to stay.
     var everyone = false      // @Everyone: every member answers in turn
     var effort: String?       // reasoning chosen for this invitation, including a queued Ask once
     var displayName: String { everyone ? name : ModelChoice.short(model) }
@@ -1038,7 +1042,7 @@ struct Mention: Codable, Hashable, Identifiable {
     }
 }
 
-/// The @ menu above the message bar: logo, name, what it is; Return asks once, ⇧Return invites it to stay.
+/// The @ menu above the message bar.
 struct MentionMenu: View {
     let items: [Mention]
     let selected: Int
@@ -1073,7 +1077,7 @@ struct MentionMenu: View {
                 .buttonStyle(.plain)
                 .disabled(m.here)
             }
-            Text("Return asks once · ⇧Return invites it to stay").font(Fonts.small).foregroundStyle(Palette.text3)
+            Text("Return asks once · Control Return invites it to stay").font(Fonts.small).foregroundStyle(Palette.text3)
                 .padding(.horizontal, 12).padding(.top, 4).padding(.bottom, 4)
         }
         .padding(4)

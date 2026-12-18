@@ -765,6 +765,7 @@ private struct ChartBlock: View {
 
 /// A picture on this Mac, in the reply or attached by you. Hover for Open, Copy and Show in Finder.
 struct ImageBlock: View {
+    @Environment(\.pictureGroup) private var group
     let path: String
     var alt = ""
     var maxWidth: CGFloat = 680    // the width of the chat, so a screen's text can be read in place
@@ -781,14 +782,8 @@ struct ImageBlock: View {
         return CGSize(width: w, height: w * px.height / px.width)
     }
 
-    private var url: URL? {
-        if path.hasPrefix("file://") { return URL(string: path) }
-        if path.hasPrefix("/") || path.hasPrefix("~") { return URL(fileURLWithPath: PathLink.real(path)) }
-        return nil
-    }
-
     var body: some View {
-        if let url, let image = NSImage(contentsOf: url) {
+        if let url = PictureViewer.file(path), let image = NSImage(contentsOf: url) {
             let size = Self.shown(image, upTo: maxWidth)
             // A whole phone page is a long thin strip: show the top, and all of it when you click.
             let cut = size.height > 900 && size.height > size.width * 2.5
@@ -806,7 +801,7 @@ struct ImageBlock: View {
                 .overlay(alignment: .topTrailing) {
                     if hover.value {
                         HStack(spacing: 0) {
-                            icon("arrow.up.left.and.arrow.down.right", "Open") { PictureViewer.show(url) }
+                            icon("arrow.up.left.and.arrow.down.right", "Open") { PictureViewer.show(url, alongside: group) }
                             icon("doc.on.doc", "Copy") {
                                 NSPasteboard.general.clearContents()
                                 NSPasteboard.general.writeObjects([image])
@@ -819,7 +814,7 @@ struct ImageBlock: View {
                     }
                 }
                 .onHover { hover.value = $0 }
-                .onTapGesture { PictureViewer.show(url) }
+                .onTapGesture { PictureViewer.show(url, alongside: group) }
                 .help(alt)
         } else {
             // Said plainly, so a missing picture doesn't read as part of the reply.

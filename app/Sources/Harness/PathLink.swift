@@ -59,10 +59,11 @@ enum PathLink {
     /// Links a model wrote to a file on this Mac open like any other path here.
     static func adopt(_ a: inout AttributedString) {
         for (link, range) in a.runs[\.link] {
-            guard let link, link.scheme == nil || link.isFileURL else { continue }
+            guard let link, link.scheme == nil || link.isFileURL,
+                  link.host == nil || link.host == "" || (link.isFileURL && link.host == "localhost") else { continue }
             let path = link.isFileURL ? link.path : link.relativeString
-            guard path.hasPrefix("/") || path.hasPrefix("~") else { continue }
-            a[range].link = url(real(path))
+            guard path.hasPrefix("/") || path.hasPrefix("~") || VideoPreview.extensions.contains(link.pathExtension.lowercased()) else { continue }
+            a[range].link = url(path.hasPrefix("/") ? real(path) : real(path.removingPercentEncoding ?? path))
         }
     }
 
@@ -81,9 +82,11 @@ enum PathLink {
         let expanded = (p as NSString).expandingTildeInPath
         var file = expanded.hasPrefix("/") ? URL(fileURLWithPath: expanded) : folder.appendingPathComponent(p)
         if !FileManager.default.fileExists(atPath: file.path) {
+            if VideoPreview.supports(file), p.contains("/") { NSSound.beep(); return }
             // A bare name: look for it in the folder.
             if let found = find((p as NSString).lastPathComponent, in: folder) { file = found } else { NSSound.beep(); return }
         }
+        if VideoPreview.supports(file) { VideoPreview.show(file); return }
         if PictureViewer.shows(file) { PictureViewer.shared.open(file); return }
         // Films and PDFs aren't for a code editor.
         if let type = UTType(filenameExtension: file.pathExtension), type.conforms(to: .image) || type.conforms(to: .audiovisualContent) || type.conforms(to: .pdf) {

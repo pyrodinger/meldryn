@@ -137,6 +137,8 @@ extension AppModel {
                 run.engine?.contextBriefing?.compacted(run.engine?.sessionId, rewrites: run.engine?.keepsNoteWhenCompacting == true)
                 if let i = s.members.firstIndex(where: { $0.id == run.member }) { s.members[i].forgetDelivery() }
             case let .activity(a): run.activity = a
+            case .textBlock:
+                if !run.text.isEmpty, !run.text.hasSuffix("\n\n") { run.text += "\n\n" }
             case let .text(t):
                 if run.afterStep, !run.text.isEmpty, !run.text.hasSuffix("\n") { run.text += "\n\n" }
                 run.afterStep = false

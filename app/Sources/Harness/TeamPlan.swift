@@ -706,14 +706,16 @@ struct PassLine: View {
 struct FoldedStep<Full: View>: View {
     let message: ChatMessage
     let step: TeamPlan.Step?
+    var initiallyOpen = false
     @ViewBuilder let full: () -> Full
-    @StateObject private var open = Box(false)
+    @StateObject private var choice = Box<Bool?>(nil)
+    private var open: Bool { choice.value ?? initiallyOpen }
     @StateObject private var found = Box<[MadePicture]?>(nil)
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             VStack(alignment: .leading, spacing: 0) {
-                Button { withAnimation(Motion.reduced ? nil : .easeOut(duration: 0.15)) { open.value.toggle() } } label: {
+                Button { withAnimation(Motion.reduced ? nil : .easeOut(duration: 0.15)) { choice.value = !open } } label: {
                     HStack(alignment: .top, spacing: 10) {
                         Avatar(provider: Provider.of(message.speaker ?? ""), size: 20)
                         VStack(alignment: .leading, spacing: 2) {
@@ -733,22 +735,23 @@ struct FoldedStep<Full: View>: View {
                         if let a = step?.started, let b = step?.ended {
                             Text(PlanStepRow.took(b.timeIntervalSince(a))).font(Fonts.small).foregroundStyle(Palette.text3)
                         }
-                        Text(open.value ? "Hide" : "Show").font(Fonts.smallStrong).foregroundStyle(Palette.accent)
+                        Text(open ? "Hide" : "Show").font(Fonts.smallStrong).foregroundStyle(Palette.accent)
                     }
                     .padding(.horizontal, 12).padding(.vertical, 10)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 // Folded or not, what it made stays in sight. Open, the reply shows its own.
-                let pictures = (found.value ?? MadePicture.known(message.id)).filter { !open.value || !$0.shown }
+                let pictures = (found.value ?? MadePicture.known(message.id)).filter { !open || !$0.shown }
                 if !pictures.isEmpty {
                     ViewThatFits(in: .horizontal) { row(pictures, 6); row(pictures, 3); row(pictures, 1) }
                         .padding(.leading, 42).padding(.trailing, 12).padding(.bottom, 12)
                 }
             }
             .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Palette.border))
-            if open.value { full() }
+            if open { full() }
         }
+        .environment(\.pictureGroup, (found.value ?? MadePicture.known(message.id)).map { URL(fileURLWithPath: $0.path) })
         .task(id: message.id) {
             let m = message, since = step?.started, folder = AppModel.shared.selected?.folder
             found.value = await MadePicture.find(m.id) { MadePicture.all(in: [m], since: since, folder: folder) }
@@ -795,10 +798,15 @@ struct ReportCard: View {
                 // The whole team's work, so the page is here whoever started it.
                 let part = work.filter { $0.author == .claude }
                 let pictures = found.value ?? MadePicture.known(message.id)
+                let videos = VideoResults(part.map(\.text).joined(separator: "\n"), folder: session.folder).urls
                 VStack(alignment: .leading, spacing: 0) {
                     if !pictures.isEmpty { grid(pictures) }
+                    ForEach(videos, id: \.self) { url in
+                        VideoPreview(url: url).padding(.top, pictures.isEmpty && videos.first == url ? 0 : 14)
+                    }
                     SeeIt(text: part.reversed().map(\.text).first { SeeIt.page($0, []) != nil } ?? "", steps: part.flatMap { $0.steps ?? [] },
-                          latest: session.messages.last { $0.report != nil }?.id == message.id, shown: Set(pictures.map(\.path)), above: pictures.isEmpty ? 0 : 14)
+                          folder: session.folder, latest: session.messages.last { $0.report != nil }?.id == message.id,
+                          shown: Set(pictures.map(\.path) + videos.map(\.path)), above: pictures.isEmpty && videos.isEmpty ? 0 : 14)
                 }
                 totals
             }
@@ -894,6 +902,7 @@ struct ReportCard: View {
                     .buttonStyle(.plain).font(Fonts.smallStrong).foregroundStyle(Palette.text2).hand()
             }
         }
+        .environment(\.pictureGroup, all.map { URL(fileURLWithPath: $0.path) })
     }
 
     private func picture(_ p: MadePicture, _ wide: CGFloat) -> some View {

@@ -241,16 +241,6 @@ struct UpdatesTab: View {
     @AppStorage("checkForUpdates") private var automatic = true
 
     private let releases = URL(string: "https://github.com/pyrodinger/meldryn/releases")!
-    private let history = [
-        ("0.3.5", "Chats follow new replies as they arrive. You can dismiss usage warnings and see which plan they belong to. Models use your name less often."),
-        ("0.3.4", "Lowering Grok’s access applies straight away. “No tools” messages no longer restart Claude."),
-        ("0.3.3", "Chat titles and progress summaries run on your Mac. Models receive less repeated text."),
-        ("0.3.2", "Grok usage recovers automatically after a temporary sign-in error."),
-        ("0.3.1", "One-click chat continuation, model roles and a smaller profile menu."),
-        ("0.3.0", "Chat navigation, profile and shared memory."),
-        ("0.2.1", "Team handovers, session links and hourly update checks.")
-    ]
-
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
@@ -268,20 +258,25 @@ struct UpdatesTab: View {
                         Text(status).font(Fonts.panel).foregroundStyle(Palette.text2)
                         HStack(spacing: 12) {
                             actions
-                            Link("View release notes", destination: updates.release?.page ?? releases)
-                                .buttonStyle(QuietActionStyle())
+                            if let release = updates.release {
+                                Link("What’s new", destination: release.page).buttonStyle(QuietActionStyle())
+                            }
                         }
                     }.padding(16)
                 }
                 PreferenceSwitch(title: "Check for updates automatically", detail: "Check once an hour while Meldryn is open.", on: $automatic)
                 Rectangle().fill(Palette.border).frame(height: 1)
-                SectionLabel(text: "Release history")
-                ForEach(history, id: \.0) { version, detail in
-                    PreferenceRow(title: version, detail: detail) {
-                        Link("What’s new", destination: releases.appendingPathComponent("tag/v" + version))
-                            .buttonStyle(QuietActionStyle()).accessibilityLabel("What’s new in \(version)")
+                Link(destination: releases) {
+                    HStack(spacing: 8) {
+                        Image(systemName: "clock.arrow.circlepath")
+                        Text("Release history").font(Fonts.bodyStrong)
+                        Spacer()
+                        Image(systemName: "arrow.up.right").font(Fonts.smallStrong)
                     }
+                    .foregroundStyle(Palette.text2).contentShape(Rectangle())
+                    .padding(.vertical, 6)
                 }
+                .buttonStyle(.plain).hand().help("View the full changelog on GitHub")
                 Text("You decide when to restart. Active work stays visible during the update.")
                     .font(Fonts.small).foregroundStyle(Palette.text2)
             }.padding(.horizontal, 26).padding(.vertical, 18)

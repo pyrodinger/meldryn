@@ -208,6 +208,18 @@ struct TeamStatus: View {
 
 // MARK: Pictures, large, in the app
 
+private struct PictureGroupKey: EnvironmentKey {
+    static let defaultValue: [URL] = []
+}
+
+extension EnvironmentValues {
+    /// A gallery in display order, including images behind "and more".
+    var pictureGroup: [URL] {
+        get { self[PictureGroupKey.self] }
+        set { self[PictureGroupKey.self] = newValue }
+    }
+}
+
 /// A picture opened from the chat, and the others in that chat to step through.
 @Observable final class PictureViewer {
     static let shared = PictureViewer()
@@ -218,34 +230,66 @@ struct TeamStatus: View {
     var isOpen: Bool { !items.isEmpty }
     var current: Item? { items.indices.contains(index) ? items[index] : nil }
 
-    static let kinds: Set<String> = ["png", "jpg", "jpeg", "gif", "heic", "webp", "tiff", "bmp"]
+    static let kinds: Set<String> = ["png", "jpg", "jpeg", "gif", "heic", "webp", "tiff", "bmp", "svg"]
     static func shows(_ url: URL) -> Bool { url.isFileURL && kinds.contains(url.pathExtension.lowercased()) }
+
+    static func file(_ path: String) -> URL? {
+        if path.hasPrefix("file://") { return URL(string: path) }
+        if path.hasPrefix("/") || path.hasPrefix("~") { return URL(fileURLWithPath: PathLink.real(path)) }
+        return nil
+    }
 
     /// Every picture in a chat, in order: ones you attached and ones shown in replies.
     static func pictures(in s: Session) -> [Item] {
-        var out: [Item] = []
+        var out: [Item] = [], seen = Set<URL>()
         func add(_ path: String, _ m: ChatMessage) {
-            let u = URL(fileURLWithPath: PathLink.real(path))
-            guard shows(u), !out.contains(where: { $0.url == u }), FileManager.default.fileExists(atPath: u.path) else { return }
+            guard let u = file(path)?.standardizedFileURL, shows(u), seen.insert(u).inserted,
+                  FileManager.default.fileExists(atPath: u.path) else { return }
             out.append(Item(url: u, who: m.author == .you ? "You" : m.agent, provider: m.author == .you ? nil : m.provider))
         }
         for m in s.messages {
             m.files?.forEach { add($0, m) }
-            guard m.author == .claude, m.text.contains("![") else { continue }
-            for b in Markdown.parse(m.text) { if case let .image(p, _) = b { add(p, m) } }
+            guard m.author == .claude else { continue }
+            if m.text.contains("![") {
+                for case let .image(path, _) in Markdown.parse(m.text) { add(path, m) }
+            }
+            for picture in MadePicture.known(m.id) { add(picture.path, m) }
         }
         return out
     }
 
-    /// Opens a file: pictures here, anything else in its own app.
-    static func show(_ url: URL) { if shows(url) { shared.open(url) } else { NSWorkspace.shared.open(url) } }
+    static func show(_ url: URL, alongside group: [URL] = []) {
+        if shows(url) { shared.open(url, alongside: group) }
+        else if VideoPreview.supports(url) { VideoPreview.show(url) }
+        else { NSWorkspace.shared.open(url) }
+    }
 
-    func open(_ url: URL) {
-        let all = AppModel.shared.selected.map(Self.pictures(in:)) ?? []
+    func open(_ url: URL, alongside group: [URL] = []) {
         let u = url.standardizedFileURL
-        if let i = all.firstIndex(where: { $0.url.standardizedFileURL == u }) { items = all; index = i }
+        let all: [Item]
+        if !group.isEmpty {
+            var seen = Set<URL>()
+            all = group.compactMap { file in
+                let file = file.standardizedFileURL
+                guard Self.shows(file), seen.insert(file).inserted, FileManager.default.fileExists(atPath: file.path) else { return nil }
+                return Item(url: file)
+            }
+        } else {
+            all = AppModel.shared.selected.map(Self.pictures(in:)) ?? []
+        }
+        if let i = all.firstIndex(where: { $0.url == u }) { items = all; index = i }
         else { items = [Item(url: url)]; index = 0 }
         zoomed = false
+    }
+    func navigate(_ event: NSEvent) -> Bool {
+        guard items.count > 1, event.type == .keyDown,
+              event.modifierFlags.intersection([.shift, .option, .command, .control]).isEmpty else { return false }
+        switch event.keyCode {
+        case 123: step(-1)
+        case 124: step(1)
+        default: return false
+        }
+        return true
     }
     func close() { items = []; index = 0; zoomed = false }
     func step(_ n: Int) { guard items.count > 1 else { return }; index = (index + n + items.count) % items.count; zoomed = false }
@@ -254,6 +298,7 @@ struct TeamStatus: View {
 struct PictureLayer: View {
     private var viewer: PictureViewer { .shared }
     @FocusState private var focused: Bool
+    @StateObject private var keys = Box<Any?>(nil)
 
     var body: some View {
         if let item = viewer.current {
@@ -269,10 +314,22 @@ struct PictureLayer: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(Palette.sidebar.opacity(0.98).onTapGesture { viewer.close() })
             .focusable().focusEffectDisabled().focused($focused)
-            .onAppear { focused = true }
+            .onAppear {
+                focused = true
+                // The composer or zoomed scroll view can still own first responder.
+                guard keys.value == nil else { return }
+                keys.value = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak window = NSApp.keyWindow] event in
+                    let model = AppModel.shared
+                    guard let window, event.window === window, window.isKeyWindow, window.attachedSheet == nil,
+                          !model.showSetup, !model.showSettings, !model.showReport, Workspace.shared.sheet == nil,
+                          PictureViewer.shared.navigate(event) else { return event }
+                    return nil
+                }
+            }
+            .onDisappear {
+                if let monitor = keys.value { NSEvent.removeMonitor(monitor); keys.value = nil }
+            }
             .onKeyPress(.escape) { viewer.close(); return .handled }
-            .onKeyPress(.leftArrow) { viewer.step(-1); return .handled }
-            .onKeyPress(.rightArrow) { viewer.step(1); return .handled }
             .onKeyPress(.space) { viewer.zoomed.toggle(); return .handled }
             .transition(.opacity)
             .accessibilityAddTraits(.isModal)
