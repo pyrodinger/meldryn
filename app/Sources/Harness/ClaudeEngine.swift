@@ -9,6 +9,7 @@ enum EngineEvent {
     case dropText(String)   // words already sent that the model is writing again (its connection dropped)
     case tokens(Int)        // rough count of output as it streams
     case usage(Usage)
+    case usageNotice(UsageNotice)
     case setup(SetupInfo)                 // what the session loaded: tools, connections, memory
     case context(used: Int?, window: Int?) // how full the context window is
     case turnDone(error: String?)
@@ -957,9 +958,10 @@ final class ClaudeEngine {
             var warn: [EngineEvent] = []
             if info["status"] as? String == "allowed_warning" {
                 for (name, w) in [("5-hour", five), ("weekly", week)] {
-                    guard let u = w?["utilization"] as? Double, u >= 0.75, let at = w?["resetsAt"] as? Double else { continue }
-                    let reset = Date(timeIntervalSince1970: at).formatted(date: name == "weekly" ? .abbreviated : .omitted, time: .shortened)
-                    warn.append(.notice("\(Int(u * 100))% of your \(name) limit used · resets \(reset)", warn: true, key: "limit-\(name)-\(Int(at))"))
+                    guard let at = w?["resetsAt"] as? Double,
+                          let notice = UsageNotice(.claude, window: name, used: w?["utilization"] as? Double,
+                                                   resetsAt: Date(timeIntervalSince1970: at)) else { continue }
+                    warn.append(.usageNotice(notice))
                 }
             }
             return warn + [.usage(Usage(fiveHour: five?["utilization"] as? Double, weekly: week?["utilization"] as? Double,

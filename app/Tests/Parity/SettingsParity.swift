@@ -56,8 +56,12 @@ func settingsParity() {
         check("Settings · profile privacy", UserProfile.instructions(prefs) == "Keep replies short.",
               "Local name stays off the model prompt")
         prefs.set("Lee", forKey: "profileCallMe")
-        check("Settings · preferred address", UserProfile.instructions(prefs) == "Keep replies short.\nCall me Lee.",
-              "Only the chosen form of address is appended")
+        let preference = "My preferred name is Lee. Omit it unless I ask or it’s needed for clarity."
+        check("Settings · preferred address", UserProfile.instructions(prefs) == "Keep replies short.\n" + preference,
+              "Keep the chosen name available without requesting routine greetings")
+        prefs.set("  \n", forKey: "profileCallMe")
+        check("Settings · blank preferred name", UserProfile.instructions(prefs) == "Keep replies short.",
+              "A blank name adds no instruction")
     } else { check("Settings · profile preferences", false, "Could not make isolated defaults") }
 
     check("Settings · zoom bounds",

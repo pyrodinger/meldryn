@@ -15,6 +15,7 @@ struct ChatMessage: Codable, Identifiable, Equatable {
     var thinking: String? = nil       // its thinking, when the model shares it
     var files: [String]? = nil        // files you attached (paths)
     var warn: Bool? = nil             // notices: retries and limits are amber, the rest grey
+    var usageNotice: UsageNotice? = nil
     var speaker: String? = nil        // collaboration: the model id that said it
     var role: String? = nil           // collaboration: its role then ("Lead")
     var replyTo: UUID? = nil          // the message this one replies to
@@ -118,6 +119,7 @@ struct ChatMessage: Codable, Identifiable, Equatable {
 
     /// The company behind it.
     var provider: Provider {
+        if let usageNotice { return usageNotice.provider }
         if let id = receipt?.provider, let provider = Provider(rawValue: id) { return provider }
         if let speaker { return Provider.of(speaker) }
         let n = (modelName ?? "").lowercased()

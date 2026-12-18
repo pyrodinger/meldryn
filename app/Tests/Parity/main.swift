@@ -21,7 +21,7 @@ final class Ear: ModelEngine {
 }
 
 setvbuf(stdout, nil, _IONBF, 0)
-_ = NSApplication.shared
+NSApplication.shared.setActivationPolicy(.prohibited)
 let args = CommandLine.arguments
 let work = URL(fileURLWithPath: args[1])
 let only = args.count > 2 ? args[2] : "all"          // one kit's name, or all
@@ -58,7 +58,9 @@ MainActor.assumeIsolated {
     }
 
     let app = AppModel.shared
+    if kit("scroll", paid: false) { chatScrollParity(app, work: work) }
     if kit("chat", paid: false) {
+        usageNoticeParity(app)
         chatParity()
         continuationParity()
         briefParity()

@@ -53,7 +53,7 @@ struct Spinner: NSViewRepresentable {
 }
 
 /// The companies whose tools we drive. Each is shown by its own logo.
-enum Provider: String {
+enum Provider: String, Codable {
     case claude, openai, grok
 
     var name: String {

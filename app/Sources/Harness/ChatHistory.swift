@@ -16,6 +16,7 @@ struct ChatState: Codable {
     var editedFrom: UUID?
     var originalMessage: UUID?
     var dismissal: LongChat.Reading?
+    var dismissedUsageNotices: Set<UUID>?
 }
 
 extension Session {

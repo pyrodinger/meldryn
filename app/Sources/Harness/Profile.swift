@@ -10,7 +10,8 @@ enum UserProfile {
         let own = defaults.string(forKey: "instructions")?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let call = defaults.string(forKey: "profileCallMe")?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         if call.isEmpty { return own }
-        return [own, "Call me \(call)."].filter { !$0.isEmpty }.joined(separator: "\n")
+        let preference = "My preferred name is \(call). Omit it unless I ask or it’s needed for clarity."
+        return [own, preference].filter { !$0.isEmpty }.joined(separator: "\n")
     }
 
     static func thumbnail(_ url: URL) -> Data? {
@@ -86,13 +87,13 @@ struct ProfileEditor: View {
                 field("What should models call you?", call, placeholder: "No preference")
                 HStack(spacing: 8) {
                     ForEach(accounts.connected, id: \.self) { Avatar(provider: $0, size: 24) }
-                    Text(call.value.isEmpty ? "“Hi, the checkout is ready.”" : "“Hi \(call.value), the checkout is ready.”")
+                    Text(call.value.isEmpty ? "No preferred name" : "Preferred name · \(call.value)")
                         .lineLimit(1).font(Fonts.body).foregroundStyle(Palette.text)
                     Spacer()
                 }
                 .padding(15).background(Palette.surface, in: RoundedRectangle(cornerRadius: 10))
                 .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Palette.border))
-                Text(valid ? "Only the name you want to be called is shared with models." : "Enter a display name. Use up to 80 characters per field.")
+                Text(valid ? "Your display name stays local. Models use your preferred name only when needed." : "Enter a display name. Use up to 80 characters per field.")
                     .font(Fonts.small).foregroundStyle(valid ? Palette.text2 : Palette.red)
                 HStack {
                     Spacer()

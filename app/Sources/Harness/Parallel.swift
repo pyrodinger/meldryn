@@ -82,10 +82,12 @@ extension AppModel {
         let run = SideRun(step: step.id, member: m.id, model: m.model)
         // Its idle engine has the thread open: close it, so only this one uses it.
         s.engines[m.id]?.shutdown(); s.engines[m.id] = nil
+        let epoch = usageEpoch[m.provider, default: 0]
         let report: ([EngineEvent]) -> Void = { [weak self, weak s, weak run] events in
             guard let self, let s, !s.deleted else { return }
             for event in events where !self.correctedUsage(event, in: s) {
                 guard let run, !run.finished else { continue }
+                if event.isPlanReading, self.usageEpoch[m.provider, default: 0] != epoch { continue }
                 self.sideEvents([event], run: run, in: s)
             }
         }
@@ -119,6 +121,8 @@ extension AppModel {
         run.meter.saw(events)
         for ev in events {
             switch ev {
+            case .usage: _ = noteTool(ev, for: Provider.of(run.model))
+            case let .usageNotice(notice): showUsageNotice(notice, in: s)
             case let .started(id, _):
                 run.engine?.sessionId = id
             case .lostThread:

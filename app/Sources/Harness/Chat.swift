@@ -134,7 +134,7 @@ struct ChatActions: View {
             MenuItem(icon: "bookmark", title: "Bookmarks") { close(); model.focusMode = false; session.showBookmarks = true }
             MenuItem(icon: "arrow.up.to.line", title: "Go to first message") {
                 close()
-                session.jumpTarget = session.messages.first?.id
+                session.jumpTarget = session.visibleMessages.first?.id
             }
             if let m = session.messages.last(where: { $0.report != nil }) {
                 MenuItem(icon: "doc.text", title: "Latest team report") { close(); session.jumpTarget = m.id }
@@ -159,7 +159,68 @@ struct ChatActions: View {
     }
 }
 
+/// Only the transcript's own user scrolls can pause following. Live rows,
+/// handoffs and the composer all move the document during layout, too.
+private struct TranscriptScroll: NSViewRepresentable {
+    let following: Box<Bool>
+    let read: () -> Void
+
+    final class Probe: NSView {
+        weak var following: Box<Bool>?
+        var read: (() -> Void)?
+        private var pending = false
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            let center = NotificationCenter.default
+            center.removeObserver(self)
+            guard window != nil, let scroll = enclosingScrollView, let doc = scroll.documentView else { return }
+            center.addObserver(self, selector: #selector(scrolled(_:)),
+                               name: NSScrollView.didLiveScrollNotification, object: scroll)
+            for view in [doc, scroll.contentView] {
+                view.postsFrameChangedNotifications = true
+                center.addObserver(self, selector: #selector(resized),
+                                   name: NSView.frameDidChangeNotification, object: view)
+            }
+            resized()
+        }
+
+        @objc private func scrolled(_ notification: Notification) {
+            guard let scroll = enclosingScrollView, let doc = scroll.documentView else { return }
+            let atEnd = doc.bounds.maxY - scroll.documentVisibleRect.maxY <= 2
+            if following?.value != atEnd { following?.value = atEnd }
+            if atEnd { read?() }
+        }
+
+        // Lazy rows and the composer can settle in separate layout passes.
+        // Coalesce each pass and recheck intent in case the reader moved away.
+        @objc func resized() {
+            guard !pending else { return }
+            pending = true
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.pending = false
+                guard let scroll = self.enclosingScrollView, let doc = scroll.documentView else { return }
+                let visible = scroll.documentVisibleRect
+                if doc.bounds.height <= visible.height + 1 {
+                    if self.following?.value == false { self.following?.value = true; self.read?() }
+                } else if self.following?.value == true, doc.bounds.maxY > visible.maxY + 1 {
+                    doc.scroll(NSPoint(x: visible.minX, y: doc.bounds.maxY - visible.height))
+                }
+            }
+        }
+    }
+
+    func makeNSView(context: Context) -> Probe { Probe() }
+    func updateNSView(_ view: Probe, context: Context) {
+        view.following = following
+        view.read = read
+    }
+}
+
 private struct Conversation: View {
+    private static let rowSpacing: CGFloat = 24
+    private static let endSpace: CGFloat = 33
     @Environment(AppModel.self) private var model
     let session: Session
     @Binding var canGoBack: Bool
@@ -237,6 +298,7 @@ private struct Conversation: View {
     @StateObject private var revealedStep = Box<UUID?>(nil)
     @StateObject private var expanded = Box(false)
     @StateObject private var restored = Box(false)
+    @StateObject private var tailJump = Box<UUID?>(nil)
 
     private var prompts: [ChatMessage] { session.messages.filter { $0.author == .you && $0.checkIn == nil } }
 
@@ -245,13 +307,19 @@ private struct Conversation: View {
     }
 
     private func jump(_ id: UUID, _ proxy: ScrollViewProxy, remember: Bool = true) {
-        guard let message = session.messages.first(where: { $0.id == id }) else { return }
+        guard let message = session.messages.first(where: { $0.id == id }), !session.isDismissed(message) else { return }
         if remember && back.value == nil { back.value = top.value }
+        tailJump.value = nil
         following.value = false
         revealedStep.value = message.step == nil ? nil : id
-        if id == session.messages.first?.id, !finding.value, session.chatState.continuedFrom != nil,
+        if id == session.visibleMessages.first?.id, !finding.value, session.chatState.continuedFrom != nil,
            ContinuationBrief.read(session)?.recap.isEmpty == false {
             scroll("recap", proxy: proxy)
+        } else if id == session.visibleMessages.last?.id {
+            // Lazy row estimates change during a long animated jump. Resolve the
+            // last row directly, keeping the start of a long reply in view.
+            tailJump.value = id
+            withAnimation(nil) { proxy.scrollTo(id, anchor: .top) }
         } else {
             scroll(id, proxy: proxy)
         }
@@ -264,10 +332,11 @@ private struct Conversation: View {
     }
 
     private func toEnd(_ proxy: ScrollViewProxy) {
+        tailJump.value = nil
         following.value = true
         back.value = nil
         revealedStep.value = nil
-        scroll("end", proxy: proxy, anchor: .bottom)
+        withAnimation(nil) { proxy.scrollTo("end", anchor: .bottom) }
         markRead()
     }
 
@@ -296,10 +365,8 @@ private struct Conversation: View {
         restored.value = true
     }
 
-    private func changed(_ oldCount: Int, _ proxy: ScrollViewProxy) {
-        if following.value {
-            follow(proxy)
-        } else if session.chatState.firstUnread == nil, oldCount < session.messages.count {
+    private func changed(_ oldCount: Int) {
+        if !following.value, session.chatState.firstUnread == nil, oldCount < session.messages.count {
             session.chatState.firstUnread = session.messages.dropFirst(oldCount).first { $0.author == .claude }?.id
         }
         if announce, let m = session.messages.last, m.author == .claude, m.part != true, NSApp.isActive {
@@ -311,7 +378,7 @@ private struct Conversation: View {
     private func handle(_ key: KeyPress, _ proxy: ScrollViewProxy) -> KeyPress.Result {
         let up = key.key == .upArrow
         if key.modifiers.contains(.command) {
-            if up, let first = session.messages.first { jump(first.id, proxy) } else { toEnd(proxy) }
+            if up, let first = session.visibleMessages.first { jump(first.id, proxy) } else { toEnd(proxy) }
             return .handled
         }
         guard key.modifiers.contains(.option),
@@ -360,47 +427,66 @@ private struct Conversation: View {
             if date { divider(m.date.formatted(date: .abbreviated, time: .omitted)) }
             if m.id == session.chatState.firstUnread { divider("New replies", accent: true) }
             HStack(alignment: .top, spacing: 8) {
-                teamRow(m, proxy) {
-                    MessageRow(message: m, named: named,
-                               isLast: m.id == session.messages.last?.id && !session.isWorking,
-                               canRetry: session.chatState.handoff == nil || m.error != nil || m.stopped ||
-                                   (m.id == session.messages.last?.id && session.messages.contains { $0.author == .you }),
-                               found: found,
-                               retry: { model.retry(session) },
-                               reply: { session.replying = m.id; NotificationCenter.default.post(name: .focusComposer, object: nil) },
-                               jump: { id in jump(id, proxy) },
-                               edit: m.author == .you && m.linked != true && LongChat.betweenTasks(session) ? { editing.value = m } : nil,
-                               branch: model.canBranch(m, in: session) ? { model.branch(m, in: session) } : nil,
-                               bookmarked: session.bookmarks.contains(m.id),
-                               bookmark: { toggleBookmark(m.id) })
-                        .equatable()
+                if m.isUsageNotice {
+                    UsageNoticeLine(message: m) { model.dismissUsageNotice(m, in: session) }
+                } else {
+                    teamRow(m, proxy) {
+                        MessageRow(message: m, named: named,
+                                   isLast: m.id == session.lastNonAdvisory?.id && !session.isWorking,
+                                   canRetry: session.chatState.handoff == nil || m.error != nil || m.stopped ||
+                                       (m.id == session.lastNonAdvisory?.id && session.messages.contains { $0.author == .you }),
+                                   found: found,
+                                   retry: { model.retry(session) },
+                                   reply: { session.replying = m.id; NotificationCenter.default.post(name: .focusComposer, object: nil) },
+                                   jump: { id in jump(id, proxy) },
+                                   edit: m.author == .you && m.linked != true && LongChat.betweenTasks(session) ? { editing.value = m } : nil,
+                                   branch: model.canBranch(m, in: session) ? { model.branch(m, in: session) } : nil,
+                                   bookmarked: session.bookmarks.contains(m.id),
+                                   bookmark: { toggleBookmark(m.id) })
+                            .equatable()
+                    }
                 }
                 if m.author != .you && session.bookmarks.contains(m.id) {
                     Button { toggleBookmark(m.id) } label: { Image(systemName: "bookmark.fill") }
                         .buttonStyle(.plain).font(Fonts.small).foregroundStyle(Palette.accent).accessibilityLabel("Remove bookmark")
                 }
             }
-            .contentShape(Rectangle()).contextMenu { menu(m) }
+            .contentShape(Rectangle()).contextMenu { if !m.isUsageNotice { menu(m) } }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(GeometryReader { g in
             Color.clear.preference(key: MessageFrames.self, value: [m.id: g.frame(in: .named(session.id))])
+                .onChange(of: tailJump.value == m.id, initial: true) { _, targeted in
+                    guard targeted else { return }
+                    tailJump.value = nil
+                    if !session.isWorking, session.sideRuns.isEmpty, session.queued.isEmpty,
+                       session.approvals.isEmpty, session.questions.isEmpty, session.plans.isEmpty,
+                       g.size.height + Self.rowSpacing + Self.endSpace <= room.value {
+                        following.value = true
+                        proxy.scrollTo("end", anchor: .bottom)
+                        markRead()
+                    }
+                }
         })
         .id(m.id)
     }
 
     private func content(_ proxy: ScrollViewProxy) -> some View {
         let named = named
-        let all = session.messages
+        let all = session.visibleMessages
         let results = matches
         let found = results.indices.contains(pick.value) ? results[pick.value] : nil
-        return LazyVStack(alignment: .leading, spacing: 24) {
-            if let source = session.chatState.continuedFrom, let rows = ContinuationBrief.read(session)?.recap, !rows.isEmpty {
-                ContinuationRecap(source: source, rows: rows).id("recap")
-            }
-            ForEach(Array(all.enumerated()), id: \.element.id) { index, m in
-                cell(m, named: named, date: index > 0 && !Calendar.current.isDate(m.date, inSameDayAs: all[index - 1].date),
-                     found: m.id == found, proxy: proxy)
+        return VStack(alignment: .leading, spacing: Self.rowSpacing) {
+            // Keep history lazy, but always measure the streaming reply and
+            // controls so their height isn't estimated while the reader scrolls.
+            LazyVStack(alignment: .leading, spacing: Self.rowSpacing) {
+                if let source = session.chatState.continuedFrom, let rows = ContinuationBrief.read(session)?.recap, !rows.isEmpty {
+                    ContinuationRecap(source: source, rows: rows).id("recap")
+                }
+                ForEach(Array(all.enumerated()), id: \.element.id) { index, m in
+                    cell(m, named: named, date: index > 0 && !Calendar.current.isDate(m.date, inSameDayAs: all[index - 1].date),
+                         found: m.id == found, proxy: proxy)
+                }
             }
             ForEach(session.sideRuns) { r in SideRunCard(session: session, run: r) }
             if session.isWorking, !session.isCollab || LiveReply.started(session) {
@@ -410,26 +496,18 @@ private struct Conversation: View {
             ForEach(session.questions) { q in QuestionCard(session: session, question: q).id(q.id) }
             ForEach(session.plans) { p in PlanCard(session: session, plan: p).id(p.id) }
             QueuedList(session: session)
-            Color.clear.frame(height: 1).id("end")
+            // Include the breathing room in the target so its edge is the
+            // actual bottom, including after a live row becomes a saved reply.
+            Color.clear.frame(height: Self.endSpace).id("end")
         }
         .animation(reduceMotion ? nil : Motion.settle, value: shape)
         .frame(maxWidth: 680)
-        .padding(.horizontal, 28).padding(.top, 36).padding(.bottom, 32)
+        .padding(.horizontal, 28).padding(.top, 36)
         .frame(maxWidth: .infinity)
         .frame(minHeight: room.value, alignment: .top)
+        .background(TranscriptScroll(following: following, read: markRead))
         .background(GeometryReader { g in
-            let frame = g.frame(in: .named(session.id))
-            Color.clear
-                .onChange(of: frame.height > room.value + 1, initial: true) { _, large in overflows.value = large }
-                .onChange(of: frame) { before, after in
-                guard restored.value, room.value > 0 else { return }
-                if after.maxY <= room.value + 20 {
-                    following.value = true
-                    markRead()
-                } else if after.minY > before.minY + 0.1 && abs(after.height - before.height) < 1 {
-                    following.value = false
-                }
-            }
+            Color.clear.onChange(of: g.size.height > room.value + 1, initial: true) { _, large in overflows.value = large }
         })
     }
 
@@ -457,7 +535,6 @@ private struct Conversation: View {
                 .onAppear { room.value = g.size.height }
                 .onChange(of: g.size.height) { _, h in room.value = h } })
             .scrollIndicators(.hidden)
-            .defaultScrollAnchor(.bottom)
             .focusable()
             .focusEffectDisabled(!showKeyboardFocus)
             .onKeyPress(keys: [.upArrow, .downArrow]) { handle($0, proxy) }
@@ -471,7 +548,7 @@ private struct Conversation: View {
             .overlay(alignment: .trailing) {
                 if overflows.value, !prompts.isEmpty, room.value > 130 {
                     PromptRail(prompts: prompts, current: top.value, jump: { jump($0, proxy) }) {
-                        if let first = session.messages.first { jump(first.id, proxy) }
+                        if let first = session.visibleMessages.first { jump(first.id, proxy) }
                     }
                 }
             }
@@ -507,17 +584,8 @@ private struct Conversation: View {
                 .onChange(of: session.requestTarget) {
                     if let id = session.requestTarget { session.requestTarget = nil; request(id, proxy) }
                 }
-                .onChange(of: session.messages.count) { old, _ in changed(old, proxy) }
-                .onChange(of: session.live.count) { follow(proxy) }
-                .onChange(of: session.approvals.count) { follow(proxy) }
-                .onChange(of: session.questions.count + session.plans.count) { follow(proxy) }
-                .onChange(of: session.queued.count) { follow(proxy) }
-                .onChange(of: session.liveSteps.count) { follow(proxy) }
+                .onChange(of: session.messages.count) { old, _ in changed(old) }
         }
-    }
-
-    private func follow(_ proxy: ScrollViewProxy) {
-        if following.value { withAnimation(reduceMotion ? nil : Motion.follow) { proxy.scrollTo("end", anchor: .bottom) } }
     }
 
     /// What's in the chat, not how long it is: streaming words don't count as a change of shape.

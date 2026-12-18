@@ -125,7 +125,7 @@ struct SessionMenu: View {
                 if session.unread {
                     MenuItem(icon: "envelope.open", title: "Mark as read") { close(); session.unread = false; session.chatState.firstUnread = nil; model.save(session) }
                 } else if !session.messages.isEmpty {
-                    MenuItem(icon: "envelope.badge", title: "Mark as unread") { close(); session.chatState.firstUnread = session.messages.last?.id; model.markUnread(session) }
+                    MenuItem(icon: "envelope.badge", title: "Mark as unread") { close(); session.chatState.firstUnread = session.lastNonAdvisory?.id; model.markUnread(session) }
                 }
                 MenuDivider()
                 if session.folder != model.scratch {

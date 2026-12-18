@@ -70,4 +70,20 @@ import Foundation
     restarted.named(other, was: id)
     check("Briefing · replacement threads cannot inherit another thread's delivery marks",
           newer.contains("Shared memory") && restarted.news(for: other)?.contains(app) == true, "")
+
+    for note in [Told.app, CodexEngine.desktopNote, GrokEngine.desktopNote] {
+        profile.removeObject(forKey: "profileCallMe")
+        profile.set("Call me Lee.", forKey: "instructions")
+        Told.store(id, Told.now(app: note))
+        profile.removeObject(forKey: "instructions")
+        profile.set("Lee", forKey: "profileCallMe")
+        let provider = Briefing(app: note)
+        let fresh = provider.launchNote()
+        let changed = provider.news(for: id) ?? ""
+        provider.confirm()
+        let preference = UserProfile.instructions()
+        check("Briefing · new and resumed chats avoid routine name use",
+              [fresh, changed].allSatisfy { $0.contains(preference) && !$0.contains("Call me Lee.") } &&
+              changed.contains("replace any earlier") && provider.news(for: id) == nil, "")
+    }
 }

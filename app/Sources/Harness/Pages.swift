@@ -99,6 +99,37 @@ struct NoticeLine: View {
     }
 }
 
+struct UsageNoticeLine: View {
+    let message: ChatMessage
+    let dismiss: () -> Void
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Rectangle().fill(Palette.border).frame(height: 1)
+            HStack(spacing: 6) {
+                if let notice = message.usageNotice {
+                    Avatar(provider: notice.provider, size: 16).accessibilityHidden(true)
+                    (Text(notice.provider.name).font(Fonts.smallStrong).foregroundColor(notice.provider.tint)
+                     + Text("   \(notice.percent)%").foregroundColor(Palette.amber)
+                     + Text(" of \(notice.window) limit used").foregroundColor(Palette.text2)
+                     + Text(" · resets \(notice.reset)").foregroundColor(Palette.text3))
+                } else {
+                    Text("Provider unknown · \(message.text)").foregroundStyle(Palette.text2)
+                }
+            }
+            .font(Fonts.small).fixedSize(horizontal: false, vertical: true).layoutPriority(1)
+            Button(action: dismiss) {
+                Image(systemName: "xmark").font(.system(size: 10, weight: .medium))
+                    .frame(width: 24, height: 24).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain).foregroundStyle(Palette.text3)
+            .accessibilityLabel("Dismiss \(message.usageNotice?.provider.name ?? "") usage warning")
+            .help("Dismiss this warning")
+            Rectangle().fill(Palette.border).frame(height: 1)
+        }
+    }
+}
+
 /// An edit's change: removed lines red, added green, unchanged grey. Folds after 40 lines.
 struct DiffView: View {
     let diff: String

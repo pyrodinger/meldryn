@@ -600,7 +600,7 @@ final class AppModel {
 
     func retry(_ s: Session) {
         if s.chatState.handoff != nil, !s.messages.contains(where: { $0.author == .you }),
-           let reply = s.messages.last, reply.author == .claude, reply.error != nil || reply.stopped,
+           let reply = s.lastNonAdvisory, reply.author == .claude, reply.error != nil || reply.stopped,
            reply.linked != true, !s.deleted, !s.isWorking, s.turns.isEmpty, s.sideRuns.isEmpty {
             if let speaker = reply.speaker, !s.members.isEmpty {
                 recover(reply.id, with: speaker, in: s)
@@ -612,7 +612,7 @@ final class AppModel {
             return
         }
         guard !s.isWorking, !s.deleted, let last = s.messages.lastIndex(where: { $0.author == .you }),
-              let reply = s.messages.last, reply.author == .claude,
+              let reply = s.lastNonAdvisory, reply.author == .claude,
               reply.linked != true, s.messages[last].linked != true else { return }
         if let speaker = reply.speaker, reply.retryAccess != nil {
             recover(reply.id, with: speaker, in: s)
@@ -973,7 +973,7 @@ final class AppModel {
             guard let self, let s else { return }
             if let me, !s.deleted {
                 let current = self.usageEpoch[provider, default: 0] == epoch
-                self.hear(current ? events : events.filter { if case .usage = $0 { return false }; return true }, from: me, in: s)
+                self.hear(current ? events : events.filter { !$0.isPlanReading }, from: me, in: s)
             }
         }
         let e: any ProviderEngine = switch Provider.of(model) {
@@ -1020,7 +1020,12 @@ final class AppModel {
                 if let i = s.members.firstIndex(where: { $0.id == mine }) { s.members[i].nativeId = id; save(s) }
             }
             let p = s.members.first { $0.id == mine }?.provider ?? Provider.of(me.model)
-            for e in events { _ = noteTool(e, for: p) }
+            for e in events {
+                _ = noteTool(e, for: p)
+                if case let .usageNotice(notice) = e, mine != nil, notice.provider == p {
+                    showUsageNotice(notice, in: s)
+                }
+            }
             // It picked work up by itself while another is speaking: kept, and shown once the chat is free.
             if mine != nil, s.isWorking || !s.turns.isEmpty {
                 let previous = s.aside.last { $0.from === me }
@@ -1156,6 +1161,7 @@ final class AppModel {
             case let .tokens(n):
                 s.liveTokens += n
             case .usage, .commands: _ = noteTool(event, for: s.provider)
+            case let .usageNotice(notice): showUsageNotice(notice, in: s)
             case let .approval(a):
                 if s.restricted || s.current?.role == .reviewer { s.engine?.answer(a, allow: false) }
                 else if PermissionRule.permits(a, in: s) { s.engine?.answer(a, allow: true) }

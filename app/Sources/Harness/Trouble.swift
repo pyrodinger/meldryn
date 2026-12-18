@@ -201,7 +201,7 @@ extension AppModel {
             m.retryAccess = s.turnAccess
             m.tokens = s.turnTokens
             m.receipt = s.meter?.receipt
-            m.after = s.messages.last?.id
+            m.after = s.lastNonAdvisory?.id
             Store.shared.save(m, to: draftFile(s), backup: false)
         }
     }
@@ -212,15 +212,25 @@ extension AppModel {
             defer { s.interruptedAccess = nil; s.members.filter(\.once).forEach { guestLeaves($0.id, in: s) } }
             let file = draftFile(s)
             let draft = Store.shared.read(ChatMessage.self, from: file)
-            let cut = s.speaker != nil && s.waiting.first == s.speaker && s.messages.last?.error == nil
+            let last = s.lastNonAdvisory
+            let cut = s.speaker != nil && s.waiting.first == s.speaker && last?.error == nil
             if cut { s.waiting.removeFirst() }
-            if let draft { Store.shared.remove(file); if draft.after == s.messages.last?.id { s.messages.append(draft); save(s) }; continue }
+            if let draft {
+                Store.shared.remove(file)
+                // An old draft could be anchored to a plan warning. Never restore
+                // it across a later user message or a completed reply.
+                if draft.after == last?.id || s.messages.reversed().prefix(while: { $0.isUsageNotice }).contains(where: { $0.id == draft.after }) {
+                    s.messages.append(draft)
+                    save(s)
+                }
+                continue
+            }
             // Older continuations stored their unsent summary as the first user message.
             if s.chatState.continuedFrom != nil, s.chatState.handoff == nil, s.messages.count == 1,
                !cut, s.interruptedAccess == nil { continue }
-            let interruptedStart = s.chatState.handoff != nil && s.messages.isEmpty && s.interruptedAccess != nil
-            guard cut || interruptedStart || s.messages.last?.author == .you,
-                  s.messages.last?.checkIn == nil, s.members.isEmpty || s.speaker != nil else { continue }
+            let interruptedStart = s.chatState.handoff != nil && last == nil && s.interruptedAccess != nil
+            guard cut || interruptedStart || last?.author == .you,
+                  last?.checkIn == nil, s.members.isEmpty || s.speaker != nil else { continue }
             s.messages.append(ChatMessage(author: .claude, text: "", modelName: ModelChoice.displayName(nil, fallback: s.model), error: Trouble.closedWords,
                                           speaker: s.members.isEmpty ? nil : s.model, role: s.current.map { $0.role.name },
                                           linked: s.messages.last(where: { $0.author == .you })?.linked, retryAccess: s.interruptedAccess))

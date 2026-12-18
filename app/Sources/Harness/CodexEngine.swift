@@ -225,10 +225,8 @@ final class CodexEngine: ProviderEngine {
         func at(_ w: [String: Any]?) -> Date? { (w?["resetsAt"] as? Double).map(Date.init(timeIntervalSince1970:)) }
         var out: [EngineEvent] = [.usage(Usage(fiveHour: pct(five), weekly: pct(week), fiveHourResets: at(five), weeklyResets: at(week)))]
         for (name, w) in [("5-hour", five), ("weekly", week)] {
-            guard let u = pct(w), u >= 0.75, let when = at(w) else { continue }
-            let reset = when.formatted(date: name == "weekly" ? .abbreviated : .omitted, time: .shortened)
-            out.append(.notice("\(Int(u * 100))% of your \(name) limit used · resets \(reset)", warn: true,
-                               key: "limit-\(name)-\(Int(when.timeIntervalSince1970))"))
+            guard let notice = UsageNotice(.openai, window: name, used: pct(w), resetsAt: at(w)) else { continue }
+            out.append(.usageNotice(notice))
         }
         return out
     }
