@@ -152,6 +152,7 @@ extension AppModel {
               !sessions.contains(where: { $0.chatState.continuedFrom == old.id }),
               let record = LongChat.continuation(old),
               let fresh = openDerivedChat(record, from: old) else { return nil }
+        Telemetry.record(.chatContinued)
         send(LongChat.resumeInstruction, in: fresh, files: [], explicitTarget: true, startingContinuation: true)
         return fresh
     }

@@ -9,12 +9,13 @@ struct HarnessApp: App {
     private let accounts = Accounts.shared
 
     init() {
+        Sharing.start()
         // macOS thickens light text on dark by default, which makes Geist look heavy and grey. Draw it as designed.
         UserDefaults.standard.set(0, forKey: "AppleFontSmoothing")
     }
 
     private var commandsBlocked: Bool {
-        model.showSetup || model.showSettings || Workspace.shared.sheet != nil
+        model.showSetup || model.showSettings || model.showReport || Workspace.shared.sheet != nil
     }
 
     var body: some Scene {
@@ -79,6 +80,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     }
     func applicationWillTerminate(_ notification: Notification) {
         model?.shutdownAll()
+        Telemetry.flush()
         Store.shared.flush()   // queued saves finish, and anything unsaved gets one more go, before quitting
     }
 
@@ -90,6 +92,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         let source = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
         source.setEventHandler { [weak self] in
             self?.model?.shutdownAll()
+            Telemetry.flush()
             Store.shared.flush()
             exit(0)
         }
@@ -168,6 +171,9 @@ struct RootView: View {
                                 .buttonStyle(.plain).accessibilityLabel("New chat")
                         }.padding(.leading, 80).padding(.trailing, 16).frame(height: 32)
                     }
+                    if !model.showSetup && !model.showSettings && !model.focusMode && model.selected?.isWorking != true {
+                        SharingInvitation().frame(maxWidth: 560).padding(.horizontal, 12)
+                    }
                     if let notice = model.banner {
                         HStack {
                             Text(notice).font(Fonts.small).foregroundStyle(Palette.text2)
@@ -224,7 +230,6 @@ struct RootView: View {
                         model.showSettings = false
                     })
                     .contentShape(Rectangle())
-                    .sheet(isPresented: $app.showReport) { ReportPreview() }
                 }
                 .onAppear { NSApp.keyWindow?.makeFirstResponder(nil) }
                 .onDisappear {
@@ -247,9 +252,17 @@ struct RootView: View {
                 }
             }
         }
+        .sheet(isPresented: $app.showReport) { ReportPreview() }
         .ignoresSafeArea()
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            Telemetry.record(.activeDay)
+        }
+        .onChange(of: accounts.connected, initial: true) { _, connected in
+            for p in connected { Telemetry.record(.providerConnected, providers: [p]) }
+        }
         .onAppear {
             guard !CommandLine.arguments.contains("--wake") else { return }
+            if NSApp.isActive { Telemetry.record(.activeDay) }
             if !model.sessions.isEmpty {
                 UserDefaults.standard.set(true, forKey: "setupComplete")
             }

@@ -11,7 +11,8 @@ enum ProblemReport {
         ("signIn", "Sign-in"), ("network", "Network"), ("busy", "Service busy"),
         ("limit", "Plan limit"), ("model", "Model unavailable"), ("long", "Context limit"),
         ("declined", "Declined"), ("missing", "Missing tool"), ("crashed", "Tool crash"),
-        ("closed", "Interrupted"), ("other", "Other error")
+        ("closed", "Interrupted"), ("access", "Access changed"), ("failed", "Failed"),
+        ("empty", "Empty reply"), ("other", "Other error")
     ]
 
     static func render(_ data: Data, version: String, system: OperatingSystemVersion) -> String {
@@ -66,13 +67,108 @@ enum ProblemReport {
 
 struct ReportPreview: View {
     @Environment(\.dismiss) private var dismiss
+    @StateObject private var form = FeedbackForm()
+    @StateObject private var preview = Box(false)
+    private var survey: FeedbackSurvey? {
+        guard let endpoint = PostHogEndpoint.current else { return nil }
+        return FeedbackSurvey(id: endpoint.surveyID, questions: endpoint.questions)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            if form.state == .submitted {
+                Image(systemName: "checkmark.circle").font(.system(size: 24)).foregroundStyle(Palette.green)
+                Text("Feedback submitted").font(Fonts.title)
+                Text("Thanks for helping improve Meldryn.").font(Fonts.body).foregroundStyle(Palette.text2)
+                HStack {
+                    Spacer()
+                    PrimaryButton(label: "Done") { dismiss() }.keyboardShortcut(.cancelAction)
+                }
+            } else if preview.value {
+                DiagnosticPreview(attachment: $form.draft.report) { preview.value = false }
+            } else {
+                editor.disabled(form.state == .sending)
+            }
+        }
+        .padding(24).frame(width: 540, height: form.state == .submitted ? 190 : 444)
+        .foregroundStyle(Palette.text).background(Palette.bg)
+        .interactiveDismissDisabled(form.state == .sending)
+    }
+
+    @ViewBuilder private var editor: some View {
+        Text("Send feedback").font(Fonts.title)
+        ChoiceTabs(options: FeedbackDraft.Category.allCases.map { ($0.rawValue, $0) }, selected: form.draft.category) {
+            form.draft.category = $0
+        }
+        TextEditor(text: $form.draft.message)
+            .accessibilityLabel("Message")
+            .font(Fonts.body).scrollContentBackground(.hidden)
+            .overlay(alignment: .topLeading) {
+                if form.draft.message.isEmpty {
+                    Text("What would you like us to know?").font(Fonts.body).foregroundStyle(Palette.text2)
+                        .padding(.horizontal, 5).allowsHitTesting(false)
+                }
+            }
+            .padding(10).background(Palette.surface, in: RoundedRectangle(cornerRadius: 10))
+            .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Palette.borderStrong))
+        TextField("Email for a reply (optional)", text: $form.draft.email)
+            .accessibilityLabel("Email for a reply (optional)").textFieldStyle(.plain).font(Fonts.panel)
+            .padding(.horizontal, 12).frame(height: 34)
+            .background(Palette.surface, in: RoundedRectangle(cornerRadius: 8))
+            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Palette.borderStrong))
+        HStack {
+            GhostButton(label: form.draft.report == nil ? "Preview diagnostic report" : "Review attached report",
+                        icon: form.draft.report == nil ? "doc.text" : "paperclip") { preview.value = true }
+            if form.draft.report != nil {
+                Button { form.draft.report = nil } label: { Image(systemName: "xmark") }
+                    .buttonStyle(QuietActionStyle()).accessibilityLabel("Remove report").help("Remove report")
+            }
+        }
+        Text(survey == nil ? "Sending is unavailable. You can copy feedback or save a report." :
+                "Sending shares this form with Meldryn via PostHog. Leave out secrets.")
+            .font(Fonts.small).foregroundStyle(Palette.text2).fixedSize(horizontal: false, vertical: true)
+        if let issue = form.draft.issue {
+            Text(issue).font(Fonts.small).foregroundStyle(Palette.red)
+        } else if !form.notice.isEmpty {
+            Text(form.notice).font(Fonts.small).foregroundStyle(Palette.text2)
+        }
+        HStack {
+            GhostButton(label: "Copy feedback", icon: "doc.on.doc") {
+                NSPasteboard.general.clearContents()
+                form.notice = NSPasteboard.general.setString(form.draft.copy, forType: .string) ? "Copied." : "Couldn’t copy."
+            }.disabled(form.draft.empty)
+            Spacer()
+            SecondaryButton(label: "Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+            if survey != nil {
+                PrimaryButton(label: form.state == .sending ? "Sending…" : "Send", action: send)
+                    .disabled(form.draft.empty || form.draft.issue != nil)
+            }
+        }
+    }
+
+    private func send() {
+        guard let endpoint = PostHogEndpoint.current, let request = form.begin(survey) else { return }
+        Task { @MainActor in
+            do {
+                try await request.submit(to: endpoint)
+                form.finish(accepted: true)
+            } catch {
+                form.finish(accepted: false)
+            }
+        }
+    }
+}
+
+private struct DiagnosticPreview: View {
+    @Binding var attachment: String?
+    let back: () -> Void
     @StateObject private var report = Box<String?>(nil)
     @StateObject private var result = Box("")
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("Report a problem").font(Fonts.title)
-            Text("Review this file before sharing it. Nothing is sent.")
+            Text("Diagnostic report").font(Fonts.title)
+            Text("Only the summary below can be attached. You can also keep a local copy.")
                 .font(Fonts.small).foregroundStyle(Palette.text2)
             VStack(spacing: 10) {
                 HStack {
@@ -104,13 +200,16 @@ struct ReportPreview: View {
             HStack {
                 if !result.value.isEmpty { Text(result.value).font(Fonts.small).foregroundStyle(Palette.text2) }
                 Spacer()
-                SecondaryButton(label: "Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
-                PrimaryButton(label: "Save report…") { save() }.disabled(report.value == nil)
+                GhostButton(label: "Back", action: back).keyboardShortcut(.cancelAction)
+                SecondaryButton(label: "Save report…") { save() }.disabled(report.value == nil)
+                if attachment == nil {
+                    PrimaryButton(label: "Attach report") { attachment = report.value; back() }.disabled(report.value == nil)
+                }
             }
         }
-        .padding(24).frame(width: 540, height: 438).foregroundStyle(Palette.text).background(Palette.bg)
         .task {
             guard report.value == nil else { return }
+            if let attachment { report.value = attachment; return }
             let text = await Task.detached(priority: .utility) { ProblemReport.preview() }.value
             if !Task.isCancelled { report.value = text }
         }

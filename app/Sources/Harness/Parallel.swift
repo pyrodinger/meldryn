@@ -80,6 +80,7 @@ extension AppModel {
     /// A step on its own engine, beside whoever is speaking. It picks up the member's own thread.
     private func startSide(_ step: TeamPlan.Step, owner m: Member, in s: Session) {
         let run = SideRun(step: step.id, member: m.id, model: m.model)
+        run.meter.receipt.provider = m.provider.rawValue
         // Its idle engine has the thread open: close it, so only this one uses it.
         s.engines[m.id]?.shutdown(); s.engines[m.id] = nil
         let epoch = usageEpoch[m.provider, default: 0]
@@ -103,6 +104,7 @@ extension AppModel {
         run.engine = e
         run.seenAt = s.messages.count
         s.sideRuns.append(run)
+        if step.takeoverFrom == nil { Telemetry.record(.parallelStepStarted, providers: s.members.map(\.provider)) }
         do {
             let prompt = teamPrompt(for: m, in: s, meter: run.meter, caller: e, side: true)
             let message = Self.withContinuation(prompt, for: m, in: s)
@@ -220,7 +222,8 @@ extension AppModel {
         func account(_ msg: inout ChatMessage) {
             msg.tokens = run.tokens
             msg.receipt = run.meter.receipt
-            Readings.add(run.meter.reading(s, msg, outcome: run.stopped ? "stopped" : error == nil ? "done" : "failed",
+            let outcome = run.stopped ? "stopped" : error.map { "\(Trouble.of($0))" } ?? "done"
+            Readings.add(run.meter.reading(s, msg, outcome: outcome,
                                            model: run.model, effort: effort))
         }
         if error != nil || run.stopped { run.engine?.contextBriefing?.invalidate() }

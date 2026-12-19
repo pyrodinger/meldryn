@@ -4,6 +4,22 @@
 <dict>
 	<key>ATSApplicationFontsPath</key>
 	<string>Fonts</string>
+	<key>MeldrynPostHog</key>
+	<dict>
+		<key>Region</key>
+		<string>eu</string>
+		<key>SurveyID</key>
+		<string>01a28c60-a3b1-0000-a587-0c3897db2f0e</string>
+		<key>Questions</key>
+		<array>
+			<string>2286e78e-b4cf-457c-90e3-01103c869856</string>
+			<string>1c5d8833-2d27-49ed-ab18-471d8fb3b146</string>
+			<string>bedf4ad4-350b-47dd-8cef-12ab9dfaad43</string>
+			<string>08092093-12ed-4184-b3ef-f86559fdc62c</string>
+		</array>
+		<key>ProjectToken</key>
+		<string>phc_nK9BQWaAs8RYpBcPoezhnT85DGrp2rp89Lc3nn3xrxC6</string>
+	</dict>
 	<key>CFBundleDisplayName</key>
 	<string>Meldryn</string>
 	<key>CFBundleExecutable</key>
@@ -17,9 +33,9 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.3.6</string>
+	<string>0.3.7</string>
 	<key>CFBundleVersion</key>
-	<string>10</string>
+	<string>11</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>14.0</string>
 	<key>NSHighResolutionCapable</key>

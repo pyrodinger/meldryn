@@ -645,6 +645,7 @@ private struct Conversation: View {
 /// One-on-one: the model's name and version sit quietly under its reply.
 /// The time sits quietly under every message; Copy and Retry show on hover.
 struct MessageRow: View, Equatable {
+    @Environment(AppModel.self) private var model
     let message: ChatMessage
     let folder: URL
     var named = false         // say who it is above each reply
@@ -819,6 +820,11 @@ struct MessageRow: View, Equatable {
                     LimitCard(message: message, latest: isLast && message.linked != true, retry: retry)
                 } else if message.error != nil {
                     TroubleCard(message: message, latest: isLast && message.linked != true, retry: retry)
+                    Button { model.reportProblem() } label: {
+                        Label("Report issue", systemImage: "exclamationmark.bubble")
+                    }
+                    .buttonStyle(.plain).font(Fonts.small).foregroundStyle(Palette.text2).hand()
+                    .help("Review what to share before sending feedback")
                 }
                 // Cut off by your message: the rest, with its buttons, is in the next part.
                 if message.part != true {
@@ -1564,7 +1570,8 @@ private struct Composer: View {
         let selected = mention.value
         inline.value = []
         mention.value = nil
-        model.send(t, in: session, recipient: selected, additional: picks)
+        for event in UsageEvent.submission(in: session) { Telemetry.record(event) }
+        model.send(t, in: session, recipient: selected, additional: picks, fromComposer: true)
     }
 }
 

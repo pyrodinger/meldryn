@@ -155,6 +155,9 @@ extension AppModel {
         }
         s.reviews[i].state = .running; s.reviews[i].error = nil; s.reviews[i].activity = "Starting Codex"; s.reviews[i].at = Date()
         let run = ReviewRun()
+        run.meter.receipt.provider = Provider.openai.rawValue
+        run.meter.receipt.retry = r.state != .running
+        if r.state == .running { Telemetry.record(.reviewStarted, providers: [.openai]) }
         let efforts = ModelChoice.efforts(for: r.reviewer).map(\.0)
         let e = CodexEngine(sessionId: nil, model: r.reviewer, effort: efforts.contains("high") ? "high" : (efforts.first ?? "medium"), folder: s.folder) { [weak self, weak s] events in
             guard let self, let s, !s.deleted else { return }
@@ -170,14 +173,10 @@ extension AppModel {
                 case let .plan(p): run.engine?.answer(p, approve: false, then: nil, note: "Review only.")
                 case let .turnTokens(t): run.tokens = run.tokens.map { $0 + t } ?? t
                 case let .turnDone(error):
-                    run.finished = true
-                    self.recordReviewUsage(run, id: id, in: s, failed: error != nil)
-                    self.finishReview(id, in: s, text: run.text, error: error)
+                    self.finishReview(run, id: id, in: s, error: error)
                     run.engine?.shutdown(); self.reviewers[id] = nil
                 case .exited:
-                    run.finished = true
-                    self.recordReviewUsage(run, id: id, in: s, failed: true)
-                    self.finishReview(id, in: s, text: run.text, error: "Codex stopped before it finished.")
+                    self.finishReview(run, id: id, in: s, error: "Codex stopped before it finished.")
                     self.reviewers[id] = nil
                 default: break
                 }
@@ -190,9 +189,10 @@ extension AppModel {
         run.meter.dispatch = Date()
         do { try e.send(Self.reviewPrompt(r), attachments: []); run.meter.handed = Date() }
         catch {
-            run.finished = true
+            finishReview(run, id: id, in: s, error: error.localizedDescription)
+            e.shutdown()
             reviewers[id] = nil
-            finishReview(id, in: s, text: "", error: error.localizedDescription)
+            return
         }
         save(s)
     }
@@ -210,28 +210,32 @@ extension AppModel {
         change(&s.reviews[i])
     }
 
-    private func recordReviewUsage(_ run: ReviewRun, id: UUID, in s: Session, failed: Bool) {
-        guard let engine = run.engine else { return }
+    private func finishReview(_ run: ReviewRun, id: UUID, in s: Session, error: String?) {
+        guard !run.finished, let engine = run.engine else { return }
+        run.finished = true
+        var outcome = "failed"
+        updateReview(id, in: s) { outcome = Self.completeReview(&$0, text: run.text, error: error) }
         var msg = ChatMessage(author: .claude, text: "", speaker: engine.model, role: "Reviewer")
-        msg.stopped = s.reviews.first { $0.id == id }?.state == .failed
+        msg.stopped = outcome == "stopped"
         msg.receipt = run.meter.receipt
         msg.tokens = run.tokens
         s.retainUsage(msg)
-        Readings.add(run.meter.reading(s, msg, outcome: msg.stopped ? "stopped" : failed ? "failed" : "done", model: engine.model, effort: engine.effort))
+        Readings.add(run.meter.reading(s, msg, outcome: outcome, model: engine.model, effort: engine.effort))
+        save(s)
     }
 
-    private func finishReview(_ id: UUID, in s: Session, text: String, error: String?) {
-        updateReview(id, in: s) { r in
-            guard r.state == .running else { return }
-            r.activity = nil
-            if let parsed = Self.findings(in: text) {
-                r.state = .done; r.summary = parsed.0; r.findings = parsed.1; r.error = nil
-            } else {
-                r.state = .failed
-                r.error = error ?? (text.isEmpty ? "Codex didn't answer." : "Codex answered, but not with findings Meldryn could read.")
-            }
+    /// A successful subprocess exit alone doesn't mean we received a usable review.
+    static func completeReview(_ r: inout Review, text: String, error: String?) -> String {
+        guard r.state == .running else { return "stopped" } // stopReview already set the message
+        r.activity = nil
+        if error == nil, let parsed = findings(in: text) {
+            r.state = .done; r.summary = parsed.0; r.findings = parsed.1; r.error = nil
+            return "done"
         }
-        save(s)
+        r.state = .failed
+        r.error = error ?? (text.isEmpty ? "Codex didn't answer." : "Codex answered, but not with findings Meldryn could read.")
+        if let error { return "\(Trouble.of(error))" }
+        return text.isEmpty ? "empty" : "failed"
     }
 
     static func reviewPrompt(_ r: Review) -> String {
@@ -270,8 +274,9 @@ extension AppModel {
         } else if let a = text.firstIndex(of: "{"), let b = text.lastIndex(of: "}"), a < b {
             body = String(text[a...b])
         }
-        guard let obj = (try? JSONSerialization.jsonObject(with: Data(body.utf8))) as? [String: Any] else { return nil }
-        let list = (obj["findings"] as? [[String: Any]] ?? []).map { f -> Finding in
+        guard let obj = (try? JSONSerialization.jsonObject(with: Data(body.utf8))) as? [String: Any],
+              let entries = obj["findings"] as? [[String: Any]] else { return nil }
+        let list = entries.map { f -> Finding in
             let line = (f["line"] as? Int) ?? (f["line"] as? String).flatMap { Int($0.split(separator: "-").first ?? "") }
             let sev = (f["severity"] as? String ?? "medium").lowercased()
             return Finding(severity: sev, file: f["file"] as? String ?? "", line: line, title: f["title"] as? String ?? "", detail: f["detail"] as? String ?? "",

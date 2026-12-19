@@ -105,6 +105,7 @@ final class Updates {
         guard let r = release else { return }
         guard let zip = r.zip, let sig = r.signature, let app = Self.home else { NSWorkspace.shared.open(r.page); return }
         phase = .downloading(0)
+        Telemetry.record(.updateStarted)
         URLSession.shared.dataTask(with: sig) { [weak self] data, response, _ in
             guard let self else { return }
             guard (response as? HTTPURLResponse)?.statusCode ?? 200 == 200, let signature = data.flatMap({ String(data: $0, encoding: .utf8) }) else { self.fail("The download didn’t finish, so nothing changed."); return }
@@ -113,7 +114,11 @@ final class Updates {
                 guard let data = try? Data(contentsOf: file), Self.signed(data, by: signature), let new = Self.unpack(file, for: r, beside: app) else {
                     self.fail("The download didn’t pass its check, so nothing changed."); return
                 }
-                DispatchQueue.main.async { self.phase = .ready(new); self.hidden = false }
+                DispatchQueue.main.async {
+                    self.phase = .ready(new)
+                    self.hidden = false
+                    Telemetry.record(.updateReady)
+                }
             }
             self.watch = task.progress.observe(\.fractionCompleted) { p, _ in
                 let f = p.fractionCompleted
@@ -123,7 +128,13 @@ final class Updates {
         }.resume()
     }
 
-    private func fail(_ why: String) { DispatchQueue.main.async { self.phase = .failed(why); self.hidden = false } }
+    private func fail(_ why: String) {
+        DispatchQueue.main.async {
+            self.phase = .failed(why)
+            self.hidden = false
+            Telemetry.record(.updateFailed)
+        }
+    }
 
     /// Unzips next to the app and makes sure it's Meldryn, whole, and the version it says it is.
     private static func unpack(_ zip: URL, for r: Release, beside app: URL) -> URL? {

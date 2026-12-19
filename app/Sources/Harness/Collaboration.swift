@@ -7,7 +7,8 @@ import SwiftUI
 extension AppModel {
     /// Brings a model into the chat. `once`: it answers the next message with the chat so far, then leaves.
     @discardableResult
-    func invite(_ modelId: String, to s: Session, once: Bool, leadSeen: Int? = nil, effort requested: String? = nil) -> Member {
+    func invite(_ modelId: String, to s: Session, once: Bool, leadSeen: Int? = nil, effort requested: String? = nil,
+                byUser: Bool = false) -> Member {
         if s.members.isEmpty {
             let me = Member(model: s.model, effort: s.effort, role: .lead, access: s.access, nativeId: s.claudeSessionId,
                             seen: s.claudeSessionId == nil ? 0 : [leadSeen, s.leadSeen, s.messages.count].compactMap { $0 }.min()!)
@@ -31,6 +32,7 @@ extension AppModel {
         }
         s.guests.removeAll { $0.model == modelId }
         s.members.append(m)
+        if byUser { Telemetry.record(once ? .guestInvited : .modelInvited, providers: s.members.map(\.provider)) }
         if !once {
             s.messages.append(ChatMessage(author: .notice, text: "\(m.name) joined · this is now a collaboration"))
         }
@@ -201,7 +203,7 @@ extension AppModel {
     }
 
     /// "@GPT …" in a one-on-one asks a model that isn't here yet, once.
-    func askOnceIfNamed(_ text: String, in s: Session) {
+    func askOnceIfNamed(_ text: String, in s: Session, byUser: Bool = false) {
         guard !s.messages.isEmpty || s.isCollab else { return }
         let text = Self.routingText(text)
         guard text.contains("@") else { return }
@@ -212,7 +214,7 @@ extension AppModel {
             let names = [c.name, ModelChoice.family(c.id)].filter { $0 != Provider.of(c.id).agent }
             guard Member.tagged(names, in: text),
                   !s.members.contains(where: { $0.model == c.id }) else { continue }
-            invite(c.id, to: s, once: true, leadSeen: s.messages.count - 1)
+            invite(c.id, to: s, once: true, leadSeen: s.messages.count - 1, byUser: byUser)
             asked.insert(Provider.of(c.id))
         }
         for p in [Provider.openai, .claude, .grok] where (p != s.provider || s.isCollab) && !asked.contains(p) {
@@ -220,7 +222,7 @@ extension AppModel {
                   !s.members.contains(where: { $0.provider == p }) else { continue }
             // The model you're talking to hasn't seen this message: it went to the guest.
             guard let id = ModelPreferences.resolved(p) else { continue }
-            invite(id, to: s, once: true, leadSeen: s.messages.count - 1)
+            invite(id, to: s, once: true, leadSeen: s.messages.count - 1, byUser: byUser)
         }
     }
 
@@ -441,7 +443,10 @@ extension AppModel {
         for m in s.members where next.contains(m.id) && m.id != from.id && Member.tagged(m.tags, in: reply) {
             if s.owed.contains(where: { $0.from == m.id }) || m.role == .reviewer && !m.once && from.role != .lead { continue }
             let o = Owed(from: from.id, to: m.model)
-            if !s.owed.contains(o) { s.owed.append(o) }
+            if !s.owed.contains(o) {
+                s.owed.append(o)
+                Telemetry.record(.delegationRequested, providers: [from.provider, m.provider])
+            }
         }
     }
 
@@ -513,6 +518,12 @@ extension AppModel {
             s.told = nil
             s.turns = []
             return
+        }
+        // A requester can get several results back in a single verification turn.
+        if !failed, !stopped {
+            for handoff in returned {
+                Telemetry.record(.delegationReturned, providers: [s.members[i].provider, Provider.of(handoff.to)])
+            }
         }
         var checking = false
         // A plan step: the plan says who goes next, not hand-offs.
@@ -777,7 +788,7 @@ struct InviteMenu: View {
                         return
                     }
                     if join.value {
-                        model.invite(choice.id, to: session, once: false, effort: effort)
+                        model.invite(choice.id, to: session, once: false, effort: effort, byUser: true)
                     } else {
                         let mention = Mention(model: choice.id, name: ModelChoice.family(choice.id), detail: choice.name, effort: effort)
                         NotificationCenter.default.post(name: .inviteOnce, object: session.id, userInfo: ["mention": mention])

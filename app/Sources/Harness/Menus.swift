@@ -190,6 +190,7 @@ struct AccountMenu: View {
                     }
                 }
                 MenuItem(icon: "gearshape", title: "Settings", key: "⌘,") { model.openSettings() }
+                MenuItem(icon: "bubble.left", title: "Send feedback") { close(); model.reportProblem() }
                 if !signedIn.isEmpty {
                     MenuItem(icon: "rectangle.portrait.and.arrow.right", title: "Log out") {
                         confirmingLogout.value = true

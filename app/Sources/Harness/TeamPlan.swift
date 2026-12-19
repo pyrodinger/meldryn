@@ -241,6 +241,7 @@ extension AppModel {
 
     func startPlan(_ s: Session) {
         guard s.plan?.phase == .proposed || s.plan?.phase == .paused, !s.isWorking else { return }
+        if s.plan?.started == nil { Telemetry.record(.planStarted, providers: s.members.map(\.provider)) }
         editPlan(s) { p in p.phase = .running; if p.started == nil { p.started = Date() } }
         runNextStep(s)
     }
@@ -299,6 +300,7 @@ extension AppModel {
         guard var p = s.plan else { return }
         p.phase = .finished
         s.messages.append(report(p, steps: p.steps, final: true, asks: [], in: s))
+        Telemetry.record(.planCompleted, providers: s.members.map(\.provider))
         p.reported = p.doneCount
         s.plan = p
         save(s)

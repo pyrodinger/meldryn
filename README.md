@@ -4,7 +4,7 @@
 
 A fast, native Mac app for working with Claude, GPT and Grok in one chat.
 
-It drives the official tools you already use and sign in to: Claude Code, Codex and Grok Build. Your subscriptions stay yours, and everything runs from your Mac.
+Meldryn runs on your Mac and uses your existing subscriptions through Claude Code, Codex and Grok Build.
 
 ![Three models working through a plan in one chat](docs/meldryn.png)
 
@@ -39,7 +39,9 @@ Every update is signed, and the app refuses one that doesn't match. To check you
 
 ## Your data
 
-Chats and settings stay on your Mac, in `~/Library/Application Support/Harness`. Messages go to the models through their own tools, under the accounts you signed in with. Meldryn has no server and no analytics. The update check asks GitHub for the latest release and sends nothing about you.
+Meldryn saves chats locally in `~/Library/Application Support/Harness`. Messages and relevant context go to the models through their own tools, under the accounts you signed in with. Update checks contact GitHub.
+
+Usage sharing and crash reporting are **off by default**. You can turn either on in **Settings › Privacy**. Feedback goes to Meldryn only when you click **Send**. These optional reports use PostHog EU. [See what each report includes](docs/privacy.md).
 
 ## Build it yourself
 

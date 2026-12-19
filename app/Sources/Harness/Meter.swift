@@ -45,6 +45,7 @@ struct Reading: Codable, Equatable {
     var startup: Double?, submission: Double?, timeToText: Double?, streaming: Double?, completion: Double?
     var handoffPrep: Double?, resumeGap: Double?
     var outcome: String        // done, stopped, or the kind of trouble
+    var providers: [Provider]? = nil
 }
 
 /// Times a reply from when you send it to when it's done.
@@ -127,7 +128,8 @@ final class Meter {
                        connectedServers: connectedServers, pendingServers: pendingServers, availableTools: availableTools,
                        startup: duration(dispatch, connected), submission: duration(connected ?? dispatch, submitted),
                        timeToText: duration(submitted, text), streaming: duration(text, ended), completion: duration(ended, Date()),
-                       handoffPrep: handoffPrep, resumeGap: resumeGap, outcome: outcome)
+                       handoffPrep: handoffPrep, resumeGap: resumeGap, outcome: outcome,
+                       providers: s.members.isEmpty ? [Provider.of(id)] : s.members.map(\.provider))
     }
 }
 
@@ -137,6 +139,7 @@ enum Readings {
     static let keep = 5000
 
     static func add(_ r: Reading) {
+        Telemetry.reply(r, members: r.providers ?? [])
         queue.async {
             let e = JSONEncoder(); e.dateEncodingStrategy = .iso8601; e.outputFormatting = .sortedKeys
             guard var line = try? e.encode(r) else { return }
@@ -156,6 +159,7 @@ enum Readings {
     }
     /// Corrections replace the original numeric row, never append another charged reply.
     static func correct(_ id: UUID, use: TokenUse) {
+        Telemetry.correct(id, use: use)
         queue.async {
             guard let data = try? Data(contentsOf: file) else { return }
             let decoder = JSONDecoder()

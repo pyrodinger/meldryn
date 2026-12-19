@@ -69,7 +69,13 @@ MainActor.assumeIsolated {
     }
     if kit("workspace", paid: false) { workspaceParity() }
     if kit("settings", paid: false) { settingsParity() }
-    if kit("report", paid: false) { reportParity() }
+    if kit("report", paid: false) {
+        reportParity()
+        telemetryParity()
+        usageEventParity()
+        crashReportingParity(work: work)
+        deliveryParity(work: work)
+    }
     if kit("background", paid: false) { collaborationFixes() }
     if kit("background", paid: false) { backgroundParity() }
     if kit("efficiency", paid: false) {

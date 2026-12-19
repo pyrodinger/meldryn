@@ -728,7 +728,7 @@ final class AppModel {
 
     func send(_ text: String, in s: Session, files waited: [URL]? = nil,
               recipient: Mention? = nil, additional: [Mention] = [], explicitTarget: Bool = false,
-              startingContinuation: Bool = false) {
+              startingContinuation: Bool = false, fromComposer: Bool = false) {
         guard !s.deleted else { return }
         if startingContinuation {
             guard explicitTarget, s.messages.isEmpty, Self.continuationContext(s) != nil,
@@ -752,7 +752,7 @@ final class AppModel {
             s.queued.append(QueuedMessage(text: text, files: files.isEmpty ? nil : files.map(\.path),
                                           held: missing ? true : nil, replying: s.replying, target: recipient == nil ? s.target : nil,
                                           recipient: recipient, additional: additional.isEmpty ? nil : additional,
-                                          explicitTarget: explicitTarget ? true : nil))
+                                          explicitTarget: explicitTarget ? true : nil, fromComposer: fromComposer ? true : nil))
             if missing { banner = "The selected model changed. Choose another recipient in the queue." }
             s.replying = nil
             if waited == nil { s.attachments = [] }
@@ -765,7 +765,7 @@ final class AppModel {
         for pick in selections where !pick.everyone && !pick.here {
             let existing = s.synced.first { member in pick.member.map { $0 == member.id } ?? (member.model == pick.model) }
             if existing == nil && s.model == pick.model { continue }
-            let m = existing ?? invite(pick.model, to: s, once: !pick.stay, effort: pick.effort)
+            let m = existing ?? invite(pick.model, to: s, once: !pick.stay, effort: pick.effort, byUser: fromComposer)
             if (pick == recipient || Member.tagged([pick.name], in: opening)), !direct.contains(m.id) {
                 direct.append(m.id)
             }
@@ -800,7 +800,7 @@ final class AppModel {
         }
         // A collaboration: whoever is up answers, one at a time, each with what it hasn't seen.
         if !explicitTarget, s.linkedAsk == nil {
-            if selections.isEmpty || recipient?.everyone == true { askOnceIfNamed(text, in: s) }
+            if selections.isEmpty || recipient?.everyone == true { askOnceIfNamed(text, in: s, byUser: fromComposer) }
             takeRoles(from: text, in: s)
         }
         if !s.members.isEmpty {
@@ -888,7 +888,7 @@ final class AppModel {
         s.replying = item.replying
         s.target = item.target
         send(item.text, in: s, files: item.urls, recipient: item.recipient, additional: item.additional ?? [],
-             explicitTarget: item.explicitTarget == true)
+             explicitTarget: item.explicitTarget == true, fromComposer: item.fromComposer == true)
         (s.replying, s.target) = draft
         save(s)
     }

@@ -99,7 +99,10 @@ struct SetupView: View {
             case .personalize: phase.value = .pick
             }
         }
-        .onAppear { if !accounts.loading { accounts.refresh() } }
+        .onAppear {
+            if !accounts.addingAccount { Telemetry.record(.setupStarted) }
+            if !accounts.loading { accounts.refresh() }
+        }
         .onChange(of: accounts.connected, initial: true) { _, connected in
             if case let .signingIn(p) = phase.value, connected.contains(p) {
                 if accounts.addingAccount { close() } else { pick(p) }
@@ -120,6 +123,7 @@ struct SetupView: View {
 
     private var connections: some View {
         Group {
+            if !accounts.addingAccount && !adding.value { SharingInvitation() }
             Text(accounts.addingAccount ? (providers.isEmpty && !accounts.loading ? "All accounts are connected." : "Choose an account to add.") : "Choose one to start. You can add others later.")
                 .foregroundStyle(Palette.text2).frame(minHeight: 20)
             if providers.isEmpty && accounts.loading { ProgressView().controlSize(.small) }
@@ -344,6 +348,7 @@ struct SetupView: View {
             model.setModel(chat, model: id, effort: ModelPreferences.supportedEffort(id))
             model.setAccess(chat, access.value)
         }
+        Telemetry.record(.setupCompleted)
         complete = true
         close()
     }

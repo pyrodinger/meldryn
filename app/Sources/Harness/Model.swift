@@ -367,6 +367,7 @@ struct QueuedMessage: Codable, Hashable {
     var recipient: Mention? = nil
     var additional: [Mention]? = nil
     var explicitTarget: Bool? = nil
+    var fromComposer: Bool? = nil   // distinguish actual invitations from @mentions in automated prompts
 
     mutating func retarget(_ member: UUID?) {
         target = member

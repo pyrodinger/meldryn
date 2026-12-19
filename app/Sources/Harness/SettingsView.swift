@@ -18,6 +18,7 @@ struct SettingsView: View {
         ("connections", "Connections", "link"), ("appearance", "Appearance", "circle.lefthalf.filled"),
         ("accessibility", "Accessibility", "accessibility"), ("notifications", "Notifications", "bell"),
         ("shortcuts", "Shortcuts", "keyboard"), ("data", "Storage & data", "internaldrive"),
+        ("privacy", "Privacy", "hand.raised"),
         ("updates", "Updates", "arrow.down.circle"), ("help", "Help & setup", "questionmark.circle")
     ]
 
@@ -110,6 +111,10 @@ struct SettingsView: View {
         case "shortcuts": ShortcutsTab()
         case "updates": UpdatesTab()
         case "data": StorageTab()
+        case "privacy":
+            ScrollView {
+                PrivacyPreferencesView().padding(.horizontal, 26).padding(.vertical, 18)
+            }
         case "help":
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
@@ -128,7 +133,7 @@ struct SettingsView: View {
                     SettingsCard {
                         helpRow("Check connections", "See which accounts are signed in.", "Check") { tab = "accounts" }
                         Rectangle().fill(Palette.border).frame(height: 1)
-                        helpRow("Report a problem", "Preview a report without messages or keys.", "Create report…") {
+                        helpRow("Send feedback", "Report a bug, suggest an idea or save a diagnostic report.", "Open") {
                             model.reportProblem()
                         }
                     }
