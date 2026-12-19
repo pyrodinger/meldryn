@@ -50,6 +50,7 @@ private actor UnreliableLink: ShareRemote {
         var review = ChatMessage(author: .claude, text: "Confirmed.")
         review.speaker = "grok-4.7"
         review.role = "Reviewer"
+        review.step = UUID()
         var linked = ChatMessage(author: .you, text: "hidden linked")
         linked.linked = true
         var automated = ChatMessage(author: .you, text: "hidden check-in")
@@ -95,6 +96,23 @@ private actor UnreliableLink: ShareRemote {
           rejected("POST", 201, #"{"id":"other","count":4,"title":"Test order"}"#), "all receipts must match the owner")
     let vault = TestShareVault()
     let remote = UnreliableLink()
+    let longChat = fixture()
+    let turns = (1...60).flatMap { index in
+        [ChatMessage(author: .you, text: "Question \(index)"),
+         ChatMessage(author: .claude, text: "Beginning \(index).\nSecond line.\nEnd \(index).", speaker: "gpt-6.3-astra",
+                     step: index.isMultiple(of: 2) ? UUID() : nil)]
+    }
+    longChat.messages = turns
+    longChat.bookmarks = [turns[59].id]
+    longChat.jumpTarget = turns[59].id
+    longChat.replying = turns[59].id
+    let whole = ChatSharing(session: longChat, origin: origin, vault: vault, remote: remote)
+    whole.begin()
+    let payload = try? JSONDecoder().decode(ShareSnapshot.self, from: whole.snapshot.encoded())
+    check("share: the whole conversation goes into one link", whole.phase == .preview &&
+          whole.snapshot.messages.map(\.text) == turns.map(\.text) && payload == whole.snapshot,
+          "every line of all 120 messages in order, including folded team replies, regardless of bookmark or scroll position")
+    whole.close()
     let restored = ChatSharing(session: s, origin: origin, vault: vault, remote: remote, expectsOwner: true)
     restored.begin()
     restored.create()

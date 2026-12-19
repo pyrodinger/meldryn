@@ -28,7 +28,7 @@ struct ShareSnapshot: Codable, Equatable {
                 }
                 continue
             }
-            guard m.author != .notice, m.step == nil else { continue }
+            guard m.author != .notice else { continue }
             let user = m.author == .you
             let text = user && m.id == session.messages.first?.id
                 ? LongChat.visibleSummary(m.text, parent: session.chatState.continuedFrom) : m.text

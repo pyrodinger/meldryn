@@ -1,6 +1,6 @@
 # Shared chats
 
-Use **Share chat** next to **Invite a model** or in the chat menu. Read the preview, choose **Create link**, then copy the link or open the reader. The snapshot is fixed when the preview opens. To replace it, stop sharing first and create a new link. The previous URL stays disabled.
+Use **Share chat** in the chat header or the chat menu. Preview the whole conversation, choose **Create link**, then copy the link or open the reader. The snapshot includes complete messages and folded team replies in order. Highlighting text in the chat has no effect on the link. The snapshot is fixed when the preview opens. To replace it, stop sharing first and create a new link. The previous URL stays disabled.
 
 The reader works without a Meldryn account, JavaScript or external assets. It supports light and dark mode, code blocks and basic inline formatting. The social card uses the same fictional conversation for everyone. See [what leaves the Mac](../docs/privacy.md#shared-chat-links).
 

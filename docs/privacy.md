@@ -12,7 +12,7 @@ Your chosen models receive messages and relevant context through their own tools
 
 ## Shared chat links
 
-Choosing **Share chat** shows a local preview. **Create link** uploads that snapshot to the sharing service. Official builds use [share.meldryn.designtechie.com](https://share.meldryn.designtechie.com), hosted on Vercel. The service stores the title, the preview text, model names, providers, roles and creation time in private Vercel Blob storage. The service can read the snapshot. Later edits and replies do not change it.
+Choosing **Share chat** previews the whole conversation in that chat, including folded team replies. Highlighting a passage does not limit what you share. **Create link** uploads the snapshot to the sharing service. Official builds use [share.meldryn.designtechie.com](https://share.meldryn.designtechie.com), hosted on Vercel. The service stores the title, the preview text, model names, providers, roles and creation time in private Vercel Blob storage. The service can read the snapshot. Later edits and replies do not change it.
 
 Attachments, tool logs, hidden reasoning, drafts, memory records and account details are excluded. Any of those details already written in a message or title will be visible to readers. Check the preview for sensitive text before creating the link.
 

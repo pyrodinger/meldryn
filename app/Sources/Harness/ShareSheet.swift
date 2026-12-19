@@ -8,7 +8,7 @@ struct ShareSheet: View {
         switch sharing.phase {
         case .confirming, .revoking: "Stop sharing?"
         case .failed: sharing.failureTitle
-        default: "Share chat"
+        default: "Share entire chat"
         }
     }
 
@@ -82,12 +82,13 @@ struct ShareSheet: View {
     @ViewBuilder private var preview: some View {
         HStack(spacing: 8) {
             Image(systemName: "globe").foregroundStyle(Palette.text2).accessibilityHidden(true)
-            Text("Anyone with the link can read this chat. Later replies stay private.")
+            Text("Anyone with the link can read the entire conversation up to now.")
                 .foregroundStyle(Palette.reading)
         }.frame(minHeight: 20)
         ShareTranscript(snapshot: sharing.snapshot)
+            .textSelection(.disabled)
         HStack(spacing: 8) {
-            Text("Only the text shown above is shared.").font(Fonts.small).foregroundStyle(Palette.text2)
+            Text("Attachments, tool logs and later messages stay private.").font(Fonts.small).foregroundStyle(Palette.text2)
             Spacer()
             if busy {
                 progress("Creating link…")
