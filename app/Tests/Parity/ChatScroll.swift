@@ -52,9 +52,28 @@ import AppKit
         check("Scroll · " + name, abs(gap()) < 3, "gap \(gap()), document \(doc.bounds.height), visible \(scroll.documentVisibleRect)")
     }
     atEnd("long chat opens at latest")
+    NotificationCenter.default.post(name: .findInConversation, object: nil)
+    settle()
+    atEnd("opening Find below the title keeps the latest reply visible")
+    NotificationCenter.default.post(name: .returnToReading, object: nil)
+    settle()
+    atEnd("closing Find preserves following")
+    s.jumpTarget = history[0].id
+    settle()
+    check("Scroll · jump to first prompt reaches the top inset", scroll.documentVisibleRect.minY <= 9,
+          "visible \(scroll.documentVisibleRect)")
     s.jumpTarget = history[2].id
     settle()
     check("Scroll · explicit jump pauses following", gap() > 200, "gap \(gap())")
+    let reading = scroll.documentVisibleRect.minY
+    NotificationCenter.default.post(name: .findInConversation, object: nil)
+    settle()
+    check("Scroll · Find leaves older messages in view", gap() > 200 && abs(scroll.documentVisibleRect.minY - reading) < 80,
+          "before \(reading), now \(scroll.documentVisibleRect.minY)")
+    NotificationCenter.default.post(name: .returnToReading, object: nil)
+    settle()
+    check("Scroll · returning from Find keeps the reading position", abs(scroll.documentVisibleRect.minY - reading) < 3,
+          "before \(reading), now \(scroll.documentVisibleRect.minY)")
     NotificationCenter.default.post(name: .scrollChatToEnd, object: nil)
     s.messages.append(ChatMessage(author: .you, text: "Check both files"))
     s.state = .working(since: Date(), activity: "Starting")

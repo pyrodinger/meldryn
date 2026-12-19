@@ -321,7 +321,7 @@ struct PictureLayer: View {
                 keys.value = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak window = NSApp.keyWindow] event in
                     let model = AppModel.shared
                     guard let window, event.window === window, window.isKeyWindow, window.attachedSheet == nil,
-                          !model.showSetup, !model.showSettings, !model.showReport, Workspace.shared.sheet == nil,
+                          !model.modalPresented, Workspace.shared.sheet == nil,
                           PictureViewer.shared.navigate(event) else { return event }
                     return nil
                 }

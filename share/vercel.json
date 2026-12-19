@@ -1,0 +1,21 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "framework": null,
+  "regions": ["iad1"],
+  "installCommand": "npm ci --ignore-scripts --no-fund --no-audit",
+  "buildCommand": "mkdir -p dist/assets && cp public/* dist/assets/ && cp index.html dist/",
+  "outputDirectory": "dist",
+  "rewrites": [
+    { "source": "/api/shares", "destination": "/api" },
+    { "source": "/api/shares/current", "destination": "/api" },
+    { "source": "/s/:id", "destination": "/api" }
+  ],
+  "headers": [
+    { "source": "/(.*)", "headers": [
+      { "key": "Referrer-Policy", "value": "no-referrer" },
+      { "key": "X-Content-Type-Options", "value": "nosniff" },
+      { "key": "X-Robots-Tag", "value": "noindex, nofollow, noarchive, nosnippet" },
+      { "key": "Content-Security-Policy", "value": "default-src 'none'; style-src 'self'; img-src 'self'; font-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'" }
+    ] }
+  ]
+}

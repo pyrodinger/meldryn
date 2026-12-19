@@ -15,7 +15,7 @@ struct HarnessApp: App {
     }
 
     private var commandsBlocked: Bool {
-        model.showSetup || model.showSettings || model.showReport || Workspace.shared.sheet != nil
+        model.modalPresented || Workspace.shared.sheet != nil
     }
 
     var body: some Scene {
@@ -143,7 +143,7 @@ struct RootView: View {
     var body: some View {
         @Bindable var app = model
         let workspace = Workspace.shared
-        let covered = model.showSettings || model.showSetup || workspace.sheet != nil
+        let covered = model.showSettings || model.showSetup || model.chatSharing != nil || workspace.sheet != nil
         GeometryReader { geo in
             let details = model.detailsVisible && !model.showSchedules && workspace.page == nil
             let width = min(sidebarWidth, max(200, geo.size.width - (details || model.selected?.showBookmarks == true ? 850 : 540)))
@@ -162,7 +162,7 @@ struct RootView: View {
                         }
                 }
                 VStack(spacing: 0) {
-                    if !sidebar {
+                    if !sidebar && (model.showSchedules || workspace.page != nil || model.selected == nil) {
                         HStack {
                             Button { model.toggleSidebar() } label: { Image(systemName: "sidebar.left") }
                                 .buttonStyle(.plain).accessibilityLabel("Show sidebar")
@@ -192,7 +192,7 @@ struct RootView: View {
                                     .frame(width: 302)
                                     .overlay(alignment: .leading) { Rectangle().fill(Palette.border).frame(width: 1) }
                             } else if details {
-                                DetailsPanel(session: s, maximumWidth: min(760, max(300, geo.size.width - (sidebar ? width : 0) - 510))).id(s.id)
+                                DetailsPanel(session: s, maximumWidth: min(760, max(DetailsPanel.minimumWidth, geo.size.width - (sidebar ? width : 0) - 510))).id(s.id)
                             }
                         } else {
                             PrimaryButton(label: "New chat", icon: "plus") { model.newSession() }
@@ -213,7 +213,11 @@ struct RootView: View {
         .allowsHitTesting(!covered)
         .accessibilityHidden(covered)
         .overlay {
-            if model.showSetup {
+            if let sharing = model.chatSharing {
+                ShareSheet(sharing: sharing)
+                    .onAppear { NSApp.keyWindow?.makeFirstResponder(nil) }
+                    .onDisappear { NotificationCenter.default.post(name: .focusComposer, object: nil) }
+            } else if model.showSetup {
                 SetupView(close: {
                     model.showSetup = false
                     if model.selected == nil { model.newSession() }

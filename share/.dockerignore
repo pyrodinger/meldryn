@@ -1,0 +1,6 @@
+*
+!server.mjs
+!service.mjs
+!reader.mjs
+!public/
+!public/**

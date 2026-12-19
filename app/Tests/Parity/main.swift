@@ -58,6 +58,7 @@ MainActor.assumeIsolated {
     }
 
     let app = AppModel.shared
+    if kit("share", paid: false) { shareParity(app, work: work) }
     if kit("scroll", paid: false) { composerInputParity(); chatScrollParity(app, work: work) }
     if kit("chat", paid: false) {
         usageNoticeParity(app)

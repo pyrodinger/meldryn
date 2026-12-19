@@ -26,6 +26,7 @@ if grep -E '^@main|NSApplicationMain\(' src/*.swift Shell.swift main.swift; then
 export TMPDIR="$build/tmp/" HOME="$build/home" CFFIXED_USER_HOME="$build/home" HARNESS_NO_LIMITS=1
 controls=""
 if [[ -f src/ContinuationBrief.swift ]]; then controls="-DAUTOMATIC_HANDOFF"; fi
+if [[ -f src/ChatSharing.swift ]]; then controls="$controls -DCHAT_SHARING"; fi
 if grep -q 'func presentMenu(above' src/Sidebar.swift; then controls="$controls -DSIDEBAR_ACCOUNT_MENU"; fi
 if grep -q 'struct ChatActions:' src/*.swift && grep -q 'struct InvitationChoices:' src/*.swift; then
     controls="$controls -DNEW_CONTROLS"

@@ -1,0 +1,10 @@
+.env*
+node_modules
+dist
+*.sqlite*
+*.db*
+data
+*.test.mjs
+README.md
+Dockerfile
+server.mjs

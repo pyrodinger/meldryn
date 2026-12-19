@@ -22,9 +22,9 @@ struct ChatView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            Header(session: session)
             let empty = session.messages.isEmpty && !session.isWorking && session.queued.isEmpty && session.chatState.handoff == nil
             if empty {
+                Header(session: session)
                 Spacer(minLength: 8)
                 Text("What are we making?").font(Font.custom("Geist", size: 24).weight(.medium))
                     .foregroundStyle(Palette.text).frame(height: 28).padding(.bottom, 28)
@@ -59,7 +59,7 @@ struct ChatView: View {
             if video.value != nil { video.value = nil; return .handled }
             guard !PictureViewer.shared.isOpen, !session.stopping,
                   NSApp.keyWindow?.sheetParent == nil, NSApp.keyWindow?.attachedSheet == nil,
-                  !model.showSetup, !model.showSettings, !model.showReport,
+                  !model.modalPresented,
                   Workspace.shared.sheet == nil, session.replying == nil else { return .ignored }
             if session.showBookmarks && !model.focusMode {
                 session.showBookmarks = false
@@ -103,39 +103,49 @@ private struct Header: View {
 
     var body: some View {
         HStack(spacing: 6) {
+            if !model.sidebarVisible {
+                Button { model.toggleSidebar() } label: {
+                    Image(systemName: "sidebar.left").frame(width: 30, height: 30).contentShape(Rectangle())
+                }.accessibilityLabel("Show sidebar").help("Show sidebar")
+                Button { model.newSession() } label: {
+                    Image(systemName: "square.and.pencil").frame(width: 30, height: 30).contentShape(Rectangle())
+                }.accessibilityLabel("New chat").help("New chat")
+            }
             let fresh = session.messages.isEmpty && !session.titled && !session.isCollab && session.folder == model.scratch
             if fresh {
-                Text("New chat").font(Fonts.bodyStrong).foregroundStyle(Palette.text)
+                Text("New chat").foregroundStyle(Palette.text)
             } else {
                 ActionPopover(width: 256) {
-                    HStack(spacing: 7) {
-                        Text(session.title).font(Fonts.bodyStrong).foregroundStyle(Palette.text).lineLimit(1)
-                        Image(systemName: "chevron.down").font(.system(size: 9, weight: .medium)).foregroundStyle(Palette.text2)
+                    HStack(spacing: 5) {
+                        Text(session.title).foregroundStyle(Palette.text).lineLimit(1)
+                        Image(systemName: "chevron.down").font(.system(size: 8, weight: .medium)).frame(width: 12)
                     }
                     .frame(height: 30)
                 } content: { close in
                     ChatActions(session: session, close: close)
                 }
-                .frame(maxWidth: 260, alignment: .leading).help(session.folder.path)
+                .help(session.folder.path)
                 .accessibilityLabel("Chat actions, \(session.title)")
             }
             Spacer(minLength: 0)
-            MemberChips(session: session).layoutPriority(1)
-            if !fresh || model.showDetails || model.focusMode {
-                Button { model.toggleDetails() } label: {
-                    Image(systemName: "sidebar.right").font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(model.detailsVisible ? Palette.text : Palette.text2)
-                        .frame(width: 28, height: 28)
-                        .background(model.detailsVisible ? Palette.surface2 : .clear, in: RoundedRectangle(cornerRadius: 6))
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .help(model.detailsVisible ? "Hide details (⌘I)" : "Show details (⌘I)")
+            if !model.detailsVisible || model.panelTab != .overview {
+                MemberChips(session: session).fixedSize()
             }
+            let shared = model.sharedChatIDs.contains(session.id)
+            if shared || !session.messages.isEmpty {
+                Button { model.shareChat(session) } label: {
+                    Image(systemName: shared ? "link" : "square.and.arrow.up")
+                        .foregroundStyle(shared ? Palette.accent : Palette.text2)
+                        .frame(width: 30, height: 30).contentShape(Rectangle())
+                }
+                .help(shared ? "Manage shared link" : "Share chat")
+                .accessibilityLabel(shared ? "Manage shared link" : "Share chat")
+            }
+            if !model.detailsVisible { DetailsToggle() }
         }
-        .padding(.leading, 16).padding(.trailing, 12)
-        .frame(height: 48)
-        .overlay(alignment: .bottom) { Rectangle().fill(Palette.border).frame(height: 1) }
+        .buttonStyle(.plain).font(Fonts.panel.weight(.medium)).foregroundStyle(Palette.text2)
+        .padding(.leading, model.sidebarVisible ? 17 : 80).padding(.trailing, 11)
+        .frame(height: 38).padding(.top, 1)
     }
 }
 
@@ -143,6 +153,8 @@ struct ChatActions: View {
     @Environment(AppModel.self) private var model
     let session: Session
     let close: () -> Void
+    @StateObject private var showingTeam = Box(false)
+    @StateObject private var inviting = Box(false)
 
     var body: some View {
         VStack(spacing: 0) {
@@ -151,6 +163,16 @@ struct ChatActions: View {
                 NotificationCenter.default.post(name: .findInConversation, object: nil)
             }
             MenuItem(icon: "bookmark", title: "Bookmarks") { close(); model.focusMode = false; session.showBookmarks = true }
+            if session.members.filter({ !$0.once }).count > 1 {
+                MenuItem(icon: "person.2", title: "Manage team") { showingTeam.value = true }
+                    .popover(isPresented: $showingTeam.value) {
+                        TeamRoster(session: session) {
+                            showingTeam.value = false
+                            DispatchQueue.main.async { inviting.value = true }
+                        }
+                    }
+                    .popover(isPresented: $inviting.value) { InviteMenu(session: session) { inviting.value = false } }
+            }
             MenuItem(icon: "arrow.up.to.line", title: "Go to first message") {
                 close()
                 session.jumpTarget = session.visibleMessages.first?.id
@@ -162,7 +184,8 @@ struct ChatActions: View {
             MenuDivider()
             MenuItem(icon: "folder", title: "Move to project…") { close(); Workspace.shared.sheet = .move(session.id) }
             MenuItem(icon: "bell", title: "Notifications…") { close(); Workspace.shared.sheet = .notifications(session.id) }
-            MenuItem(icon: "square.and.arrow.up", title: "Export…") { close(); Workspace.shared.sheet = .export(session.id) }
+            ShareMenuItem(session: session, close: close)
+            MenuItem(icon: "square.and.arrow.down", title: "Export…") { close(); Workspace.shared.sheet = .export(session.id) }
             MenuDivider()
             MenuItem(icon: "viewfinder", title: model.focusMode ? "Exit focus mode" : "Focus mode", key: "⇧⌘F") {
                 close()
@@ -182,10 +205,12 @@ struct ChatActions: View {
 /// handoffs and the composer all move the document during layout, too.
 private struct TranscriptScroll: NSViewRepresentable {
     let following: Box<Bool>
+    let topInset: CGFloat
     let read: () -> Void
 
     final class Probe: NSView {
         weak var following: Box<Bool>?
+        var topInset: CGFloat = 0
         var read: (() -> Void)?
         private var pending = false
 
@@ -221,7 +246,7 @@ private struct TranscriptScroll: NSViewRepresentable {
                 self.pending = false
                 guard let scroll = self.enclosingScrollView, let doc = scroll.documentView else { return }
                 let visible = scroll.documentVisibleRect
-                if doc.bounds.height <= visible.height + 1 {
+                if doc.bounds.height <= visible.height - self.topInset + 1 {
                     if self.following?.value == false { self.following?.value = true; self.read?() }
                 } else if self.following?.value == true, doc.bounds.maxY > visible.maxY + 1 {
                     doc.scroll(NSPoint(x: visible.minX, y: doc.bounds.maxY - visible.height))
@@ -234,6 +259,12 @@ private struct TranscriptScroll: NSViewRepresentable {
     func updateNSView(_ view: Probe, context: Context) {
         view.following = following
         view.read = read
+        // SwiftUI changes the clip origin when a pinned control opens, even
+        // when neither the document nor the viewport actually resizes.
+        if view.topInset != topInset {
+            view.topInset = topInset
+            view.resized()
+        }
     }
 }
 
@@ -249,7 +280,9 @@ private struct Conversation: View {
     @StateObject private var readingSince = Box(Date())
     @AppStorage("showKeyboardFocus") private var showKeyboardFocus = false
     @StateObject private var overflows = Box(false)
-    @StateObject private var room = Box<CGFloat>(0)   // how tall the visible part is
+    @StateObject private var viewport = Box<CGFloat>(0)
+    @StateObject private var pinned = Box<CGFloat>(0)
+    private var room: CGFloat { max(0, viewport.value - pinned.value) }
 
     // Find in chat (⌘F), as in Claude and ChatGPT: the matching message is scrolled to and marked.
     @StateObject private var finding = Box(false)
@@ -487,7 +520,7 @@ private struct Conversation: View {
                     tailJump.value = nil
                     if !session.isWorking, session.sideRuns.isEmpty, session.queued.isEmpty,
                        session.approvals.isEmpty, session.questions.isEmpty, session.plans.isEmpty,
-                       g.size.height + Self.rowSpacing + Self.endSpace <= room.value {
+                       g.size.height + Self.rowSpacing + Self.endSpace <= room {
                         following.value = true
                         proxy.scrollTo("end", anchor: .bottom)
                         markRead()
@@ -505,13 +538,15 @@ private struct Conversation: View {
         return VStack(alignment: .leading, spacing: Self.rowSpacing) {
             // Keep history lazy, but always measure the streaming reply and
             // controls so their height isn't estimated while the reader scrolls.
-            LazyVStack(alignment: .leading, spacing: Self.rowSpacing) {
+            LazyVStack(alignment: .leading, spacing: 0) {
                 if let source = session.chatState.continuedFrom, let rows = ContinuationBrief.read(session)?.recap, !rows.isEmpty {
-                    ContinuationRecap(source: source, rows: rows).id("recap")
+                    ContinuationRecap(source: source, rows: rows).id("recap").padding(.bottom, Self.rowSpacing)
                 }
                 ForEach(Array(all.enumerated()), id: \.element.id) { index, m in
                     cell(m, named: named, date: index > 0 && !Calendar.current.isDate(m.date, inSameDayAs: all[index - 1].date),
                          found: m.id == found, proxy: proxy)
+                        // A prompt already reserves this space for its hover actions.
+                        .padding(.bottom, index < all.count - 1 && (m.author != .you || m.checkIn != nil) ? Self.rowSpacing : 0)
                 }
             }
             ForEach(session.sideRuns) { r in SideRunCard(session: session, run: r) }
@@ -528,12 +563,12 @@ private struct Conversation: View {
         }
         .animation(reduceMotion ? nil : Motion.settle, value: shape)
         .frame(maxWidth: 680)
-        .padding(.horizontal, 28).padding(.top, 36)
+        .padding(.horizontal, 28).padding(.top, 8)
         .frame(maxWidth: .infinity)
-        .frame(minHeight: room.value, alignment: .top)
-        .background(TranscriptScroll(following: following, read: markRead))
+        .frame(minHeight: room, alignment: .top)
+        .background(TranscriptScroll(following: following, topInset: pinned.value, read: markRead))
         .background(GeometryReader { g in
-            Color.clear.onChange(of: g.size.height > room.value + 1, initial: true) { _, large in overflows.value = large }
+            Color.clear.onChange(of: g.size.height > room + 1, initial: true) { _, large in overflows.value = large }
         })
     }
 
@@ -553,32 +588,45 @@ private struct Conversation: View {
         ScrollView { content(proxy) }
             .coordinateSpace(name: session.id)
             .onPreferenceChange(MessageFrames.self) { frames in
-                let first = frames.filter { $0.value.maxY > 2 && $0.value.minY < room.value }
+                let first = frames.filter { $0.value.maxY > pinned.value + 2 && $0.value.minY < viewport.value }
                     .min { $0.value.minY < $1.value.minY }?.key
                 if let first, first != top.value { top.value = first }
             }
             .background(GeometryReader { g in Color.clear
-                .onAppear { room.value = g.size.height }
-                .onChange(of: g.size.height) { _, h in room.value = h } })
+                .onChange(of: g.size.height, initial: true) { _, h in viewport.value = h } })
             .scrollIndicators(.hidden)
             .focusable()
             .focusEffectDisabled(!showKeyboardFocus)
             .onKeyPress(keys: [.upArrow, .downArrow]) { handle($0, proxy) }
             .safeAreaInset(edge: .top, spacing: 0) {
                 VStack(spacing: 0) {
+                    Header(session: session)
+                    if finding.value { findBar(proxy).frame(maxWidth: .infinity, alignment: .trailing) }
                     CheckInBar(session: session)
                     PlanPin(session: session).id(session.plan?.proposedIn)
-                }.background(Palette.bg)
+                }
+                .background(GeometryReader { g in Color.clear
+                    .onChange(of: g.size.height, initial: true) { _, h in pinned.value = h } })
+                .background {
+                    // Keep the controls clear as older messages scroll beneath them.
+                    VStack(spacing: 0) {
+                        Palette.bg
+                        LinearGradient(stops: [
+                            .init(color: Palette.bg, location: 0),
+                            .init(color: Palette.bg.opacity(0.85), location: 0.5),
+                            .init(color: Palette.bg.opacity(0), location: 1)
+                        ], startPoint: .top, endPoint: .bottom).frame(height: 15)
+                    }.padding(.bottom, -8).allowsHitTesting(false)
+                }
             }
             .overlay(alignment: .bottom) { bottom(proxy) }
             .overlay(alignment: .trailing) {
-                if overflows.value, !prompts.isEmpty, room.value > 130 {
+                if overflows.value, !prompts.isEmpty, room > 130 {
                     PromptRail(prompts: prompts, current: top.value, jump: { jump($0, proxy) }) {
                         if let first = session.visibleMessages.first { jump(first.id, proxy) }
-                    }
+                    }.padding(.top, pinned.value)
                 }
             }
-            .overlay(alignment: .topTrailing) { if finding.value { findBar(proxy) } }
             .onReceive(NotificationCenter.default.publisher(for: .scrollChatToEnd)) { _ in toEnd(proxy) }
             .onReceive(NotificationCenter.default.publisher(for: .jumpToRequest)) { n in
                 if let id = n.object as? String { request(id, proxy) }
@@ -726,12 +774,12 @@ struct MessageRow: View, Equatable {
                                     }
                             }
                         }
-                        .padding(.horizontal, 14).padding(.vertical, 8)
+                        .padding(.horizontal, 14).padding(.vertical, 9)
                         .background(Palette.surface2, in: RoundedRectangle(cornerRadius: 10))
                     }
                 }
             }
-            .padding(.bottom, 28)
+            .padding(.bottom, 24)
             .overlay(alignment: .bottomTrailing) { mine }
             .contentShape(Rectangle())
             .onHover { hover.value = $0 }
@@ -1269,7 +1317,7 @@ private struct Composer: View {
             inline.value = session.chatState.inline ?? []
             focused = true
             keyWatch.value = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { e in
-                guard focused, !writing.value, !PictureViewer.shared.isOpen, !model.showSetup, !model.showSettings, !model.showReport,
+                guard focused, !writing.value, !PictureViewer.shared.isOpen, !model.modalPresented,
                       Workspace.shared.sheet == nil, let window = e.window, window === NSApp.keyWindow,
                       window.attachedSheet == nil else { return e }
                 if ComposerInput.insertLineBreak(e, in: window.firstResponder as? any NSTextInputClient) { return nil }
@@ -1278,7 +1326,7 @@ private struct Composer: View {
                 return nil
             }
         }
-        .onChange(of: model.showSettings || model.showSetup || writing.value || Workspace.shared.sheet != nil) { _, covered in
+        .onChange(of: model.modalPresented || writing.value || Workspace.shared.sheet != nil) { _, covered in
             if covered { dictation.stop() }
         }
         .onDisappear { dictation.stop(); rememberDraft(flush: true); if let m = keyWatch.value { NSEvent.removeMonitor(m) }; keyWatch.value = nil }

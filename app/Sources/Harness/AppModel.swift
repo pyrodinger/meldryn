@@ -13,8 +13,12 @@ final class AppModel {
     var schedules: [ScheduledTask] = []
     var showSchedules = false { didSet { if showSchedules { Workspace.shared.page = nil } } }
     var showSettings = false
+    var chatSharing: ChatSharing?
+    // Includes in-flight shares. The index contains only local chat IDs.
+    var sharedChatIDs = Set<UUID>()
     var showSetup = false
     var showReport = false
+    var modalPresented: Bool { showSetup || showSettings || showReport || chatSharing != nil }
     var focusMode = false
     var sidebarVisible: Bool { !focusMode && sidebarEnabled }
     var sidebarEnabled = UserDefaults.standard.object(forKey: "sidebarEnabled") as? Bool ?? true {
@@ -76,7 +80,7 @@ final class AppModel {
     var signingIn: Set<String> = []           // connections waiting on a browser sign-in
     var panelTab: PanelTab = .overview        // the side panel's page
     /// The side panel's width, which you set by dragging its edge.
-    var panelWidth: Double = UserDefaults.standard.object(forKey: "panelWidth") as? Double ?? 360 {
+    var panelWidth: Double = UserDefaults.standard.object(forKey: "panelWidth") as? Double ?? 288 {
         didSet { UserDefaults.standard.set(panelWidth, forKey: "panelWidth") }
     }
     /// Opens a page of the side panel: Browser, Terminal or Changes.
@@ -167,6 +171,7 @@ final class AppModel {
             .appendingPathComponent("Harness")
         dir = support.appendingPathComponent("Sessions")
         scratch = support.appendingPathComponent("Scratch")
+        sharedChatIDs = ShareIndex(support: support).ids
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         if let data = UserDefaults.standard.data(forKey: "claudeCommands"), let pairs = try? JSONDecoder().decode([[String]].self, from: data) {
             commands = pairs.compactMap { $0.count == 2 ? SlashCommand(name: $0[0], detail: $0[1]) : nil }
@@ -238,7 +243,7 @@ final class AppModel {
     }
 
     func isPlaceholder(_ s: Session) -> Bool {
-        s.messages.isEmpty && canDelete(s) && !s.hasDraft && s.queued.isEmpty && s.members.isEmpty &&
+        s.messages.isEmpty && !sharedChatIDs.contains(s.id) && canDelete(s) && !s.hasDraft && s.queued.isEmpty && s.members.isEmpty &&
         !schedules.contains { $0.chat == s.id || $0.reminderChat == s.id } &&
         MainActor.assumeIsolated { Terminals.sets[s.id]?.tabs.isEmpty != false && Browser.tabs[s.id]?.web.url == nil } &&
         !s.pinned && !s.archived && !s.titled && s.chatState.continuedFrom == nil && s.folder == scratch &&
@@ -283,6 +288,10 @@ final class AppModel {
 
     func delete(_ s: Session) {
         guard sessions.contains(where: { $0 === s }) else { return }
+        guard !sharedChatIDs.contains(s.id) else {
+            banner = "Stop sharing this chat before deleting it."
+            return
+        }
         func linked(_ task: ScheduledTask) -> Bool { task.chat == s.id || task.reminderChat == s.id }
         if let task = Workspace.shared.removedTask, linked(task) { Workspace.shared.removedTask = nil }
         if let task = editing, linked(task) { editing = nil }

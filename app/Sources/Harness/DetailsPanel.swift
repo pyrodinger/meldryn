@@ -1,9 +1,25 @@
 import SwiftUI
 
+struct DetailsToggle: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        Button { model.toggleDetails() } label: {
+            Image(systemName: "sidebar.right").font(.system(size: 12, weight: .medium))
+                .foregroundStyle(Palette.text2)
+                .frame(width: 30, height: 30).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(model.detailsVisible ? "Hide details" : "Show details")
+        .help(model.detailsVisible ? "Hide details (⌘I)" : "Show details (⌘I)")
+    }
+}
+
 /// The panel beside a session, built around who is in it: the project at the top,
 /// one card per model (what it's doing, how full its context is, how much it has left),
 /// then everything the session can reach.
 struct DetailsPanel: View {
+    static let minimumWidth = 288.0
     @Environment(AppModel.self) private var model
     let session: Session
     var maximumWidth: Double = 760
@@ -15,6 +31,12 @@ struct DetailsPanel: View {
     var body: some View {
         VStack(spacing: 0) {
             if model.panelTab == .overview {
+                HStack(spacing: 2) {
+                    MemberChips(session: session, showsRoster: true)
+                    DetailsToggle()
+                }
+                .padding(.leading, 17).padding(.trailing, 12)
+                .frame(height: 38).padding(.top, 1)
                 overview
             } else {
                 PaneHeader(session: session)
@@ -26,8 +48,7 @@ struct DetailsPanel: View {
                 }
             }
         }
-        .frame(width: min(maximumWidth, model.panelWidth))
-        .background(Palette.bg)
+        .frame(width: min(maximumWidth, max(Self.minimumWidth, model.panelWidth)))
         .overlay(alignment: .leading) {
             Rectangle().fill(Palette.border).frame(width: 1)
                 .overlay {
@@ -38,7 +59,7 @@ struct DetailsPanel: View {
                             .onChanged { g in
                                 let start = dragFrom.value ?? model.panelWidth
                                 if dragFrom.value == nil { dragFrom.value = start }
-                                model.panelWidth = min(maximumWidth, max(300, start - g.translation.width))
+                                model.panelWidth = min(maximumWidth, max(Self.minimumWidth, start - g.translation.width))
                             }
                             .onEnded { _ in dragFrom.value = nil })
                 }
@@ -48,30 +69,15 @@ struct DetailsPanel: View {
     private var overview: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
-                VStack(alignment: .leading, spacing: 4) {
-                    SectionTitle(text: session.isCollab ? "Models" : "Model").padding(.bottom, 4)
+                VStack(alignment: .leading, spacing: 8) {
                     if session.isCollab {
                         ForEach(session.synced.filter { !$0.once }) { m in ModelCard(session: session, member: m) }
                     } else {
                         ModelCard(session: session)
                     }
-                    PanelRow(systemImage: "eye", title: "Context preview", action: { showContext.value = true }) {
-                        Image(systemName: "chevron.right").font(.caption).foregroundStyle(Palette.text3)
-                    }
-                    .sheet(isPresented: $showContext.value) { ContextPreview(session: session) }
                 }
-                line
-                ChatFilesView(session: session)
                 line
                 WhereBlock(session: session)
-                line
-                EnvironmentSection(session: session)
-                line
-                ToolsSection(session: session)
-                if let setup = session.setup, !setup.connections.isEmpty {
-                    line
-                    ConnectorsSection(session: session, setup: setup)
-                }
                 let notes = PanelLists.notes(session)
                 if !notes.isEmpty {
                     line
@@ -83,9 +89,23 @@ struct DetailsPanel: View {
                     ChangesSection(edits: edits)
                 }
                 line
+                ToolsSection(session: session)
+                line
+                ChatFilesView(session: session)
+                line
+                EnvironmentSection(session: session)
+                if let setup = session.setup, !setup.connections.isEmpty {
+                    line
+                    ConnectorsSection(session: session, setup: setup)
+                }
+                line
+                PanelRow(systemImage: "eye", title: "Context preview", action: { showContext.value = true }) {
+                    Image(systemName: "chevron.right").font(.caption).foregroundStyle(Palette.text3)
+                }
+                .sheet(isPresented: $showContext.value) { ContextPreview(session: session) }
                 TokensBlock(session: session)
             }
-            .padding(.horizontal, 16).padding(.vertical, 14)
+            .padding(.leading, 17).padding(.trailing, 16).padding(.top, 5).padding(.bottom, 14)
         }
     }
 
@@ -696,10 +716,10 @@ private struct PaneHeader: View {
                     .frame(width: 28, height: 28).contentShape(Rectangle())
             }
             .buttonStyle(.plain).help("Back to the panel")
-            Text(model.panelTab == .changes ? "Changes" : model.panelTab == .browser ? "Browser" : "Terminal")
-                .font(Fonts.bodyStrong).foregroundStyle(Palette.text)
-            Spacer()
-            if model.panelTab != .changes {
+            if model.panelTab == .changes {
+                Text("Changes").font(Fonts.bodyStrong).foregroundStyle(Palette.text)
+            } else {
+                Spacer(minLength: 0)
                 HStack(spacing: 2) {
                     ForEach([PanelTab.browser, .terminal], id: \.self) { t in
                         let on = model.panelTab == t
@@ -714,13 +734,9 @@ private struct PaneHeader: View {
                 }
                 .padding(2).background(Palette.surface2, in: RoundedRectangle(cornerRadius: 8))
             }
-            Button { model.showDetails = false; model.panelTab = .overview } label: {
-                Image(systemName: "xmark").font(.system(size: 11, weight: .semibold)).foregroundStyle(Palette.text2)
-                    .frame(width: 28, height: 28).contentShape(Rectangle())
-            }
-            .buttonStyle(.plain).help("Close the panel")
+            Spacer(minLength: 0)
+            DetailsToggle()
         }
-        .padding(.horizontal, 8).frame(height: 48)
-        .overlay(alignment: .bottom) { Rectangle().fill(Palette.border).frame(height: 1) }
+        .padding(.leading, 8).padding(.trailing, 12).frame(height: 38).padding(.top, 1)
     }
 }

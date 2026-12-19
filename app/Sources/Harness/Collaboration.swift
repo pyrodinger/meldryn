@@ -617,66 +617,78 @@ extension AppModel {
 
 // MARK: Header: who's in the chat
 
-/// The members as chips (click for role, model, remove), then Invite.
 struct MemberChips: View {
-    @Environment(AppModel.self) private var model
     let session: Session
-    @StateObject private var open = Box<UUID?>(nil)
+    var showsRoster = false
     @StateObject private var inviting = Box(false)
-
     @StateObject private var members = Box(false)
+
     var body: some View {
-        let team = session.synced.filter { !$0.once }
-        HStack(spacing: 8) {
-            if team.count > 1 {
-                Button { members.value = true } label: {
-                    Label("\(team.count)", systemImage: "person.2").font(Fonts.smallStrong)
-                        .padding(.horizontal, 9).frame(height: 28)
-                        .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(Palette.border))
-                }.buttonStyle(.plain).help("Manage team").accessibilityLabel("Team of \(team.count)")
-                    .popover(isPresented: $members.value) {
-                        VStack(alignment: .leading, spacing: 0) {
-                            HStack {
-                                Text("Team").font(Fonts.bodyStrong)
-                                Spacer()
-                                Button {
-                                    members.value = false
-                                    DispatchQueue.main.async { inviting.value = true }
-                                } label: {
-                                    Image(systemName: "plus").frame(width: 28, height: 28)
-                                }.buttonStyle(.plain).accessibilityLabel("Invite a model")
-                            }.padding(.leading, 8).frame(height: 36)
-                            MenuDivider()
-                            ForEach(team) { member in
-                                Button { open.value = member.id } label: {
-                                    HStack {
-                                        Avatar(provider: member.provider, size: 24)
-                                        Text(member.name).font(Fonts.panel).lineLimit(1)
-                                        Spacer()
-                                        Text(member.role.name).font(Fonts.small).foregroundStyle(Palette.text2)
-                                        Image(systemName: "chevron.right").font(.caption)
-                                    }.padding(.horizontal, 8).frame(height: 52).contentShape(Rectangle())
-                                }.buttonStyle(.plain)
-                                    .popover(isPresented: Binding(get: { open.value == member.id }, set: { if !$0 { open.value = nil } })) {
-                                        MemberMenu(session: session, member: member) { open.value = nil }
-                                    }
-                            }
-                        }.padding(12).frame(width: 360).foregroundStyle(Palette.text).background(Palette.surface)
+        HStack(spacing: 2) {
+            if showsRoster {
+                let count = session.members.filter { !$0.once }.count
+                if count > 1 {
+                    Button { members.value = true } label: {
+                        Text("Models · \(count)").lineLimit(1).frame(height: 30).contentShape(Rectangle())
                     }
+                    .help("Manage team").accessibilityLabel("Manage team of \(count)")
+                    .popover(isPresented: $members.value) {
+                        TeamRoster(session: session) {
+                            members.value = false
+                            DispatchQueue.main.async { inviting.value = true }
+                        }
+                    }
+                } else {
+                    Text("Model")
+                }
+                Spacer(minLength: 0)
             }
             Button { inviting.value = true } label: {
                 HStack(spacing: 6) {
-                    Image(systemName: "plus").font(.system(size: 11, weight: .medium)).frame(width: 15)
-                    Text("Invite a model").font(Fonts.panel.weight(.medium))
+                    Image(systemName: "plus").font(.system(size: 10, weight: .medium)).frame(width: 15, height: 15)
+                    Text("Invite a model")
                 }
-                .foregroundStyle(Palette.text).padding(.horizontal, 11).frame(height: 30)
-                .background(Palette.surface, in: RoundedRectangle(cornerRadius: 8))
-                .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Palette.border))
+                .padding(.horizontal, 10).frame(height: 30)
                 .contentShape(Rectangle())
-            }.buttonStyle(.plain)
-                .popover(isPresented: $inviting.value, arrowEdge: .bottom) { InviteMenu(session: session) { inviting.value = false } }
-                .help("Bring another model into this chat")
-        }.fixedSize()
+            }
+            .fixedSize()
+            .popover(isPresented: $inviting.value, arrowEdge: .bottom) { InviteMenu(session: session) { inviting.value = false } }
+            .help("Bring another model into this chat")
+        }
+        .font(Fonts.panel.weight(.medium)).foregroundStyle(Palette.text).buttonStyle(.plain)
+    }
+}
+
+struct TeamRoster: View {
+    let session: Session
+    let invite: () -> Void
+    @StateObject private var open = Box<UUID?>(nil)
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                Text("Team").font(Fonts.bodyStrong)
+                Spacer()
+                Button(action: invite) {
+                    Image(systemName: "plus").frame(width: 28, height: 28)
+                }.buttonStyle(.plain).accessibilityLabel("Invite a model")
+            }.padding(.leading, 8).frame(height: 36)
+            MenuDivider()
+            ForEach(session.synced.filter { !$0.once }) { member in
+                Button { open.value = member.id } label: {
+                    HStack {
+                        Avatar(provider: member.provider, size: 24)
+                        Text(member.name).font(Fonts.panel).lineLimit(1)
+                        Spacer()
+                        Text(member.role.name).font(Fonts.small).foregroundStyle(Palette.text2)
+                        Image(systemName: "chevron.right").font(.caption)
+                    }.padding(.horizontal, 8).frame(height: 52).contentShape(Rectangle())
+                }.buttonStyle(.plain)
+                    .popover(isPresented: Binding(get: { open.value == member.id }, set: { if !$0 { open.value = nil } })) {
+                        MemberMenu(session: session, member: member) { open.value = nil }
+                    }
+            }
+        }.padding(12).frame(width: 360).foregroundStyle(Palette.text).background(Palette.surface)
     }
 }
 

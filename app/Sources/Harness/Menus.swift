@@ -73,6 +73,22 @@ private func close() { FloatingMenu.shared.close() }
 
 // MARK: The session menu
 
+struct ShareMenuItem: View {
+    @Environment(AppModel.self) private var model
+    let session: Session
+    let close: () -> Void
+
+    var body: some View {
+        let shared = model.sharedChatIDs.contains(session.id)
+        if shared || !session.messages.isEmpty {
+            MenuItem(icon: shared ? "link" : "square.and.arrow.up", title: shared ? "Manage shared link…" : "Share chat…") {
+                close()
+                model.shareChat(session)
+            }
+        }
+    }
+}
+
 /// Right-click a chat in the sidebar (or its ⋯): pin, rename, unread, folder, copy, archive, delete.
 struct SessionMenu: View {
     @Environment(AppModel.self) private var model
@@ -131,11 +147,18 @@ struct SessionMenu: View {
                 if session.folder != model.scratch {
                     MenuItem(icon: "folder", title: "Show folder in Finder") { close(); NSWorkspace.shared.activateFileViewerSelecting([session.folder]) }
                 }
-                MenuItem(icon: "square.and.arrow.up", title: "Export…") { close(); Workspace.shared.sheet = .export(session.id) }
+                ShareMenuItem(session: session, close: close)
+                MenuItem(icon: "square.and.arrow.down", title: "Export…") { close(); Workspace.shared.sheet = .export(session.id) }
                 MenuItem(icon: "doc.on.doc", title: "Copy as Markdown") { close(); model.copyMarkdown(session) }
                 MenuDivider()
                 MenuItem(icon: session.archived ? "tray.and.arrow.up" : "archivebox", title: session.archived ? "Unarchive" : "Archive") { close(); model.toggleArchive(session) }
-                MenuItem(icon: "trash", title: "Delete…", enabled: model.canDelete(session), red: true) { confirming.value = true }
+                MenuItem(icon: "trash", title: "Delete…", enabled: model.canDelete(session), red: true) {
+                    if model.sharedChatIDs.contains(session.id) {
+                        close()
+                        model.banner = "Stop sharing this chat before deleting it."
+                        model.shareChat(session)
+                    } else { confirming.value = true }
+                }
             }
         }
     }

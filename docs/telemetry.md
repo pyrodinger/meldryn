@@ -1,6 +1,6 @@
 # Operating Meldryn analytics
 
-The dashboard measures opted-in installations. Downloads, people and installations are different counts. One person can use several Macs, and resetting an ID starts a new series. There is no pre-consent history. See [Privacy in Meldryn](privacy.md) for the user controls.
+The usage dashboard measures installations that opt in. Crash reporting starts on and uses a separate ID for each crash. Downloads, people and installations are different counts. One person can use several Macs, and resetting an ID starts a new series. See [Privacy in Meldryn](privacy.md) for the user controls.
 
 ## Reading the dashboard
 

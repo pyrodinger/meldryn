@@ -62,7 +62,7 @@ enum LocalPreview {
             NSApp.isActive && model.selected === session && !session.deleted && !session.isWorking &&
                 session.access != .plan && !session.restricted && !PictureViewer.shared.isOpen &&
                 !session.hasDraft && !session.showBookmarks && !model.focusMode &&
-                !model.showSettings && !model.showSetup && !model.showReport &&
+                !model.modalPresented &&
                 session.turns.isEmpty && session.sideRuns.isEmpty && session.queued.isEmpty &&
                 session.plan?.live != true && (!model.detailsVisible || [.browser, .overview].contains(model.panelTab))
         }

@@ -37,6 +37,11 @@ for p in Harness HarnessTools; do
   lipo -create $(for a in $ARCHS; do echo "$STAGE/$a/$p"; done) -output "$APP/Contents/MacOS/$p"
 done
 cp Resources/Info.plist "$APP/Contents/Info.plist"
+# An explicitly empty override builds without a service for new links.
+SHARE_ORIGIN="${MELDRYN_SHARE_ORIGIN-https://share.meldryn.designtechie.com}"
+if [[ -n "$SHARE_ORIGIN" ]]; then
+    plutil -insert MeldrynShareOrigin -string "$SHARE_ORIGIN" "$APP/Contents/Info.plist"
+fi
 # Which build this is, for About Meldryn. "with local changes" means the code isn't exactly that commit.
 REV="$(git rev-parse --short HEAD 2>/dev/null || true)"
 [ -n "$REV" ] && [ -n "$(git status --porcelain -- . 2>/dev/null)" ] && REV="$REV with local changes"

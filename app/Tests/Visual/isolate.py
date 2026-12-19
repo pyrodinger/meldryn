@@ -65,9 +65,12 @@ substitute("ChatFiles", r"private var expanded = Box\(false\)", 'private var exp
 for view in ["ModelPicker", "Composer", "QueueEditor", "QueueEntry"]:
     substitute("Chat", "private struct " + view + ":", "struct " + view + ":")
 expose_presentation("Chat", "Composer", "editor.onAppear { text.value = session.draftText }")
-collaboration = Path("src/Collaboration.swift").read_text()
-roster = collaboration.split(".popover(isPresented: $members.value) {", 1)[1].split("\n                    }\n", 1)[0]
-expose_presentation("Collaboration", "MemberChips", "let team = session.synced.filter { !$0.once }\n" + roster)
+if "struct TeamRoster:" not in Path("src/Collaboration.swift").read_text():
+    collaboration = Path("src/Collaboration.swift").read_text()
+    roster = collaboration.split(".popover(isPresented: $members.value) {", 1)[1].split("\n                    }\n", 1)[0]
+    expose_presentation("Collaboration", "MemberChips", "let team = session.synced.filter { !$0.once }\n" + roster)
+    Path("main.swift").write_text(Path("main.swift").read_text().replace(
+        "TeamRoster(session: session, invite: {})", "MemberChips(session: session, fixturePresentation: true)"))
 substitute("MemoryImport", r"switch stage\.value \{\n            case \.idle: dropArea", r'''switch stage.value {
             case .idle: dropArea.onAppear {
                 if fixture == "memory-import" || fixture == "memory-edit" {

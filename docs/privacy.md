@@ -1,6 +1,8 @@
 # Privacy in Meldryn
 
-**Share usage** and **Share crash reports** are separate choices in **Settings › Privacy**. Both start off. Dismissing the invitation leaves them off. You can use the app and send feedback with both off.
+**Share crash reports** starts on. **Share usage** starts off. Dismissing the invitation leaves both settings unchanged. You can change either in **Settings › Privacy** and use the app with both off.
+
+Updates keep your saved choices. If you dismissed the earlier invitation with **Keep sharing off**, crash reporting stays off.
 
 ## What stays on your Mac
 
@@ -8,12 +10,22 @@ Meldryn saves chats under `~/Library/Application Support/Harness` and preference
 
 Your chosen models receive messages and relevant context through their own tools. Team members can receive shared memory, files and findings from other models. Connected services receive data when used. Update checks contact GitHub. These connections work independently of the two sharing switches.
 
+## Shared chat links
+
+Choosing **Share chat** shows a local preview. **Create link** uploads that snapshot to the sharing service. Official builds use [share.meldryn.designtechie.com](https://share.meldryn.designtechie.com), hosted on Vercel. The service stores the title, the preview text, model names, providers, roles and creation time in private Vercel Blob storage. The service can read the snapshot. Later edits and replies do not change it.
+
+Attachments, tool logs, hidden reasoning, drafts, memory records and account details are excluded. Any of those details already written in a message or title will be visible to readers. Check the preview for sensitive text before creating the link.
+
+Anyone with the link can read and copy the snapshot without signing in. The link card uses a fictional conversation. A messaging app that fetches the full page to generate its preview can read the text too.
+
+Meldryn saves a separate management key in this Mac’s Keychain. Opening **Manage shared link** checks its status. **Stop sharing** removes the hosted snapshot and disables the URL. The service retains the link ID to prevent a delayed upload from restoring it. This cannot recall copies people have saved. Revoke the link before deleting the chat or losing access to the original Mac. Usage and crash reporting preferences do not control these links.
+
 ## Optional reports
 
 The official build sends these reports to PostHog EU over HTTPS. PostHog receives network requests and timestamps. The project discards IP addresses, and Meldryn disables location enrichment and person profiles. Automatic reports exclude chat text, files, paths, credentials, account details and raw error messages.
 
 - **Share usage** sends app version, active days, connected providers and counts for setup, chats, collaboration and updates. Reply summaries include model, effort, team composition, role, outcomes, retries, timing and available token totals. Meldryn batches these locally. A batch may cover a single reply. A random installation ID lets us measure return visits.
-- **Share crash reports** checks for recent fatal Meldryn crashes on later launches. Only supported macOS reports from the last seven days and after consent qualify. Meldryn sends the crash time and type, app version and build, and available app code locations and binary details. Each crash uses a separate random ID. Some crashes leave no usable report.
+- **Share crash reports** checks for fatal Meldryn crashes on later launches. Meldryn only sends reports for crashes that occurred in the last seven days while sharing was on. Turning sharing back on starts a new reporting period. Meldryn sends the crash time and type, app version and build, and available app code locations and binary details. Each crash uses a separate random ID. Some crashes leave no usable report.
 
 Turning either option off clears its pending delivery state. **Reset usage ID** discards unsent usage and starts a new ID. Neither action can recall reports already in transit or delete data already received. Delivery can fail, so counts may be incomplete.
 

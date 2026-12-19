@@ -62,7 +62,7 @@ struct Sidebar: View {
         }
         .onAppear {
             monitor.value = NSEvent.addLocalMonitorForEvents(matching: .rightMouseDown) { event in
-                guard !model.showSettings, !model.showSetup, workspace.sheet == nil, FloatingMenu.shared.content == nil,
+                guard !model.modalPresented, workspace.sheet == nil, FloatingMenu.shared.content == nil,
                       let point = FloatingMenu.mouseInWindow else { return event }
                 if searchHover.value {
                     FloatingMenu.shared.show(at: point) { searchMenu }

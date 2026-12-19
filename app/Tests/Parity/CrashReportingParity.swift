@@ -5,6 +5,23 @@ import Foundation
     let suite = "Meldryn.CrashFixture.\(UUID().uuidString)"
     guard let defaults = UserDefaults(suiteName: suite) else { return check("Crash · fixture home", false, "") }
     defer { defaults.removePersistentDomain(forName: suite) }
+
+    Sharing.initializeCrashPreference(in: defaults)
+    check("Crash · fresh install shares crashes only",
+          defaults.bool(forKey: Sharing.crashes) && !defaults.bool(forKey: Sharing.usage) && !defaults.bool(forKey: Sharing.asked), "")
+    defaults.set(true, forKey: Sharing.asked)
+    Sharing.initializeCrashPreference(in: defaults)
+    check("Crash · dismissing the new notice keeps crash sharing on", defaults.bool(forKey: Sharing.crashes), "")
+    defaults.removeObject(forKey: Sharing.crashes)
+    Sharing.initializeCrashPreference(in: defaults)
+    check("Crash · a previous Keep sharing off choice survives an upgrade", !defaults.bool(forKey: Sharing.crashes), "")
+    defaults.set(false, forKey: Sharing.asked)
+    defaults.set(false, forKey: Sharing.crashes)
+    defaults.set(true, forKey: Sharing.usage)
+    Sharing.initializeCrashPreference(in: defaults)
+    check("Crash · a saved opt-out and independent usage opt-in survive relaunch",
+          !defaults.bool(forKey: Sharing.crashes) && defaults.bool(forKey: Sharing.usage), "")
+
     let image = UUID(), id = UUID()
     let now = ISO8601DateFormatter().date(from: "2025-02-14T12:00:00Z")!
     func fixture(name: String = "Harness", bundle: String = "com.pyrodinger.harness", build: String = "11",

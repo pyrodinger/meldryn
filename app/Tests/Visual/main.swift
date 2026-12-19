@@ -149,7 +149,7 @@ struct VisualChoiceAnchor: PreferenceKey {
     switch state {
     case "invite": modal { InviteMenu(session: session, close: {}) }
     case "roster": modal { MemberMenu(session: session, member: session.members[1], close: {}) }
-    case "team-roster": modal { MemberChips(session: session, fixturePresentation: true) }
+    case "team-roster": modal { TeamRoster(session: session, invite: {}) }
     case "target": modal { TargetMenu(session: session, close: {}) }
     case "access": modal { CollabAccessMenu(session: session, close: {}) }
     case "model-picker": modal { ModelPicker(session: session) }
@@ -226,6 +226,9 @@ var states =
 #if AUTOMATIC_HANDOFF
     states += ["continued"]
 #endif
+#if CHAT_SHARING
+    states += ["share-preview", "share-ready", "share-copy", "share-stop", "share-error"]
+#endif
 #if SIDEBAR_ACCOUNT_MENU
     states += ["menu-narrow", "menu-wide", "menu-logout", "menu-stale", "menu-grok"]
 #endif
@@ -283,6 +286,48 @@ for state in names {
     let first = state == "first"
     let solo = ["first", "solo", "model-picker", "invite"].contains(state)
     let selected = chat(first ? "New chat" : "Calmer checkout page", team: !solo, first: first)
+    #if CHAT_SHARING
+    MainActor.assumeIsolated {
+        model.chatSharing = nil
+        if state.hasPrefix("share-") {
+            let dialog = ChatSharing(session: selected)
+            dialog.sharedTitle = dialog.snapshot.title
+            dialog.sharedCount = dialog.snapshot.messages.count
+            dialog.url = URL(string: "https://meldryn.example/s/abcdefghijklmnopqrstuvwxyz0123456789AbCdEfG")
+            switch state {
+            case "share-ready", "share-copy":
+                dialog.phase = .ready
+                dialog.copied = state == "share-copy"
+            case "share-stop": dialog.phase = .confirming
+            case "share-error":
+                dialog.phase = .failed
+                dialog.failureTitle = "Couldn’t check this link"
+                dialog.failureMessage = "The link may still be active. Check your connection and try again."
+                dialog.canRetry = true
+            default: break
+            }
+            model.chatSharing = dialog
+        }
+    }
+    #endif
+    if state == "details" {
+        selected.members.append(Member(model: "grok-4.7", effort: "medium", role: .reviewer, access: .plan))
+        selected.contextWindow = 100_000
+        selected.contextUsed = 34_000
+        selected.members[1].contextWindow = 100_000
+        selected.members[1].contextUsed = 18_000
+        selected.members[2].contextWindow = 100_000
+        selected.members[2].contextUsed = 12_000
+        selected.summary = Summary(text: "One action, one accent colour. Contrast passes in both themes. The footer is next.",
+                                   done: [], at: sampleTime, messages: selected.messages.count)
+        let files = ["Checkout.swift", "Receipt.swift", "Pay.swift", "page-audit.md"]
+        for (index, name) in files.enumerated() {
+            selected.messages[1].steps?[index].detail = sampleProject.appendingPathComponent(name).path
+            selected.messages[1].steps?[index].title = (name.hasSuffix(".md") ? "Created " : "Edited ") + name
+        }
+        selected.messages[2].steps = [Step(id: UUID().uuidString, kind: .edit, tool: "Edit", title: "Created contrast-check.md",
+            detail: sampleProject.appendingPathComponent("contrast-check.md").path, done: true, added: 2)]
+    }
     if state == "mention" { selected.draftText = "@" }
     if state == "slash" {
         model.gptCommands = [
@@ -318,7 +363,7 @@ for state in names {
         #if AUTOMATIC_HANDOFF
             selected.messages[selected.messages.count - 1].text = ContinuationEngine.priorProgress
         #endif
-        selected.messages[selected.messages.count - 1].tokens = TokenUse(read: 92_340, cached: 81_480)
+        selected.messages[selected.messages.count - 1].tokens = TokenUse(read: state == "long" ? 257_000 : 92_340, cached: 81_480)
         selected.contextUsed = 90_000
         selected.contextWindow = 100_000
     }

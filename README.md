@@ -18,6 +18,7 @@ Meldryn runs on your Mac and uses your existing subscriptions through Claude Cod
 - A browser and terminal beside each chat, shared by you and the models
 - Scheduled tasks, and check-ins that speak up only when something is new
 - Shared memory across models
+- [Share a read-only snapshot of a chat](share/README.md) with anyone who has the link
 - Math, diagrams and clickable file paths in replies
 - See what's left on each plan, as each tool reports it
 - Tells you when an update is out, and installs it from inside the app
@@ -41,7 +42,9 @@ Every update is signed, and the app refuses one that doesn't match. To check you
 
 Meldryn saves chats locally in `~/Library/Application Support/Harness`. Messages and relevant context go to the models through their own tools, under the accounts you signed in with. Update checks contact GitHub.
 
-Usage sharing and crash reporting are **off by default**. You can turn either on in **Settings › Privacy**. Feedback goes to Meldryn only when you click **Send**. These optional reports use PostHog EU. [See what each report includes](docs/privacy.md).
+**Share chat** lets you review the text before you create a link. Anyone with the link can read that snapshot in a browser. Later messages stay private. You can stop sharing from the same chat.
+
+Crash reporting starts **on** and usage sharing starts **off**. You can change either in **Settings › Privacy**. Feedback goes to Meldryn only when you click **Send**. These optional reports use PostHog EU. [See what each report includes](docs/privacy.md).
 
 ## Build it yourself
 

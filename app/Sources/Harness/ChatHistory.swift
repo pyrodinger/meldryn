@@ -37,10 +37,10 @@ enum LongChat {
 
         var caption: String {
             if let lastRead, lastRead > 0 {
-                return "Last reply read \(lastRead.formatted(.number.notation(.compactName))) tokens"
+                return "The last reply read \(lastRead.formatted(.number.notation(.compactName))) tokens."
             }
-            if let context { return "\(context.formatted(.percent.precision(.fractionLength(0)))) of context used" }
-            return "Long chat"
+            if let context { return "This chat has used \(context.formatted(.percent.precision(.fractionLength(0)))) of the context window." }
+            return "This chat is getting long."
         }
     }
 
@@ -227,30 +227,50 @@ struct LongChatHint: View {
         model.sessions.contains { $0.chatState.continuedFrom == session.id }
     }
 
+    private var explanation: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text("A new chat can use fewer tokens").font(Fonts.panel).foregroundStyle(Palette.text)
+            Text("We’ll summarize your progress and link back to this chat.")
+        }.fixedSize(horizontal: false, vertical: true)
+    }
+
+    private var continueButton: some View {
+        Button {
+            model.startFresh(from: session)
+        } label: {
+            HStack(spacing: 5) {
+                Text("Continue in new chat").font(Fonts.smallStrong)
+                Image(systemName: "arrow.right").font(.system(size: 10, weight: .medium))
+            }.fixedSize().padding(.horizontal, 10).frame(height: 28)
+                .background(Palette.surface2, in: RoundedRectangle(cornerRadius: 7))
+        }
+        .foregroundStyle(Palette.text)
+        .accessibilityHint("Starts a reply with the same models and a summary of this chat.")
+        .help("Starts a reply with the same models and a summary of this chat.")
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             if !linked, let reading = LongChat.suggestion(session, now: returned.value) {
                 HStack(spacing: 8) {
-                    Image(systemName: "doc.plaintext").accessibilityHidden(true)
-                    Text(reading.caption).lineLimit(1).minimumScaleFactor(0.9)
-                    Spacer(minLength: 0)
-                    Button {
-                        model.startFresh(from: session)
-                    } label: {
-                        HStack(spacing: 5) {
-                            Text("Start fresh").font(Fonts.smallStrong)
-                            Image(systemName: "arrow.right").font(.system(size: 10, weight: .medium))
-                        }.fixedSize().padding(.horizontal, 10).frame(height: 26)
-                            .background(Palette.surface2, in: RoundedRectangle(cornerRadius: 7))
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 12) {
+                            explanation.fixedSize().frame(minHeight: 42)
+                            Spacer(minLength: 0)
+                            continueButton
+                        }
+                        VStack(alignment: .leading, spacing: 8) {
+                            explanation
+                            continueButton
+                        }.frame(maxWidth: .infinity, alignment: .leading)
                     }
-                    .foregroundStyle(Palette.text)
-                    .help("Start a reply in a linked chat with the same team and compressed history.")
+                    .help(reading.caption)
                     Button { session.chatState.dismissal = reading; model.save(session) } label: {
                         Image(systemName: "xmark").frame(width: 22, height: 26).contentShape(Rectangle())
                     }.accessibilityLabel("Dismiss suggestion")
                 }
                 .font(Fonts.small).buttonStyle(.plain).foregroundStyle(Palette.text2)
-                .padding(.horizontal, 12).padding(.vertical, 7)
+                .padding(.horizontal, 12).padding(.vertical, 10)
                 .background(Palette.surface, in: RoundedRectangle(cornerRadius: 11))
                 .overlay(RoundedRectangle(cornerRadius: 11).strokeBorder(Palette.border))
                 .padding(.bottom, 8).frame(maxWidth: 680).padding(.horizontal, 24)
