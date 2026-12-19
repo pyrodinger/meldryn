@@ -1,5 +1,7 @@
 import AVFoundation
+import class AVKit.AVPlayerView
 import AppKit
+import SwiftUI
 
 @MainActor func previewParity(work: URL) {
     let page = URL(string: "http://localhost:4217/")!
@@ -84,6 +86,7 @@ import AppKit
     while result == nil && Date() < until { RunLoop.main.run(until: Date().addingTimeInterval(0.03)) }
     check("Preview · AVFoundation decodes a real local video and generates its poster", result == true, "")
     check("Preview · native playback advances without opening an external player", played, "")
+    videoLayerParity(movie: movie, work: work)
     let mixed = VideoResults("Ready.\n[Watch](sample%20file.mp4)\n[Again](\(movie.absoluteString))", folder: work)
     check("Preview · duplicate absolute and relative movie links yield one card",
           mixed.text == "Ready." && mixed.urls == [movie.standardizedFileURL], mixed.text)
@@ -97,4 +100,52 @@ import AppKit
           SeeIt.files("", [step, export], folder: work) == [canonical] &&
           VideoResults(movie.path, folder: work).urls == [canonical] &&
           VideoResults.exports("Input #0, mp4, from '\(movie.path)':", folder: work).isEmpty, "")
+}
+
+/// Exercise the chat presentation path. AVPlayer alone does not instantiate
+/// the view that crashed when a user opened a video.
+@MainActor private func videoLayerParity(movie: URL, work: URL) {
+    let host = NSHostingView(rootView: AnyView(EmptyView()))
+    let frame = NSRect(x: 0, y: 0, width: 640, height: 400)
+    let window = NSWindow(contentRect: frame, styleMask: .borderless, backing: .buffered, defer: true)
+    window.contentView = host
+    defer { window.contentView = nil }
+
+    func playerView(in view: NSView) -> AVPlayerView? {
+        if let player = view as? AVPlayerView { return player }
+        for child in view.subviews {
+            if let player = playerView(in: child) { return player }
+        }
+        return nil
+    }
+    func waitFor(_ condition: () -> Bool) -> Bool {
+        let end = Date().addingTimeInterval(3)
+        repeat {
+            host.layoutSubtreeIfNeeded()
+            if condition() { return true }
+            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+        } while Date() < end
+        return false
+    }
+    func open(_ url: URL) {
+        host.rootView = AnyView(VideoLayer(url: url) {}.id(url))
+    }
+    for pass in 1...2 {
+        open(movie)
+        let advanced = waitFor { (playerView(in: host)?.player?.currentTime().seconds ?? 0) > 0 }
+        let view = playerView(in: host)
+        let player = view?.player
+        check("Preview · chat player opens and plays offscreen (\(pass))",
+              advanced && view?.controlsStyle == .floating && !window.isVisible, "")
+        host.rootView = AnyView(EmptyView())
+        check("Preview · closing chat player releases the clip (\(pass))",
+              player != nil && waitFor { view?.player == nil && player?.currentItem == nil && player?.rate == 0 }, "")
+    }
+    let invalid = work.appendingPathComponent("invalid.mp4")
+    try? Data("not a movie".utf8).write(to: invalid)
+    open(invalid)
+    let mounted = waitFor { playerView(in: host) != nil }
+    check("Preview · a broken movie retires its player without opening a window",
+          mounted && waitFor { playerView(in: host) == nil } && !window.isVisible, "")
+    host.rootView = AnyView(EmptyView())
 }

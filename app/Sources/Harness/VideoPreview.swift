@@ -1,4 +1,5 @@
-import AVKit
+import AVFoundation
+import class AVKit.AVPlayerView
 import Combine
 import SwiftUI
 
@@ -128,6 +129,29 @@ struct VideoPreview: View {
     }
 }
 
+/// Use AVKit directly. On affected macOS builds the SwiftUI VideoPlayer
+/// bridge aborts while resolving its superclass, before a movie can load.
+private struct InlineMovieView: NSViewRepresentable {
+    let player: AVPlayer
+
+    func makeNSView(context: Context) -> AVPlayerView {
+        let view = AVPlayerView()
+        view.controlsStyle = .floating
+        view.showsFullScreenToggleButton = true
+        view.player = player
+        return view
+    }
+
+    func updateNSView(_ view: AVPlayerView, context: Context) {
+        if view.player !== player { view.player = player }
+    }
+
+    static func dismantleNSView(_ view: AVPlayerView, coordinator: ()) {
+        view.player?.pause()
+        view.player = nil
+    }
+}
+
 /// Mounted inside the chat only after Play. Closing or switching chats stops playback.
 struct VideoLayer: View {
     let url: URL
@@ -151,7 +175,9 @@ struct VideoLayer: View {
             if failed.value {
                 Text("This video couldn’t be played.").frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                VideoPlayer(player: player.value).clipShape(RoundedRectangle(cornerRadius: 10))
+                InlineMovieView(player: player.value)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .clipShape(RoundedRectangle(cornerRadius: 10))
             }
         }
         .foregroundStyle(Palette.text).padding(20).background(Palette.bg)
